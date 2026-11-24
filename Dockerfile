@@ -20,7 +20,7 @@ RUN pip install --no-cache-dir --index-url https://mirrors.tuna.tsinghua.edu.cn/
     && pip install --no-cache-dir --index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple -r /app/web_backend/requirements.txt
 
 COPY web_backend /app/web_backend
-COPY qwen_module_fai_pipeline.py qwen_fai_cluster_detector.py fai_xray.py stage1_module_detector.py /app/
+COPY qwen_module_fai_pipeline.py qwen_fai_cluster_detector.py fai_xray.py stage1_module_detector.py spire_fai_markers.py /app/
 
 RUN mkdir -p /app/web_data
 
@@ -38,7 +38,9 @@ FROM node:22-bookworm-slim AS frontend
 WORKDIR /app
 
 COPY web_frontend/package.json web_frontend/package-lock.json ./
-RUN npm ci --registry=https://registry.npmmirror.com
+RUN npm ci \
+    --registry=https://repo.huaweicloud.com/repository/npm/ \
+    --replace-registry-host=always
 
 COPY web_frontend/ ./
 

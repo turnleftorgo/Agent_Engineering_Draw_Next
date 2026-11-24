@@ -22,7 +22,9 @@ from PIL import Image, ImageDraw
 from dotenv import load_dotenv
 
 import qwen_fai_cluster_detector as fai
-from fai_xray import XRAY_PROMPT_APPENDIX, build_fai_xray, save_xray_result
+from spire_fai_markers import (
+    SPIRE_PROMPT_APPENDIX, draw_marker_hints, load_page_markers, markers_in_region,
+)
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -1002,6 +1004,7 @@ def _stage2_detect_fai_for_module_once(
     max_tokens: int,
     temperature: float,
     on_crop: Callable[[RecoveryCandidate], None] | None = None,
+    marker_hints: list[dict] | None = None,
 ) -> dict[str, Any]:
     name = f"module_{module_index:03d}"
     detail_dir = output_dir / "stage2_fai" / name
@@ -1012,7 +1015,7 @@ def _stage2_detect_fai_for_module_once(
     crop2_dir.mkdir(parents=True, exist_ok=True)
 
     metadata_enabled = page_index == 1
-    system_prompt = fai.SYSTEM_PROMPT + XRAY_PROMPT_APPENDIX
+    system_prompt = fai.SYSTEM_PROMPT + SPIRE_PROMPT_APPENDIX
     user_prompt = fai.USER_PROMPT
     if metadata_enabled:
         system_prompt += PAGE_ONE_METADATA_PROMPT
@@ -1026,27 +1029,24 @@ def _stage2_detect_fai_for_module_once(
     started = time.perf_counter()
 
     try:
-        xray_started = time.perf_counter()
+        hint_started = time.perf_counter()
         module_image.save(detail_dir / "module_original.png")
-        xray = build_fai_xray(module_image)
-        xray_path = detail_dir / "xray.png"
-        xray_json_path = detail_dir / "xray.json"
-        save_xray_result(xray, xray_path, xray_json_path)
-        xray_elapsed = time.perf_counter() - xray_started
-        xray_system_prompt = system_prompt
-        (detail_dir / "system_prompt_xray.txt").write_text(
-            xray_system_prompt, encoding="utf-8"
-        )
+        hints = marker_hints or []
+        model_image = draw_marker_hints(module_image, hints)
+        model_input_path = detail_dir / "model_input.png"
+        model_image.save(model_input_path)
+        write_json(detail_dir / "spire_markers.json", {"markers": hints})
+        hint_elapsed = time.perf_counter() - hint_started
         log(
-            f"[Stage 2/3][{module_index}/{module_total}] CPU X-ray saved "
-            f"({len(xray.clusters)} FAI candidate(s), {xray_elapsed:.2f}s)"
+            f"[Stage 2/3][{module_index}/{module_total}] Spire hint input saved "
+            f"({len(hints)} red/blue rectangles, {hint_elapsed:.2f}s)"
         )
         raw, metadata = call_vision_once(
             client,
             model,
-            xray_system_prompt,
+            system_prompt,
             user_prompt,
-            xray.image,
+            model_image,
             max_tokens,
             temperature,
         )
@@ -1095,11 +1095,10 @@ def _stage2_detect_fai_for_module_once(
             "module_crop_path": str(module_path.relative_to(output_dir)),
             "elapsed_seconds": round(elapsed, 3),
             "response_metadata": metadata,
-            "xray_elapsed_seconds": round(xray_elapsed, 3),
-            "xray_path": str(xray_path.relative_to(output_dir)),
-            "xray_json_path": str(xray_json_path.relative_to(output_dir)),
-            "xray_used_for_qwen": xray.use_for_qwen,
-            "xray_diagnostics": xray.diagnostics,
+            "hint_elapsed_seconds": round(hint_elapsed, 3),
+            "model_input_path": str(model_input_path.relative_to(output_dir)),
+            "hint_mode": "spire" if hints else "original",
+            "marker_hint_count": len(hints),
             "valid_cluster_count": len(clusters),
             "invalid_cluster_count": len(invalid),
             "valid_clusters": serialized,
@@ -1137,6 +1136,7 @@ def stage2_detect_fai_for_module(
     module_bbox: Iterable[int | float], module_index: int, module_total: int,
     page_index: int, output_dir: Path, max_tokens: int, temperature: float,
     on_crop: Callable[[RecoveryCandidate], None] | None = None,
+    marker_hints: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Retry errors or invalid results once; an empty valid response is successful."""
     detail_dir = output_dir / "stage2_fai" / f"module_{module_index:03d}"
@@ -1147,7 +1147,7 @@ def stage2_detect_fai_for_module(
             client=client, model=model, module_image=module_image, module_path=module_path,
             module_bbox=module_bbox, module_index=module_index, module_total=module_total,
             page_index=page_index, output_dir=output_dir, max_tokens=max_tokens,
-            temperature=temperature, on_crop=pending.append,
+            temperature=temperature, on_crop=pending.append, marker_hints=marker_hints,
         )
         attempt_dir = detail_dir / f"attempt_{attempt:02d}"
         attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -1255,6 +1255,7 @@ def stage2_detect_fai_for_tiled_module(
     module_bbox: Iterable[int | float], module_index: int, module_total: int,
     page_index: int, output_dir: Path, max_tokens: int, temperature: float,
     on_crop: Callable[[RecoveryCandidate], None] | None = None,
+    marker_hints: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Detect four overlapping tiles, then publish one merged original module."""
     started = time.perf_counter()
@@ -1262,6 +1263,8 @@ def stage2_detect_fai_for_tiled_module(
     detail_dir = output_dir / 'stage2_fai' / name
     detail_dir.mkdir(parents=True, exist_ok=True)
     module_image.save(detail_dir / 'module_original.png')
+    draw_marker_hints(module_image, marker_hints or []).save(detail_dir / 'model_input.png')
+    write_json(detail_dir / 'spire_markers.json', {'markers': marker_hints or []})
     tile_results: list[dict[str, Any]] = []
     candidates: list[tuple[int, fai.FAICluster]] = []
     tile_failures: list[dict[str, Any]] = []
@@ -1280,6 +1283,7 @@ def stage2_detect_fai_for_tiled_module(
             module_bbox=[0, 0, tile.width, tile.height], module_index=module_index,
             module_total=module_total, page_index=page_index, output_dir=tile_output,
             max_tokens=max_tokens, temperature=temperature, on_crop=None,
+            marker_hints=markers_in_region(marker_hints or [], tile.to_list()),
         )
         tile_results.append({'tile': number, 'bbox_module': tile.to_list(),
                              'status': result.get('status'), 'valid_cluster_count': result.get('valid_cluster_count', 0),
@@ -1345,6 +1349,9 @@ def stage2_detect_fai_for_tiled_module(
     else:
         status = 'ok'
     result = {'status': status, 'module_index': module_index,
+              'hint_mode': 'spire' if marker_hints else 'original',
+              'marker_hint_count': len(marker_hints or []),
+              'model_input_path': str((detail_dir / 'model_input.png').relative_to(output_dir)),
               'module_crop_path': str(module_path.relative_to(output_dir)),
               'elapsed_seconds': round(time.perf_counter() - started, 3),
               'split_mode': 'four_overlapping_tiles', 'tile_results': tile_results,
@@ -1374,6 +1381,12 @@ def run(args: argparse.Namespace) -> int:
     module_detector = load_module_detector()
     with Image.open(image_path) as loaded:
         large_image = loaded.convert("RGB")
+    page_hints = load_page_markers(
+        Path(args.spire_markers) if args.spire_markers else None, args.page_index, large_image.size
+    )
+    write_json(output_dir / "spire_page_markers.json", page_hints)
+    if page_hints["status"] != "ok":
+        log(f"[Spire] {page_hints['status']}; Stage 2 uses original module images without hints")
 
     write_json(
         output_dir / "run_config.json",
@@ -1383,7 +1396,8 @@ def run(args: argparse.Namespace) -> int:
             "image_height": large_image.height,
             "endpoint": args.endpoint,
             "front_model": args.model,
-            "xray_mode": "cpu_ocr_opencv",
+            "stage2_hint_mode": "spire",
+            "spire_status": page_hints["status"],
             "recovery_endpoint": args.recovery_endpoint or args.endpoint,
             "recovery_model": args.recovery_model,
             "module_max_tokens": args.module_max_tokens,
@@ -1554,6 +1568,7 @@ def run(args: argparse.Namespace) -> int:
                 max_tokens=args.fai_max_tokens,
                 temperature=args.temperature,
                 on_crop=submit_recovery,
+                marker_hints=markers_in_region(page_hints["markers"], module.bbox_pixels),
             )
             stage2_results.append(module_result)
             module_visualization = module_result.get("visualization_path")
@@ -1715,6 +1730,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--page-index", type=int, default=1)
     parser.add_argument("--page-total", type=int, default=1)
+    parser.add_argument("--spire-markers", help="Spire page marker JSON extracted from the original PDF")
     return parser
 
 

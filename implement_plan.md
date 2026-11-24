@@ -925,3 +925,17 @@ output/
 2. 提供生产等价请求、无 JSON mode 对照、JSON mode 且关闭 thinking 对照，用于区分模型视觉识别、JSON 参数、thinking 和服务端处理问题。
 3. 保存请求脱敏摘要、HTTP/网络异常、完整响应、assistant 原文、finish_reason、token usage、JSON/业务 schema 解析诊断和总耗时；不得把 image base64 写入日志。
 4. 脚本只请求模型并写本地诊断文件，不触发扫描任务、不操作生产记录；报告每项结果并返回有意义的退出码。
+
+# 扫描任务中途取消
+
+## 流程与实现
+
+1. 扫描页在主流程活动或尚有字段抽取时显示取消按钮，通过 `POST /api/runs/{run_id}/cancel` 发送请求并轮询状态；状态为 `cancelling` 时禁用按钮，终态为 `cancelled`。
+2. `ScanStore.request_cancellation` 在 SQLite 写事务内检查任务及字段抽取状态，原子地设置取消状态、标记 queued/processing 的抽取为 cancelled 并清理活动精修框。终态且无抽取时维持原状态。主流程结束后仍有抽取时，取消剩余抽取并直接进入 cancelled。
+3. 编排线程在渲染、页面循环和事件消费中检查状态。PDF 渲染与视觉流水线均使用独立进程组；取消时先发送 SIGTERM，等待后必要时发送 SIGKILL 并回收进程。最终将 cancelling 变为 cancelled，保留已有结果和文件。
+4. 抽取队列以 run_id 登记 Future，取消未开始的任务；数据库操作在事务中检查任务和截图版本，拒绝迟到的结果。已发出的 HTTP 请求可能在模型服务端继续运行。取消后的任务不再自动抽取后续人工重截。
+5. 普通状态更新不得覆盖 cancelling/cancelled；后台重启时未完成的 cancelling 任务标为 interrupted；删除与取消同时发生时，清理延后到编排线程退出。
+
+## 验证
+
+使用 `python3 -m unittest discover -s tests -p 'test_cancel.py' -v` 验证渲染/流水线进程取消、字段抽取排队及迟到结果、重复请求和完成竞争；用 TypeScript 检查前端。真实外部模型服务的服务端中断不在本项目控制范围内。

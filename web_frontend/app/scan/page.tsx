@@ -46,7 +46,7 @@ type InspectionRecord = {
   crop_url: string;
   page_url: string;
   updated_at: string;
-  extraction_status: 'not_started' | 'queued' | 'processing' | 'completed' | 'needs_review' | 'failed';
+  extraction_status: 'not_started' | 'queued' | 'processing' | 'completed' | 'needs_review' | 'failed' | 'cancelled';
   extraction_error: string | null;
   recovery_status?: string | null;
   user_edited_fields?: string[];
@@ -99,7 +99,8 @@ type ScanProgress = {
 type ScanRun = {
   id: string;
   pdf_name: string;
-  status: 'queued' | 'rendering' | 'processing' | 'completed' | 'failed' | 'interrupted';
+  status: 'queued' | 'rendering' | 'processing' | 'extracting' | 'completed' | 'partial_failed' | 'failed' | 'interrupted' | 'cancelling' | 'cancelled';
+  queue_position?: number | null;
   total_pages: number;
   current_page: number;
   current_module: number;
@@ -710,6 +711,7 @@ export default function ScanPage() {
   const [draggingFile, setDraggingFile] = useState(false);
   const [error, setError] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [editError, setEditError] = useState('');
   const [leftWidth, setLeftWidth] = useState(60);
   const resizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
@@ -798,10 +800,10 @@ export default function ScanPage() {
   }, [refreshRun]);
 
   useEffect(() => {
-    if (isRestoring || !run || run.status === 'interrupted') return;
+    if (isRestoring || !run || run.status === 'interrupted' || run.status === 'cancelled') return;
     const extractionActive = run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing');
     const refinementActive = run.progress.pages.some((page) => page.active_refinements?.length);
-    if ((run.status === 'completed' || run.status === 'failed') && !extractionActive && !refinementActive) return;
+    if ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && !extractionActive && !refinementActive) return;
     let cancelled = false;
     let timer = 0;
     let delay = 900;
@@ -885,6 +887,22 @@ export default function ScanPage() {
       setError(uploadError instanceof Error ? uploadError.message : 'PDF 上传失败');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const cancelRun = async () => {
+    if (!run || cancelling || run.status === 'cancelling') return;
+    const runId = run.id;
+    setCancelling(true);
+    setError('');
+    try {
+      const response = await fetch(apiUrl(`/api/runs/${runId}/cancel`), { method: 'POST' });
+      if (!response.ok) throw new Error(await response.text());
+      await refreshRun(runId);
+    } catch (cancelError) {
+      if (activeRunIdRef.current === runId) setError(cancelError instanceof Error ? cancelError.message : '取消任务失败');
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -1302,11 +1320,14 @@ export default function ScanPage() {
         </div>
         <div className="scan-progress" aria-live="polite">
           <span className={`status-dot status-${run?.status ?? 'idle'}`} />
-          {isRestoring ? <strong>正在恢复任务…</strong> : run ? <><strong>{run.status === 'completed' ? '处理完成' : run.status === 'failed' ? '处理失败' : run.status === 'interrupted' ? '任务已中断' : '正在处理'}</strong><span>第 {run.current_page || 0}/{run.total_pages || '—'} 页</span><span className="progress-file">{run.pdf_name}</span></> : <span>等待 PDF</span>}
+          {isRestoring ? <strong>正在恢复任务…</strong> : run ? <><strong>{run.status === 'queued' ? '正在排队中' : run.status === 'extracting' ? '正在提取字段' : run.status === 'completed' ? '处理完成' : run.status === 'partial_failed' ? '字段提取部分失败' : run.status === 'failed' ? '处理失败' : run.status === 'interrupted' ? '任务已中断' : run.status === 'cancelling' ? '正在取消…' : run.status === 'cancelled' ? '已取消' : '正在处理'}</strong>{run.status === 'queued' && run.queue_position != null ? <span>{run.queue_position > 0 ? `前面还有 ${run.queue_position} 个任务` : '即将开始处理'}</span> : <span>第 {run.current_page || 0}/{run.total_pages || '—'} 页</span>}<span className="progress-file">{run.pdf_name}</span></> : <span>等待 PDF</span>}
         </div>
         <div className="scan-header-actions">
           <button className={`audit-mode-toggle ${auditMode ? 'is-active' : ''}`} type="button" aria-pressed={auditMode} disabled={!run || uploading || isRestoring} onClick={toggleAuditMode}>{auditMode ? '退出审核模式' : '审核模式'}</button>
-          <button className="upload-compact" type="button" disabled={uploading || isRestoring} onClick={() => inputRef.current?.click()}>{uploading ? '上传中…' : isRestoring ? '恢复中…' : '选择 PDF'}</button>
+          {run && (['queued', 'rendering', 'processing', 'extracting', 'cancelling'].includes(run.status) ||
+            ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing'))) ?
+            <button className="cancel-run-button" type="button" disabled={cancelling || run.status === 'cancelling' || uploading} onClick={() => void cancelRun()}>{cancelling || run.status === 'cancelling' ? '正在取消…' : '取消任务'}</button> :
+            <button className="upload-compact" type="button" disabled={uploading || isRestoring} onClick={() => inputRef.current?.click()}>{uploading ? '上传中…' : isRestoring ? '恢复中…' : '选择 PDF'}</button>}
         </div>
         <input ref={inputRef} className="visually-hidden" type="file" accept="application/pdf,.pdf" onChange={(event: ChangeEvent<HTMLInputElement>) => void uploadPdf(event.target.files?.[0])} />
       </header>
@@ -1439,8 +1460,10 @@ export default function ScanPage() {
             <div className="viewer-message"><span className="loader-ring" /><strong>正在检查后端并恢复扫描任务</strong></div>
           ) : !run ? (
             <button className="pdf-dropzone" type="button" onClick={() => inputRef.current?.click()}><span className="dropzone-symbol">＋</span><strong>拖拽 PDF 到这里</strong><small>或从本地目录选择工程图纸</small></button>
-          ) : run.status === 'rendering' && !run.total_pages ? (
-            <div className="viewer-message"><span className="loader-ring" /><strong>正在处理 PDF 文件并传入模型</strong></div>
+          ) : run.status === 'queued' ? (
+            <div className="viewer-message"><span className="loader-ring" /><strong>正在排队中</strong><span>{run.queue_position != null ? (run.queue_position > 0 ? `前面还有 ${run.queue_position} 个任务` : '轮到后将自动开始处理') : '任务开始后会显示 PDF 页面'}</span></div>
+          ) : (run.status === 'rendering' || run.status === 'processing') && !run.total_pages ? (
+            <div className="viewer-message"><span className="loader-ring" /><strong>正在准备 PDF 页面</strong><span>页面生成后会自动显示</span></div>
           ) : (
             <div className="drawing-scroll">
               {auditMode && viewMode === 'module' && lockedAuditRecord && activeAuditBox && activeStage1Module?.crop_url && moduleOrigin ? (

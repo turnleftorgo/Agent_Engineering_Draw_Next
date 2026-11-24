@@ -4,8 +4,9 @@ import json
 import os
 import re
 import shutil
-import threading
+import time
 import uuid
+from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -13,17 +14,21 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 from PIL import Image, ImageDraw
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
-from .orchestrator import process_pdf_run, run_log
-from .extraction import queue_record_extraction
+from .orchestrator import run_log
+from .extraction import cancel_queued_extractions, queue_record_extraction
 from .model_settings import PROXY_ENABLED, PROXY_URL
 from .store import ScanStore
+from .logging_config import logger, request_id_context
+from .metrics import HTTP_DURATION, HTTP_REQUESTS
+from .task_queue import TaskQueue
 from qwen_module_fai_pipeline import detect_fai_in_user_region
 
 
@@ -33,7 +38,19 @@ RUNS_DIR = DATA_DIR / "runs"
 BACKEND_INSTANCE_ID = uuid.uuid4().hex
 STORE = ScanStore(DATA_DIR / "claw_view.sqlite3", BACKEND_INSTANCE_ID)
 
-app = FastAPI(title="Claw View local scan API")
+TASK_QUEUE = TaskQueue(STORE, DATA_DIR, lambda run_id, record_id: _queue_extraction_safely(run_id, record_id))
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    TASK_QUEUE.start()
+    try:
+        yield
+    finally:
+        TASK_QUEUE.stop()
+
+
+app = FastAPI(title="Claw View local scan API", lifespan=lifespan)
 cors_origins = [
     origin.strip()
     for origin in os.environ.get(
@@ -49,6 +66,38 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def observe_http(request, call_next):
+    if request.url.path == "/metrics":
+        return await call_next(request)
+    request_id = uuid.uuid4().hex
+    context_token = request_id_context.set(request_id)
+    started = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        response.headers["X-Request-ID"] = request_id
+        return response
+    finally:
+        route = getattr(request.scope.get("route"), "path", "unmatched")
+        elapsed = time.perf_counter() - started
+        HTTP_REQUESTS.labels(request.method, route, str(status)).inc()
+        HTTP_DURATION.labels(request.method, route).observe(elapsed)
+        if route != "/api/health":
+            logger.info(
+                "HTTP request completed",
+                extra={"event": "http_request", "method": request.method, "route": route,
+                       "status_code": status, "duration_ms": round(elapsed * 1000, 1)},
+            )
+        request_id_context.reset(context_token)
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    return Response(content=generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
 
 @app.middleware("http")
@@ -101,32 +150,40 @@ def public_record(record: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
+    if not TASK_QUEUE.thread or not TASK_QUEUE.thread.is_alive() or TASK_QUEUE.stopping.is_set():
+        raise HTTPException(status_code=503, detail="PDF 调度器不可用")
     return {"status": "ok", "backend_instance_id": BACKEND_INSTANCE_ID}
 
 
 @app.post("/api/runs")
 def create_run(pdf: UploadFile = File(...)) -> dict[str, Any]:
+    if not TASK_QUEUE.thread or not TASK_QUEUE.thread.is_alive() or TASK_QUEUE.stopping.is_set():
+        raise HTTPException(status_code=503, detail="PDF 调度器不可用")
     if not pdf.filename or not pdf.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="请选择 PDF 文件")
     run_id = uuid.uuid4().hex
     run_dir = RUNS_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     pdf_path = run_dir / "source.pdf"
-    with pdf_path.open("wb") as destination:
-        shutil.copyfileobj(pdf.file, destination)
     try:
-        if pdf_path.read_bytes()[:5] != b"%PDF-":
-            raise ValueError
-    except ValueError:
-        shutil.rmtree(run_dir)
-        raise HTTPException(status_code=400, detail="上传文件不是有效 PDF")
-    STORE.create_run(run_id, pdf.filename, pdf_path, run_dir)
-    threading.Thread(
-        target=process_pdf_run,
-        args=(STORE, run_id, _queue_extraction_safely),
-        name=f"scan-{run_id[:8]}",
-        daemon=True,
-    ).start()
+        limit = int(os.environ.get("CLAW_VIEW_MAX_PDF_BYTES", str(256 * 1024 * 1024)))
+        size = 0
+        with pdf_path.open("wb") as destination:
+            while chunk := pdf.file.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise HTTPException(status_code=413, detail="PDF 文件超过大小限制")
+                destination.write(chunk)
+        with pdf_path.open("rb") as source:
+            is_pdf = source.read(5) == b"%PDF-"
+        if not is_pdf:
+            raise HTTPException(status_code=400, detail="上传文件不是有效 PDF")
+        STORE.create_run(run_id, pdf.filename, pdf_path, run_dir)
+    except Exception:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+    logger.info("PDF accepted", extra={"event": "pdf_accepted", "run_id": run_id})
+    TASK_QUEUE.wakeup.set()
     run_log(run_id, f"frontend uploaded PDF: {pdf.filename}", component="API")
     return {
         "run_id": run_id,
@@ -140,6 +197,7 @@ def get_run(run_id: str) -> dict[str, Any]:
     run = STORE.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
+    run["queue_position"] = STORE.queue_ahead(run_id) if run["status"] == "queued" else None
     run.pop("pdf_path", None)
     run.pop("run_dir", None)
     run["records"] = [public_record(item) for item in STORE.list_records(run_id)]
@@ -160,6 +218,17 @@ def get_run(run_id: str) -> dict[str, Any]:
             module.pop("visualization_path", None)
     run["progress"] = progress
     return run
+
+
+@app.post("/api/runs/{run_id}/cancel")
+def cancel_run(run_id: str) -> dict[str, str]:
+    status = STORE.request_cancellation(run_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail="扫描任务不存在")
+    if status in {"cancelling", "cancelled"}:
+        cancel_queued_extractions(run_id)
+        TASK_QUEUE.wakeup.set()
+    return {"status": status}
 
 
 @app.delete("/api/runs/{run_id}")

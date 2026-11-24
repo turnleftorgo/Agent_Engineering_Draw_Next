@@ -15,6 +15,7 @@ services:
       - ./qwen_module_fai_pipeline.py:/app/qwen_module_fai_pipeline.py
       - ./qwen_fai_cluster_detector.py:/app/qwen_fai_cluster_detector.py
       - ./fai_xray.py:/app/fai_xray.py
+      - ./spire_fai_markers.py:/app/spire_fai_markers.py
       - ./stage1_module_detector.py:/app/stage1_module_detector.py
     ports:
       - "${CLAW_VIEW_BACKEND_PORT:-8010}:8010"

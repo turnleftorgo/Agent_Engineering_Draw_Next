@@ -473,7 +473,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
   cursor: pointer;
 }
 .scan-header-actions { justify-self: end; display: flex; align-items: center; gap: 8px; }
-.audit-mode-toggle {
+.audit-mode-toggle, .cancel-run-button {
   padding: 9px 14px;
   border: 1px solid var(--ink);
   border-radius: 999px;
@@ -484,8 +484,8 @@ button, a { -webkit-tap-highlight-color: transparent; }
   font-weight: 700;
   cursor: pointer;
 }
-.audit-mode-toggle:hover, .audit-mode-toggle.is-active { color: white; background: var(--accent); border-color: var(--accent); }
-.audit-mode-toggle:disabled { opacity: .45; cursor: not-allowed; }
+.audit-mode-toggle:hover:not(:disabled), .audit-mode-toggle.is-active, .cancel-run-button:hover:not(:disabled) { color: white; background: var(--accent); border-color: var(--accent); }
+.audit-mode-toggle:disabled, .cancel-run-button:disabled { opacity: .45; cursor: not-allowed; }
 
 .scan-workspace {
   height: calc(100svh - 58px);
@@ -1002,7 +1002,7 @@ button, a { -webkit-tap-highlight-color: transparent; }
   .scan-header { grid-template-columns: auto 1fr auto; }
   .scan-brand-group { gap: 8px; }
   .scan-header-actions { gap: 5px; }
-  .scan-header-actions .upload-compact, .audit-mode-toggle { padding: 7px 9px; font-size: 9px; }
+  .scan-header-actions .upload-compact, .audit-mode-toggle, .cancel-run-button { padding: 7px 9px; font-size: 9px; }
   .back-home-link { padding: 5px 7px; font-size: 9px; }
   .progress-file { display: none; }
   .progress-summary > span:not(.progress-percent) { display: none; }
@@ -1013,3 +1013,6 @@ button, a { -webkit-tap-highlight-color: transparent; }
   .audit-images { grid-template-columns: 1fr; grid-template-rows: repeat(2, minmax(240px, 1fr)); padding-inline: 8px; }
   .audit-image-card { min-height: 240px; }
 }
+
+/* 扫描任务取消控制 */
+.status-dot.status-cancelling, .status-dot.status-cancelled { background: #cf8051; }

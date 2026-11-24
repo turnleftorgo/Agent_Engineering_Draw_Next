@@ -1,0 +1,23 @@
+groups:
+  - name: claw-view
+    rules:
+      - alert: BackendUnavailable
+        expr: up{job="backend"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations: {summary: "Claw View backend metrics unavailable"}
+      - alert: ExtractionBacklog
+        expr: claw_extraction_queued > 10
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: "Extraction queue has more than 10 waiting jobs"}
+      - alert: PdfRunFailures
+        expr: sum(increase(claw_runs_total{result="failed"}[15m])) / clamp_min(sum(increase(claw_runs_total[15m])), 1) > 0.1 and sum(increase(claw_runs_total[15m])) >= 5
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "PDF pipeline failure ratio exceeds 10%"}
+      - alert: ExtractionModelFailures
+        expr: sum(increase(claw_model_requests_total{stage="field_extraction",result="error"}[5m])) >= 3
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Extraction model requests are failing"}

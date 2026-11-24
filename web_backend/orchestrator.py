@@ -2,21 +2,24 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
 import time
 import shutil
-from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 from .store import ScanStore
 from .model_settings import get_enabled_proxy_url
+from .logging_config import logger
+from .metrics import RUNS_ACTIVE, STAGE_DURATION
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 PIPELINE_PATH = PROJECT_DIR / "qwen_module_fai_pipeline.py"
+SPIRE_PATH = PROJECT_DIR / "spire_fai_markers.py"
 POPPLER_BIN = Path(
     "/Users/macsuper/.cache/codex-runtimes/codex-primary-runtime/"
     "dependencies/bin/override"
@@ -29,9 +32,8 @@ def executable(name: str) -> str:
 
 
 def run_log(run_id: str, message: str, *, component: str = "BACKEND") -> None:
-    """Write a human-readable business log line to the launcher terminal."""
-    timestamp = datetime.now().strftime("%H:%M:%S")
-    print(f"[{timestamp}][RUN {run_id}][{component}] {message}", flush=True)
+    """Emit a structured business event for stdout collectors such as ELK."""
+    logger.info(message, extra={"event": "run_progress", "run_id": run_id, "component": component})
 
 
 def stream_pipeline_output(
@@ -58,24 +60,88 @@ def validate_pdf(path: Path) -> None:
         raise ValueError("上传文件不是有效 PDF")
 
 
-def render_pdf(pdf_path: Path, pages_dir: Path) -> list[Path]:
+class RunCancelled(Exception):
+    """The user requested that this run stop."""
+
+
+def ensure_active(store: ScanStore, run_id: str) -> None:
+    if store.cancellation_requested(run_id):
+        raise RunCancelled()
+
+
+def stop_process(process: subprocess.Popen) -> None:
+    """Terminate the process group, including OCR or other child processes."""
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
+def render_pdf(pdf_path: Path, pages_dir: Path, store: ScanStore, run_id: str) -> list[Path]:
     pages_dir.mkdir(parents=True, exist_ok=True)
     prefix = pages_dir / "page"
     command = [
         executable("pdftoppm"),
         "-png",
+        "-cropbox",
         "-r",
         os.environ.get("CLAW_VIEW_PDF_DPI", "180"),
         str(pdf_path),
         str(prefix),
     ]
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
-    if completed.returncode != 0:
-        raise RuntimeError(completed.stderr.strip() or "PDF 页面渲染失败")
+    ensure_active(store, run_id)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        while True:
+            try:
+                _stdout, stderr = process.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                ensure_active(store, run_id)
+        ensure_active(store, run_id)
+        if process.returncode != 0:
+            raise RuntimeError(stderr.strip() or "PDF 页面渲染失败")
+    finally:
+        stop_process(process)
+        if process.stdout:
+            process.stdout.close()
+        if process.stderr:
+            process.stderr.close()
     return sorted(
         pages_dir.glob("page-*.png"),
         key=lambda path: int(path.stem.rsplit("-", 1)[-1]),
     )
+
+
+def prepare_spire_markers(pdf_path: Path, output: Path, store: ScanStore, run_id: str) -> Path | None:
+    """Extract once per PDF in a cancellable native-library subprocess."""
+    ensure_active(store, run_id)
+    command = [sys.executable, str(SPIRE_PATH), str(pdf_path), "--output", str(output)]
+    with (output.parent / "spire_extraction.log").open("w", encoding="utf-8") as log_handle:
+        process = subprocess.Popen(command, cwd=PROJECT_DIR, stdout=log_handle, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+        try:
+            while process.poll() is None:
+                ensure_active(store, run_id)
+                time.sleep(0.25)
+            ensure_active(store, run_id)
+            if process.returncode == 0 and output.is_file():
+                run_log(run_id, "Spire PDF marker extraction complete")
+                return output
+            run_log(run_id, "Spire extraction unavailable; Stage 2 will use original module images. See spire_extraction.log")
+            return None
+        finally:
+            stop_process(process)
 
 
 def build_pipeline_command(
@@ -84,6 +150,7 @@ def build_pipeline_command(
     events_file: Path,
     page_index: int,
     page_total: int,
+    spire_markers: Path | None = None,
 ) -> list[str]:
     command = [
         sys.executable,
@@ -98,6 +165,8 @@ def build_pipeline_command(
         "--page-total",
         str(page_total),
     ]
+    if spire_markers is not None:
+        command.extend(["--spire-markers", str(spire_markers)])
     option_map = {
         "CLAW_VIEW_ENDPOINT": "--endpoint",
         "CLAW_VIEW_MODEL": "--model",
@@ -125,6 +194,7 @@ def consume_new_events(
     with events_file.open("r", encoding="utf-8") as handle:
         handle.seek(offset)
         while line := handle.readline():
+            ensure_active(store, run_id)
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
@@ -178,6 +248,8 @@ def consume_new_events(
                     continue
                 event["refined_crop_path_absolute"] = str(refined_path.resolve())
                 record_id = store.upsert_refined_record(run_id, event)
+                if record_id is None:
+                    raise RunCancelled()
                 if on_record_ready:
                     on_record_ready(run_id, record_id)
                 if logger:
@@ -197,15 +269,18 @@ def process_pdf_run(
     if not run:
         return
     run_dir = Path(run["run_dir"])
+    RUNS_ACTIVE.inc()
     try:
         log = lambda message: run_log(run_id, message)
         run_log(run_id, f"run started: {run['pdf_name']}")
+        ensure_active(store, run_id)
         store.update_run(run_id, status="rendering", error=None)
         pdf_path = Path(run["pdf_path"])
         validate_pdf(pdf_path)
         run_log(run_id, f"rendering PDF: {pdf_path.name}")
         render_started = time.perf_counter()
-        pages = render_pdf(pdf_path, run_dir / "pages")
+        pages = render_pdf(pdf_path, run_dir / "pages", store, run_id)
+        STAGE_DURATION.labels("render").observe(time.perf_counter() - render_started)
         if not pages:
             raise RuntimeError("PDF 中没有可处理的页面")
         run_log(
@@ -213,8 +288,14 @@ def process_pdf_run(
             f"PDF rendered: {len(pages)} page(s) in {time.perf_counter() - render_started:.1f}s",
         )
         store.update_run(run_id, status="processing", total_pages=len(pages))
+        hint_started = time.perf_counter()
+        run_log(run_id, "reading PDF text-layer FAI/SPC markers with Spire")
+        spire_markers = prepare_spire_markers(pdf_path, run_dir / "spire_markers.json", store, run_id)
+        STAGE_DURATION.labels("spire_markers").observe(time.perf_counter() - hint_started)
 
         for page_index, page_path in enumerate(pages, start=1):
+            page_started = time.perf_counter()
+            ensure_active(store, run_id)
             store.update_run(
                 run_id,
                 current_page=page_index,
@@ -227,7 +308,7 @@ def process_pdf_run(
             output_dir.mkdir(parents=True, exist_ok=True)
             log_path = output_dir / "pipeline.log"
             command = build_pipeline_command(
-                page_path, output_dir, events_file, page_index, len(pages)
+                page_path, output_dir, events_file, page_index, len(pages), spire_markers
             )
             with log_path.open("w", encoding="utf-8") as log_handle:
                 process = subprocess.Popen(
@@ -241,6 +322,7 @@ def process_pdf_run(
                     stderr=subprocess.STDOUT,
                     text=True,
                     bufsize=1,
+                    start_new_session=True,
                 )
                 output_thread = threading.Thread(
                     target=stream_pipeline_output,
@@ -250,24 +332,34 @@ def process_pdf_run(
                 )
                 output_thread.start()
                 offset = 0
-                while process.poll() is None:
-                    offset = consume_new_events(
-                        events_file, offset, store, run_id, log, on_record_ready
-                    )
-                    time.sleep(0.5)
-                output_thread.join(timeout=5)
-                consume_new_events(
-                    events_file, offset, store, run_id, log, on_record_ready
-                )
+                try:
+                    while process.poll() is None:
+                        ensure_active(store, run_id)
+                        offset = consume_new_events(
+                            events_file, offset, store, run_id, log, on_record_ready
+                        )
+                        time.sleep(0.25)
+                    ensure_active(store, run_id)
+                    consume_new_events(events_file, offset, store, run_id, log, on_record_ready)
+                finally:
+                    stop_process(process)
+                    output_thread.join(timeout=5)
+                    if process.stdout:
+                        process.stdout.close()
                 run_log(run_id, f"page {page_index}/{len(pages)} pipeline exited with code {process.returncode}")
+            STAGE_DURATION.labels("page_pipeline").observe(time.perf_counter() - page_started)
             # A partial pipeline result still yields valid refined rows. Continue pages.
 
-        store.update_run(run_id, status="completed", current_page=len(pages))
-        run_log(run_id, "run completed")
+        store.update_run(run_id, status="extracting", current_page=len(pages))
+        run_log(run_id, "page recognition complete; waiting for field extraction")
+    except RunCancelled:
+        run_log(run_id, "cancellation requested")
     except Exception as exc:
         store.update_run(run_id, status="failed", error=f"{type(exc).__name__}: {exc}")
         run_log(run_id, f"run failed: {type(exc).__name__}: {exc}")
     finally:
+        store.finish_cancellation(run_id)
         deleted_dir = store.finalize_requested_deletion(run_id)
         if deleted_dir:
             shutil.rmtree(deleted_dir, ignore_errors=True)
+        RUNS_ACTIVE.dec()

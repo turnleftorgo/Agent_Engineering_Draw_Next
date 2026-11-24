@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -13,6 +15,11 @@ from typing import Any
 
 from .store import ScanStore
 from .model_settings import get_enabled_proxy_url
+from .logging_config import logger
+from .metrics import (
+    EXTRACTION_ACTIVE, EXTRACTION_DURATION, EXTRACTION_QUEUED,
+    EXTRACTION_TOTAL, MODEL_ACTIVE, MODEL_DURATION, MODEL_REQUESTS,
+)
 
 
 DEFAULT_ENDPOINT = ""
@@ -181,13 +188,30 @@ def _run_extraction(
     endpoint: str, model: str, api_key: str,
     proxy_url: str | None,
 ) -> None:
+    started = time.perf_counter()
+    EXTRACTION_QUEUED.dec()
+    EXTRACTION_ACTIVE.inc()
+    result_status = "failed"
     version = int(record["crop_version"])
     digest = str(record["crop_sha256"])
     if not store.set_extraction_status(record_id, version, "processing"):
+        EXTRACTION_ACTIVE.dec()
+        EXTRACTION_DURATION.observe(time.perf_counter() - started)
+        EXTRACTION_TOTAL.labels("cancelled").inc()
         return
     try:
         image_path = Path(record["effective_crop_path"])
-        content = _call_model(image_path, endpoint, model, api_key, proxy_url)
+        model_started = time.perf_counter()
+        MODEL_ACTIVE.labels("field_extraction").inc()
+        try:
+            content = _call_model(image_path, endpoint, model, api_key, proxy_url)
+            MODEL_REQUESTS.labels("field_extraction", "success").inc()
+        except Exception:
+            MODEL_REQUESTS.labels("field_extraction", "error").inc()
+            raise
+        finally:
+            MODEL_ACTIVE.labels("field_extraction").dec()
+            MODEL_DURATION.labels("field_extraction").observe(time.perf_counter() - model_started)
         fields, normalized, needs_review = _parse_response(content)
         result = {
             "model": model,
@@ -200,23 +224,45 @@ def _run_extraction(
             "needs_review" if needs_review else "completed",
         )
         if applied:
-            print(
-                f"[EXTRACTION][{record_id}] {model} complete "
-                f"(crop v{version}, {len(fields)} visible field(s))",
-                flush=True,
+            result_status = "success"
+            logger.info(
+                "Field extraction finished",
+                extra={"event": "extraction_finished", "run_id": record["run_id"],
+                       "record_id": record_id, "result": "success"},
             )
     except Exception as exc:
         store.set_extraction_status(
             record_id, version, "failed", error=f"{type(exc).__name__}: {exc}"
         )
-        print(
-            f"[EXTRACTION][{record_id}] failed: {type(exc).__name__}: {exc}",
-            flush=True,
+        logger.exception(
+            "Field extraction failed",
+            extra={"event": "extraction_failed", "run_id": record["run_id"],
+                   "record_id": record_id, "error_type": type(exc).__name__},
         )
+    finally:
+        EXTRACTION_ACTIVE.dec()
+        EXTRACTION_TOTAL.labels(result_status).inc()
+        EXTRACTION_DURATION.observe(time.perf_counter() - started)
 
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen-vl-extract")
-_FUTURES: set[Future[Any]] = set()
+_FUTURES: dict[Future[Any], str] = {}
+_FUTURES_LOCK = threading.Lock()
+
+
+def cancel_queued_extractions(run_id: str) -> None:
+    # Snapshot under the lock: Future.cancel() can synchronously invoke callbacks.
+    with _FUTURES_LOCK:
+        futures = [future for future, owner in _FUTURES.items() if owner == run_id]
+    for future in futures:
+        future.cancel()
+
+
+def _forget_future(future: Future[Any]) -> None:
+    if future.cancelled():
+        EXTRACTION_QUEUED.dec()
+    with _FUTURES_LOCK:
+        _FUTURES.pop(future, None)
 
 
 def queue_record_extraction(store: ScanStore, run_id: str, record_id: str) -> bool:
@@ -236,9 +282,14 @@ def queue_record_extraction(store: ScanStore, run_id: str, record_id: str) -> bo
     prepared = store.prepare_extraction(record_id, digest, model)
     if prepared is None:
         return False
+    EXTRACTION_QUEUED.inc()
     future = _EXECUTOR.submit(
         _run_extraction, store, prepared, record_id, endpoint, model, api_key, proxy_url
     )
-    _FUTURES.add(future)
-    future.add_done_callback(_FUTURES.discard)
+    with _FUTURES_LOCK:
+        _FUTURES[future] = run_id
+    future.add_done_callback(_forget_future)
+    # Cancellation can race between database preparation and submission.
+    if store.cancellation_requested(run_id):
+        future.cancel()
     return True
