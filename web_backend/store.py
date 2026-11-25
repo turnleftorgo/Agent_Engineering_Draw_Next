@@ -26,6 +26,18 @@ class ScanStore:
         connection.row_factory = sqlite3.Row
         return connection
 
+    @staticmethod
+    def _match_module(marker: Any, modules: list[dict[str, Any]]) -> int | None:
+        if not isinstance(marker, list) or len(marker) != 4:
+            return None
+        x, y = (marker[0] + marker[2]) / 2, (marker[1] + marker[3]) / 2
+        matches = []
+        for index, module in enumerate(modules, 1):
+            box = module.get("bbox_pixels")
+            if isinstance(box, list) and len(box) == 4 and box[0] <= x < box[2] and box[1] <= y < box[3]:
+                matches.append(((box[2] - box[0]) * (box[3] - box[1]), index))
+        return min(matches)[1] if matches else None
+
     def _initialize(self) -> None:
         with self.connect() as db:
             db.executescript(
@@ -170,6 +182,11 @@ class ScanStore:
                     )
             if "backend_instance_id" not in run_columns:
                 db.execute("ALTER TABLE runs ADD COLUMN backend_instance_id TEXT")
+            if "pdf_sha256" not in run_columns:
+                db.execute("ALTER TABLE runs ADD COLUMN pdf_sha256 TEXT")
+            if "resume_requested" not in run_columns:
+                db.execute("ALTER TABLE runs ADD COLUMN resume_requested INTEGER NOT NULL DEFAULT 0")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_runs_pdf_sha256 ON runs(pdf_sha256)")
 
     def recover_interrupted_runs(self) -> None:
         """Fail non-resumable in-flight work after the scheduler lock is acquired."""
@@ -195,15 +212,94 @@ class ScanStore:
                 "DELETE FROM active_refinements WHERE run_id IN (SELECT id FROM runs WHERE status = 'interrupted')"
             )
 
-    def create_run(self, run_id: str, pdf_name: str, pdf_path: Path, run_dir: Path) -> None:
+    def rebase_run_paths(self, data_dir: Path) -> None:
+        """Translate saved run paths when the same data directory is mounted elsewhere."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for run in db.execute("SELECT id, run_dir FROM runs").fetchall():
+                old = Path(run['run_dir'])
+                new = (data_dir / 'runs' / run['id']).resolve()
+                if old == new or not (new / 'source.pdf').is_file():
+                    continue
+
+                def translate(value: str | None) -> str | None:
+                    if not value:
+                        return value
+                    try:
+                        return str(new / Path(value).relative_to(old))
+                    except ValueError:
+                        return value
+
+                db.execute("UPDATE runs SET run_dir=?, pdf_path=? WHERE id=?",
+                           (str(new), str(new / 'source.pdf'), run['id']))
+                for row in db.execute("SELECT id,model_crop_path,user_crop_path,source_page_path FROM records WHERE run_id=?", (run['id'],)).fetchall():
+                    db.execute("UPDATE records SET model_crop_path=?,user_crop_path=?,source_page_path=? WHERE id=?",
+                               (translate(row['model_crop_path']), translate(row['user_crop_path']),
+                                translate(row['source_page_path']), row['id']))
+                    for revision in db.execute("SELECT id,crop_path FROM crop_revisions WHERE record_id=?", (row['id'],)).fetchall():
+                        db.execute("UPDATE crop_revisions SET crop_path=? WHERE id=?", (translate(revision['crop_path']), revision['id']))
+                for page in db.execute("SELECT page_index,overview_path,stage2_modules FROM page_progress WHERE run_id=?", (run['id'],)).fetchall():
+                    try:
+                        modules = json.loads(page['stage2_modules'] or '{}')
+                        for module in modules.values():
+                            if module.get('visualization_path'):
+                                module['visualization_path'] = translate(module['visualization_path'])
+                        encoded = json.dumps(modules)
+                    except (TypeError, ValueError, AttributeError):
+                        encoded = page['stage2_modules']
+                    db.execute("UPDATE page_progress SET overview_path=?,stage2_modules=? WHERE run_id=? AND page_index=?",
+                               (translate(page['overview_path']), encoded, run['id'], page['page_index']))
+
+    def create_run(self, run_id: str, pdf_name: str, pdf_path: Path, run_dir: Path, pdf_sha256: str | None = None) -> None:
         now = utc_now()
         with self.connect() as db:
             db.execute(
                 """INSERT INTO runs
-                (id, pdf_name, pdf_path, run_dir, status, backend_instance_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)""",
-                (run_id, pdf_name, str(pdf_path), str(run_dir), self.backend_instance_id, now, now),
+                (id, pdf_name, pdf_path, run_dir, status, backend_instance_id, created_at, updated_at, pdf_sha256)
+                VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
+                (run_id, pdf_name, str(pdf_path), str(run_dir), self.backend_instance_id, now, now, pdf_sha256),
             )
+
+    def latest_matching_pdf(self, digest: str) -> dict[str, Any] | None:
+        import hashlib
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM runs WHERE delete_when_done = 0 ORDER BY created_at DESC, id DESC").fetchall()
+            for row in rows:
+                path = Path(row['pdf_path'])
+                if not path.is_file():
+                    continue
+                saved = row['pdf_sha256']
+                if not saved:
+                    try:
+                        with path.open('rb') as source:
+                            saved = hashlib.file_digest(source, 'sha256').hexdigest()
+                    except OSError:
+                        continue
+                    db.execute("UPDATE runs SET pdf_sha256 = ? WHERE id = ?", (saved, row['id']))
+                if saved == digest:
+                    return dict(row)
+        return None
+
+    def resume_run(self, run_id: str) -> bool:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM runs WHERE id = ? AND delete_when_done = 0", (run_id,)).fetchone()
+            if not row or row['status'] not in {'cancelled', 'interrupted', 'partial_failed', 'failed'}:
+                return False
+            db.execute("""UPDATE records SET extraction_status = 'not_started', extraction_error = NULL,
+                       crop_version = crop_version + 1, updated_at = ?
+                       WHERE run_id = ? AND extraction_status IN ('failed', 'cancelled', 'queued', 'processing')""",
+                       (utc_now(), run_id))
+            db.execute("""UPDATE runs SET status = 'queued', resume_requested = 1, error = NULL,
+                       backend_instance_id = ?, updated_at = ? WHERE id = ?""",
+                       (self.backend_instance_id, utc_now(), run_id))
+            return True
+
+    def page_candidate_keys(self, run_id: str, page_index: int) -> list[str]:
+        with self.connect() as db:
+            rows = db.execute("SELECT candidate_key, model_crop_path FROM records WHERE run_id = ? AND page_index = ?",
+                              (run_id, page_index)).fetchall()
+        return [row['candidate_key'] for row in rows if Path(row['model_crop_path']).is_file()]
 
     def queued_run_count(self) -> int:
         with self.connect() as db:
@@ -248,6 +344,11 @@ class ScanStore:
                 (run_id,),
             ).fetchone()
             return int(row[0]), int(row[1])
+
+    def unstarted_extractions(self, run_id: str) -> list[str]:
+        with self.connect() as db:
+            rows = db.execute("SELECT id FROM records WHERE run_id = ? AND extraction_status = 'not_started' ORDER BY sequence", (run_id,)).fetchall()
+            return [str(row[0]) for row in rows]
 
     def update_run(self, run_id: str, **fields: Any) -> None:
         allowed = {
@@ -367,6 +468,12 @@ class ScanStore:
             ).fetchone()
             if not metadata or metadata['status'] in {'cancelling', 'cancelled'}:
                 return None
+            page = db.execute("SELECT stage1_modules FROM page_progress WHERE run_id = ? AND page_index = ?",
+                              (run_id, int(event["page_index"]))).fetchone()
+            modules = json.loads(page[0] or "[]") if page else []
+            module_index = self._match_module(event.get("marker_bbox_full_image"), modules)
+            if not modules:
+                module_index = int(event.get("module_index") or 0) or None
             sequence = db.execute(
                 "SELECT COUNT(*) FROM records WHERE run_id = ?", (run_id,)
             ).fetchone()[0] + 1
@@ -387,8 +494,6 @@ class ScanStore:
                 )
                 ON CONFLICT(run_id, page_index, candidate_key) DO UPDATE SET
                     module_index = excluded.module_index,
-                    fai = excluded.fai,
-                    spc = excluded.spc,
                     page_width = excluded.page_width,
                     page_height = excluded.page_height,
                     model_bbox = excluded.model_bbox,
@@ -404,7 +509,7 @@ class ScanStore:
                     event["candidate_key"],
                     sequence,
                     *(tuple(metadata[key] for key in ("project", "revision", "author", "drawing_date"))),
-                    int(event.get("module_index") or 0),
+                    module_index,
                     int(event["page_index"]),
                     event.get("fai_number"),
                     event.get("spc_code"),
@@ -454,6 +559,10 @@ class ScanStore:
 
     def save_stage1_progress(self, run_id: str, event: dict[str, Any]) -> None:
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run = db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if not run or run[0] in {'cancelling', 'cancelled', 'interrupted'}:
+                return
             db.execute(
                 """INSERT INTO page_progress(
                     run_id, page_index, page_width, page_height,
@@ -474,6 +583,18 @@ class ScanStore:
                     json.dumps(event.get("modules", [])),
                 ),
             )
+            modules = event.get("modules", [])
+            rows = db.execute("SELECT id, marker_bbox FROM records WHERE run_id = ? AND page_index = ?",
+                              (run_id, int(event["page_index"]))).fetchall()
+            for row in rows:
+                try:
+                    marker = json.loads(row["marker_bbox"] or "null")
+                    if marker is None:
+                        continue
+                    index = self._match_module(marker, modules)
+                except (TypeError, ValueError):
+                    index = None
+                db.execute("UPDATE records SET module_index = ? WHERE id = ?", (index, row["id"]))
 
     def save_stage2_progress(self, run_id: str, event: dict[str, Any]) -> None:
         page_index = int(event["page_index"])
@@ -593,7 +714,7 @@ class ScanStore:
         return self._serialize_record(dict(row)) if row else None
 
     def create_manual_record(self, run_id: str, event: dict[str, Any]) -> str:
-        """Persist a user-selected region recognized by a focused Stage 2 call."""
+        """Persist a user-selected region associated with a Spire FAI marker."""
         candidate_key = str(event["candidate_key"])
         record_id = f"{run_id}-p{int(event['page_index'])}-{candidate_key}"
         now = utc_now()
@@ -811,7 +932,8 @@ class ScanStore:
             row = db.execute(
                 "SELECT records.*, runs.status AS run_status FROM records JOIN runs ON runs.id = records.run_id WHERE records.id = ?", (record_id,)
             ).fetchone()
-            if not row or row['run_status'] in {'cancelling', 'cancelled'} or row["crop_sha256"] == crop_sha256:
+            if (not row or row['run_status'] in {'cancelling', 'cancelled'} or
+                    (row["crop_sha256"] == crop_sha256 and row["extraction_status"] != 'not_started')):
                 return None
             version = int(row["crop_version"] or 0) + 1
             db.execute(

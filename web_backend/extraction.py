@@ -3,13 +3,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import itertools
 import os
+import queue
 import re
 import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +30,7 @@ FIELDS = {
     "fai", "spc", "description", "nominal", "usl", "lsl",
     "hundred_percent", "dc", "points",
 }
-PROMPT_VERSION = "inspection-crop-v5-diamond-tolerance-to-usl"
+PROMPT_VERSION = "inspection-crop-v7-nonthinking-examples"
 SYSTEM_PROMPT = """你是机械工程图纸检验记录的视觉字段抽取器。只根据用户提供的这张检验截图识别字段，不推测图片中没有明确显示的内容。
 
 必须只输出一个合法 JSON 对象，不要 Markdown、代码围栏、解释或额外字段。格式：
@@ -36,18 +38,29 @@ SYSTEM_PROMPT = """你是机械工程图纸检验记录的视觉字段抽取器�
 
 fields 可包含以下任意键：fai、spc、description、nominal、usl、lsl、hundred_percent、dc、points；这些字段都是可选的，并非每张截图都会出现。没有证据的字段可以省略，也可以返回 value=null、status=not_found。每个实际返回的字段使用 value、status、evidence、confidence。value 仅为可见原文字符串或 null；status 只能是 found、not_found、unreadable、ambiguous；confidence 为 0 到 1。
 
+识别顺序与归属：
+1. 找到红色矩形框圈出的 FAI，这是本条记录的唯一目标，读取框内 FAI 编号。
+2. 首先检查该 FAI 标记紧邻的位置，寻找同组的 SPC 标记并读取其中代码。只有明确属于该 FAI 的 SPC 才能填写；附近没有 SPC 时留空，模糊或归属不明时标为 unreadable 或 ambiguous。不要使用邻近其他 FAI 的 SPC。即使没有找到 SPC，也必须继续识别当前 FAI 对应的其他字段。
+3. 围绕红框中的 FAI 找到属于它的尺寸标注、几何公差框、说明文字和测量范围。结合标记的成组关系、引线、箭头和测量范围确认归属，不要仅凭距离最近就认定对应关系。截图中可能有多个 FAI 和相似公差框，不得混入其他检验点的内容。无法确认归属时标为 ambiguous，不要猜测。
+
 字段定义：
 - fai：与该检验要求关联的 FAI 编号/标记。
-- spc：与该 FAI 同组的 SPC 代码/标记。仅在关联关系明确时填写。
+- spc：先在红框 FAI 旁寻找同组的 SPC 标记，填写其中代码。仅在关联关系明确时填写。
 - description：只填写与检验项关联的独立文字说明、特征名称或检验指令。单独的尺寸标注（例如“0.88 ±0.10”）属于 nominal/usl/lsl，不能复制到 description；没有独立文字说明时留空/ not_found。
-- nominal：尺寸标注中的名义值/基本值。例如“0.88 ±0.10”中的 nominal 是“0.88”。
+- nominal：当前 FAI 对应的普通尺寸标注中的名义值/基本值。例如“0.88 ±0.10”中的 nominal 是“0.88”。单独矩形框包围的基本尺寸（例如方框内 2.956），确认属于当前 FAI 时填写 nominal="2.956"；方框本身不提供上、下偏差。不要将几何公差框中的公差值填入 nominal。
 - usl、lsl：普通尺寸公差填写相对于 nominal 的有符号偏差，不填写计算后的绝对边界。对于“0.88 ±0.10”，必须输出 usl="+0.10"、lsl="-0.10"；严禁计算或输出“0.98”和“0.78”。对于“0.88 +0.05/-0.02”，必须分别原样输出 usl="+0.05"、lsl="-0.02"。只有单侧公差时，只填写图上明确给出的那一侧，另一侧为 not_found。若图纸直接标出明确的上/下偏差，按其上、下方向保留符号；不得把偏差加减到 nominal 上换算绝对极限值。只有无法辨认正负方向时才标为 ambiguous/unreadable，不得静默丢弃符号或把同一个无符号值同时填入 USL 和 LSL。
-- 特殊规则：如果当前 FAI 对应的公差框中出现小菱形/平行四边形几何公差符号，且其后紧跟公差数值（例如符号后为“0.20”），必须把这个数值原样填入 usl（例如 usl="0.20"），即使没有 nominal 或数值没有正号；lsl 留空/not_found。此规则优先于普通 USL/LSL 的正负偏差规则。不要把符号本身填入字段，也不要把该数值误当成 nominal。
+- 几何公差特殊规则：如果红框 FAI 对应的是带几何公差符号的分格公差框，无论是轮廓度、位置度、平面度等符号，都把该框中对应的公差数值原样填入 usl，即使没有 nominal 或数值没有正号；例如 [轮廓度符号 | 0.25 | B | C] 填 usl="0.25"，lsl 留空/not_found。B、C 等基准字母及几何公差符号不是数值，不要填入 nominal、usl 或 lsl。不要把几何公差值填入 nominal。公差框含多行或多个公差值时，只有能确认当前 FAI 对应哪一个值才填写；否则标为 ambiguous。此规则优先于普通尺寸偏差规则。
 - hundred_percent：明确的 100% 检验标记或文字。
 - dc：明确的 DC 标记。
-- points：明确列出的测量点/位置编号或范围，保留原文。
+- points：明确属于当前 FAI 的测量点/位置编号或范围，保留原文；例如对应公差框下方的 C↔D。
 
-关键规则：并非每张截图都包含上述所有字段，尤其 DC 可能完全不存在。未出现时可以省略该键，也可返回 value=null、status=not_found；出现但不可辨认时为 unreadable；无法确认它属于当前 FAI 时为 ambiguous。不要为了满足字段清单而虚构占位值；不要从常识推测、不要把表格上下文当成图片证据。普通尺寸公差栏严格记录带符号的偏差，绝不计算绝对极限值；小菱形/平行四边形几何公差符号后的数值按特殊规则填入 USL。尺寸数值不能重复塞入 description。只有 status=found 且 value 有直接视觉证据时才给出非空 value。evidence 用简短文字指出图中依据；无证据时为空字符串。"""
+示例仅用于说明字段映射，不能当作实际截图的证据或照抄数值：
+示例一：红框 FAI 为 9，同组 SPC 为 I，对应普通尺寸为 0.88 ±0.10，没有独立说明文字：
+{"fields":{"fai":{"value":"9","status":"found","evidence":"红框 FAI 9","confidence":1.0},"spc":{"value":"I","status":"found","evidence":"FAI 旁 SPC I","confidence":1.0},"description":{"value":null,"status":"not_found","evidence":"","confidence":0.0},"nominal":{"value":"0.88","status":"found","evidence":"尺寸 0.88 ±0.10","confidence":1.0},"usl":{"value":"+0.10","status":"found","evidence":"尺寸 ±0.10 上偏差","confidence":1.0},"lsl":{"value":"-0.10","status":"found","evidence":"尺寸 ±0.10 下偏差","confidence":1.0}}}
+示例二：红框 FAI 为 740，附近没有同组 SPC，对应几何公差框为 [轮廓度符号 | 0.25 | B | C]：
+{"fields":{"fai":{"value":"740","status":"found","evidence":"红框 FAI 740","confidence":1.0},"spc":{"value":null,"status":"not_found","evidence":"","confidence":0.0},"description":{"value":null,"status":"not_found","evidence":"","confidence":0.0},"nominal":{"value":null,"status":"not_found","evidence":"","confidence":0.0},"usl":{"value":"0.25","status":"found","evidence":"对应轮廓度公差框 0.25","confidence":1.0},"lsl":{"value":null,"status":"not_found","evidence":"","confidence":0.0}}}
+
+关键规则：并非每张截图都包含上述所有字段，尤其 DC 可能完全不存在。未出现时可以省略该键，也可返回 value=null、status=not_found；出现但不可辨认时为 unreadable；无法确认它属于当前 FAI 时为 ambiguous。不要为了满足字段清单而虚构占位值；不要从常识推测、不要把表格上下文当成图片证据。普通尺寸公差栏严格记录带符号的偏差，绝不计算绝对极限值；几何公差框中的公差数值按特殊规则填入 USL。尺寸数值不能重复塞入 description。只有 status=found 且 value 有直接视觉证据时才给出非空 value。evidence 用简短文字指出图中依据；无证据时为空字符串。"""
 
 
 def _model_config() -> tuple[str, str, str]:
@@ -137,8 +150,9 @@ def _call_model(
                         {
                             "type": "text",
                             "text": (
-                                "请抽取这张检验项截图中有直接证据的字段。红色矩形框标出本条记录的 FAI 标记；"
-                                "只提取与框内 FAI 及其同组 SPC 明确对应的参数。依据图中的引线、标注和空间关系确认归属，"
+                                "请抽取这张检验项截图中有直接证据的字段。先找到红色矩形框内的 FAI，"
+                                "再在它旁边寻找同组 SPC 标记及代码；然后围绕这个 FAI 确认对应的尺寸、几何公差框、说明和测量范围。"
+                                "只提取与框内 FAI 明确对应的参数。依据图中的引线、标注和空间关系确认归属，"
                                 "不要把邻近其他 FAI/SPC 或其他尺寸项的内容并入本条记录。红框是定位提示，不是字段值来源；"
                                 "所有字段仍须有图中直接证据。"
                             ),
@@ -150,6 +164,7 @@ def _call_model(
             "temperature": 0,
             "max_tokens": 1600,
             "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": False},
         }
     ).encode("utf-8")
     request = urllib.request.Request(
@@ -245,9 +260,33 @@ def _run_extraction(
         EXTRACTION_DURATION.observe(time.perf_counter() - started)
 
 
-_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen-vl-extract")
+_EXTRACTION_QUEUE: queue.PriorityQueue[tuple[int, int, Future[Any], tuple[Any, ...]]] = queue.PriorityQueue()
+_QUEUE_SEQUENCE = itertools.count()
 _FUTURES: dict[Future[Any], str] = {}
 _FUTURES_LOCK = threading.Lock()
+_WORKER: threading.Thread | None = None
+
+
+def _extraction_worker() -> None:
+    while True:
+        _, _, future, args = _EXTRACTION_QUEUE.get()
+        try:
+            if future.set_running_or_notify_cancel():
+                try:
+                    result = _run_extraction(*args)
+                except BaseException as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+        finally:
+            _EXTRACTION_QUEUE.task_done()
+
+
+def _start_worker_locked() -> None:
+    global _WORKER
+    if _WORKER is None or not _WORKER.is_alive():
+        _WORKER = threading.Thread(target=_extraction_worker, name="qwen-vl-extract", daemon=True)
+        _WORKER.start()
 
 
 def cancel_queued_extractions(run_id: str) -> None:
@@ -265,7 +304,7 @@ def _forget_future(future: Future[Any]) -> None:
         _FUTURES.pop(future, None)
 
 
-def queue_record_extraction(store: ScanStore, run_id: str, record_id: str) -> bool:
+def queue_record_extraction(store: ScanStore, run_id: str, record_id: str, *, priority: bool = False) -> bool:
     endpoint, model, api_key = _model_config()
     proxy_url = get_enabled_proxy_url()
     record = store.get_record(run_id, record_id)
@@ -283,12 +322,13 @@ def queue_record_extraction(store: ScanStore, run_id: str, record_id: str) -> bo
     if prepared is None:
         return False
     EXTRACTION_QUEUED.inc()
-    future = _EXECUTOR.submit(
-        _run_extraction, store, prepared, record_id, endpoint, model, api_key, proxy_url
-    )
+    future: Future[Any] = Future()
     with _FUTURES_LOCK:
         _FUTURES[future] = run_id
+        _start_worker_locked()
     future.add_done_callback(_forget_future)
+    _EXTRACTION_QUEUE.put((0 if priority else 1, next(_QUEUE_SEQUENCE), future,
+                           (store, prepared, record_id, endpoint, model, api_key, proxy_url)))
     # Cancellation can race between database preparation and submission.
     if store.cancellation_requested(run_id):
         future.cancel()

@@ -33,6 +33,7 @@ class TaskQueue:
             self.lock_file.close()
             self.lock_file = None
             raise RuntimeError("已有 PDF 调度器运行；请使用单个后端进程") from exc
+        self.store.rebase_run_paths(self.data_dir)
         self.store.recover_interrupted_runs()
         self.thread = threading.Thread(target=self._run, name="pdf-scheduler", daemon=True)
         self.thread.start()
@@ -61,19 +62,18 @@ class TaskQueue:
                     continue
                 RUNS_QUEUED.set(self.store.queued_run_count())
                 started = time.perf_counter()
-                ready_records: list[tuple[str, str]] = []
-                process_pdf_run(self.store, run_id, lambda owner, record: ready_records.append((owner, record)))
+                process_pdf_run(self.store, run_id, self.on_record)
                 RUNS_QUEUED.set(self.store.queued_run_count())
                 run = self.store.get_run(run_id)
                 if run and run["status"] == "extracting":
-                    # Preserve the pipeline order: recognize every page first,
-                    # then submit field extraction jobs to the one-slot executor.
-                    for owner, record_id in ready_records:
-                        self.on_record(owner, record_id)
                     while not self.stopping.is_set():
+                        # Recover records saved before a queue submission was interrupted.
+                        for record_id in self.store.unstarted_extractions(run_id):
+                            self.on_record(run_id, record_id)
                         pending, failed = self.store.extraction_counts(run_id)
                         if not pending:
-                            self.store.update_run(run_id, status="partial_failed" if failed else "completed")
+                            current = self.store.get_run(run_id)
+                            self.store.update_run(run_id, status="partial_failed" if failed or (current and current.get("error")) else "completed")
                             break
                         time.sleep(0.5)
                     run = self.store.get_run(run_id)

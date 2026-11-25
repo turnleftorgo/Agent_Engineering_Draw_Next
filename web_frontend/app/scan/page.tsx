@@ -89,6 +89,7 @@ type ProgressPage = {
 };
 
 type ScanProgress = {
+  stage1_pending?: number;
   stage1_module_count: number;
   candidate_count: number;
   refined_count: number;
@@ -762,12 +763,9 @@ export default function ScanPage() {
             return;
           }
           if (pointer.backend_instance_id !== health.backend_instance_id) {
-            window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
-            activeRunIdRef.current = null;
-            setRun(null);
-            setSelectedId(null);
-            setIsRestoring(false);
-            return;
+            window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify({
+              ...pointer, backend_instance_id: health.backend_instance_id,
+            }));
           }
           try {
             await refreshRun(pointer.run_id);
@@ -803,7 +801,7 @@ export default function ScanPage() {
     if (isRestoring || !run || run.status === 'interrupted' || run.status === 'cancelled') return;
     const extractionActive = run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing');
     const refinementActive = run.progress.pages.some((page) => page.active_refinements?.length);
-    if ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && !extractionActive && !refinementActive) return;
+    if ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && !extractionActive && !refinementActive && !run.progress.stage1_pending) return;
     let cancelled = false;
     let timer = 0;
     let delay = 900;
@@ -835,17 +833,6 @@ export default function ScanPage() {
       setError('请选择 PDF 文件');
       return;
     }
-    let previousPointer: ActiveRunPointer | null = null;
-    try {
-      previousPointer = JSON.parse(
-        window.localStorage.getItem(ACTIVE_RUN_STORAGE_KEY) ?? 'null',
-      ) as ActiveRunPointer | null;
-    } catch {
-      previousPointer = null;
-    }
-    window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
-    activeRunIdRef.current = null;
-    setRun(null);
     setUploading(true);
     setError('');
     closePreview();
@@ -867,21 +854,9 @@ export default function ScanPage() {
       const pointer: ActiveRunPointer = { run_id: created.run_id, backend_instance_id: created.backend_instance_id };
       activeRunIdRef.current = created.run_id;
       window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify(pointer));
+      setViewPage(1);
       setRun(null);
       setIsRestoring(false);
-      if (previousPointer?.run_id && previousPointer.run_id !== created.run_id) {
-        try {
-          const cleanupResponse = await fetch(
-            apiUrl(`/api/runs/${previousPointer.run_id}`),
-            { method: 'DELETE' },
-          );
-          if (!cleanupResponse.ok) {
-            setError('新 PDF 已开始处理，但旧扫描缓存清理失败');
-          }
-        } catch {
-          setError('新 PDF 已开始处理，但旧扫描缓存清理失败');
-        }
-      }
       await refreshRun(created.run_id);
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : 'PDF 上传失败');
@@ -903,6 +878,22 @@ export default function ScanPage() {
       if (activeRunIdRef.current === runId) setError(cancelError instanceof Error ? cancelError.message : '取消任务失败');
     } finally {
       setCancelling(false);
+    }
+  };
+
+  const resumeRun = async () => {
+    if (!run) return;
+    const runId = run.id;
+    setError('');
+    try {
+      const response = await fetch(apiUrl(`/api/runs/${runId}/resume`), { method: 'POST' });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { detail?: string } | null;
+        throw new Error(body?.detail || '继续处理失败');
+      }
+      await refreshRun(runId);
+    } catch (resumeError) {
+      if (activeRunIdRef.current === runId) setError(resumeError instanceof Error ? resumeError.message : '继续处理失败');
     }
   };
 
@@ -1076,7 +1067,10 @@ export default function ScanPage() {
       setViewModule(index + 1);
       setViewMode('module');
     },
-  })) ?? [];
+  })).sort((a, b) =>
+    ((b.box[2] - b.box[0]) * (b.box[3] - b.box[1])) -
+    ((a.box[2] - a.box[0]) * (a.box[3] - a.box[1]))
+  ) ?? [];
   const moduleRecords = run?.records.filter((record) =>
     record.page_index === currentPage && record.module_index === viewModule,
   ) ?? [];
@@ -1117,7 +1111,7 @@ export default function ScanPage() {
       : [(record.effective_bbox[0] + record.effective_bbox[2]) / 2, (record.effective_bbox[1] + record.effective_bbox[3]) / 2],
     kind: 'circle',
     label: record.fai ?? '—',
-    // Keep the provisional hand-drawn marker black until Stage 2 resolves it.
+    // Keep the provisional hand-drawn marker black until Spire identifies the FAI.
     selected: !pageManualPendingRecords.some((pending) => pending.id === record.id) && activeAuditRecord?.id === record.id,
     onMouseEnter: () => {
       setHoveredAuditId(record.id);
@@ -1298,17 +1292,14 @@ export default function ScanPage() {
         0,
       )
     : 0;
-  const currentPageCompletedModuleCount = progressPage
-    ? Object.values(progressPage.stage2_modules).filter((module) => !module.status || module.status === 'ok').length
-    : 0;
   const currentPageFailedModuleCount = progressPage
     ? Object.values(progressPage.stage2_modules).filter((module) => module.status && module.status !== 'ok').length
     : 0;
   const currentPageRefinedCount = run?.records.filter(
     (record) => record.page_index === currentPage,
   ).length ?? 0;
-  const currentPagePercent = currentPageModuleCount
-    ? Math.min(100, Math.round((currentPageCompletedModuleCount / currentPageModuleCount) * 100))
+  const currentPagePercent = currentPageCandidateCount
+    ? Math.min(100, Math.round((currentPageRefinedCount / currentPageCandidateCount) * 100))
     : 0;
 
   return (
@@ -1320,10 +1311,12 @@ export default function ScanPage() {
         </div>
         <div className="scan-progress" aria-live="polite">
           <span className={`status-dot status-${run?.status ?? 'idle'}`} />
-          {isRestoring ? <strong>正在恢复任务…</strong> : run ? <><strong>{run.status === 'queued' ? '正在排队中' : run.status === 'extracting' ? '正在提取字段' : run.status === 'completed' ? '处理完成' : run.status === 'partial_failed' ? '字段提取部分失败' : run.status === 'failed' ? '处理失败' : run.status === 'interrupted' ? '任务已中断' : run.status === 'cancelling' ? '正在取消…' : run.status === 'cancelled' ? '已取消' : '正在处理'}</strong>{run.status === 'queued' && run.queue_position != null ? <span>{run.queue_position > 0 ? `前面还有 ${run.queue_position} 个任务` : '即将开始处理'}</span> : <span>第 {run.current_page || 0}/{run.total_pages || '—'} 页</span>}<span className="progress-file">{run.pdf_name}</span></> : <span>等待 PDF</span>}
+          {isRestoring ? <strong>正在恢复任务…</strong> : run ? <><strong>{run.status === 'queued' ? '正在排队中' : run.status === 'extracting' ? '正在提取字段' : run.status === 'completed' || run.status === 'partial_failed' ? '处理完成' : run.status === 'failed' ? '处理失败' : run.status === 'interrupted' ? '任务已中断' : run.status === 'cancelling' ? '正在取消…' : run.status === 'cancelled' ? '已取消' : '正在处理'}</strong>{run.status === 'queued' && run.queue_position != null ? <span>{run.queue_position > 0 ? `前面还有 ${run.queue_position} 个任务` : '即将开始处理'}</span> : <span>第 {run.current_page || 0}/{run.total_pages || '—'} 页</span>}<span className="progress-file">{run.pdf_name}</span></> : <span>等待 PDF</span>}
         </div>
         <div className="scan-header-actions">
           <button className={`audit-mode-toggle ${auditMode ? 'is-active' : ''}`} type="button" aria-pressed={auditMode} disabled={!run || uploading || isRestoring} onClick={toggleAuditMode}>{auditMode ? '退出审核模式' : '审核模式'}</button>
+          {run && ['interrupted', 'cancelled', 'partial_failed', 'failed'].includes(run.status) &&
+            <button className="upload-compact" type="button" disabled={uploading || isRestoring} onClick={() => void resumeRun()}>继续处理</button>}
           {run && (['queued', 'rendering', 'processing', 'extracting', 'cancelling'].includes(run.status) ||
             ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing'))) ?
             <button className="cancel-run-button" type="button" disabled={cancelling || run.status === 'cancelling' || uploading} onClick={() => void cancelRun()}>{cancelling || run.status === 'cancelling' ? '正在取消…' : '取消任务'}</button> :
@@ -1363,11 +1356,11 @@ export default function ScanPage() {
             <thead><tr><th>No.</th><th>Module</th><th>Page</th><th>FAI</th><th>SPC</th><th>Description</th><th>Nominal</th><th>USL</th><th>LSL</th><th>SPC截图</th><th>100%</th><th>DC</th><th>Points</th></tr></thead>
             <tbody>
               {run?.records.map((record, index) => (
-                <tr key={record.id} className={`${selectedId === record.id ? 'is-selected ' : ''}${record.extraction_status === 'queued' || record.extraction_status === 'processing' ? 'is-ai-filling' : ''}`} onClick={() => selectRecord(record, 'page', true)}>
+                <tr key={record.id} className={`${selectedId === record.id ? 'is-selected ' : ''}${record.extraction_status === 'processing' ? 'is-ai-filling' : ''}`} onClick={() => selectRecord(record, 'page', true)}>
                   <td>{index + 1}</td>
                   <td><EditableCell value={record.module} onSave={(value) => updateRecordField(record.id, 'module', value)} /></td>
                   <td>page {record.page_index}</td>
-                  <td className="fai-value"><EditableCell value={record.fai} onSave={(value) => updateRecordField(record.id, 'fai', value)} />{record.recovery_status === 'max_rounds_exhausted' && <small title="自动扩框达到最大轮数，请审核截图是否完整"> 待审核</small>}</td>
+                  <td className="fai-value"><EditableCell value={record.fai} onSave={(value) => updateRecordField(record.id, 'fai', value)} /></td>
                   <td><EditableCell value={record.spc} onSave={(value) => updateRecordField(record.id, 'spc', value)} /></td>
                   <td className="description-cell"><EditableCell value={record.description} onSave={(value) => updateRecordField(record.id, 'description', value)} /></td>
                   <td><EditableCell value={record.nominal} onSave={(value) => updateRecordField(record.id, 'nominal', value)} /></td>
@@ -1563,7 +1556,6 @@ export default function ScanPage() {
           )}
           {draggingFile && <div className="drop-overlay">松开以开始扫描 PDF</div>}
           {error && <div className="scan-error">{error}</div>}
-          {run?.error && <div className="scan-error">{run.error}</div>}
         </section>
       </section>
       {previewRecord && previewAnchor && <CropPreview record={previewRecord} anchor={previewAnchor} onClose={closePreview} />}

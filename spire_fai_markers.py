@@ -1,4 +1,4 @@
-"""Spire.PDF text-layer hints for Stage 2; draws only red/blue rectangles."""
+"""Spire.PDF text markers and deterministic FAI-centred Stage 2 seed crops."""
 from __future__ import annotations
 
 import argparse
@@ -11,18 +11,8 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 
-SPIRE_PROMPT_APPENDIX = """
-
-【PDF 文字定位辅助框】
-输入是当前模块的原始工程图，只额外绘制了红色矩形和蓝色矩形。
-红框提示 FAI 文字及编号所在位置；蓝框提示 SPC 文字及代码所在位置。
-框由 PDF 文字坐标和边距估算，可能误检、漏检或被模块/分块边缘裁切。
-这些框不是最终集群边界，也不证明 FAI/SPC 配对。自行读取原图中的编号和代码，
-根据原图的尺寸标注、引线、箭头和目标结构判断归属及完整整体 bbox。
-图上未额外添加数字、字母、配对线或其他文字。不要将彩色框当作工程图线条。
-必须检查所有原始 FAI 标记，包括没有彩色框的标记；说明文字中的 FAI 不算标记。
-marker_bbox 仍框住实际 FAI 圆形标记，bbox 仍覆盖完整关联链和物理目标。
-"""
+DEFAULT_SEED_MARKER_SCALE = 10.0
+DEFAULT_SEED_MIN_PAGE_FRACTION = 0.12
 
 
 def _center(box: list[float]) -> tuple[float, float]:
@@ -143,7 +133,10 @@ def load_page_markers(path: Path | None, page_index: int, image_size: tuple[int,
             if len(box) != 4 or not all(math.isfinite(v) for v in box) or marker["kind"] not in {"FAI", "SPC"}:
                 continue
             mapped = [box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy]
-            markers.append({**marker, "bbox": mapped})
+            mapped = [max(0, mapped[0]), max(0, mapped[1]),
+                      min(image_size[0], mapped[2]), min(image_size[1], mapped[3])]
+            if mapped[0] < mapped[2] and mapped[1] < mapped[3]:
+                markers.append({**marker, "bbox": mapped})
         return {"status": "ok", "markers": markers}
     except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
         return {**empty, "error": f"{type(exc).__name__}: {exc}"}
@@ -175,6 +168,84 @@ def draw_marker_hints(image: Image.Image, markers: list[dict]) -> Image.Image:
         if box[0] < box[2] and box[1] < box[3]:
             draw.rectangle(box, outline=(220, 0, 0) if marker["kind"] == "FAI" else (0, 90, 230), width=stroke)
     return annotated
+
+
+def _same_marker(left: dict, right: dict) -> bool:
+    a, b = left["bbox"], right["bbox"]
+    intersection = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    areas = [(box[2] - box[0]) * (box[3] - box[1]) for box in (a, b)]
+    return min(areas) > 0 and max(areas) <= 2 * min(areas) and intersection / min(areas) >= .65
+
+
+def generate_seed_candidates(
+    page_hints: dict, page_size: tuple[int, int],
+    marker_scale: float = DEFAULT_SEED_MARKER_SCALE,
+    min_page_fraction: float = DEFAULT_SEED_MIN_PAGE_FRACTION,
+) -> dict:
+    """Build once per page; numbers alone never identify or merge distinct markers."""
+    width, height = page_size
+    if width <= 0 or height <= 0 or not math.isfinite(marker_scale) or marker_scale < 1:
+        raise ValueError("Invalid page size or seed marker scale")
+    if not math.isfinite(min_page_fraction) or not 0 < min_page_fraction <= 1:
+        raise ValueError("Seed minimum page fraction must be within (0, 1]")
+    messages = {
+        "no_text": "PDF 本页没有可提取文字层，无法用 Spire 生成 FAI 初始框；请使用带文字层的 PDF。",
+        "error": "Spire 本页文字提取失败，无法生成 FAI 初始框；请检查 spire_extraction.log。",
+        "unavailable": "缺少或无法读取 Spire 提取结果，无法生成 FAI 初始框；请检查依赖及提取日志。",
+    }
+    status = page_hints.get("status", "unavailable")
+    if status != "ok":
+        return {"status": status, "message": messages.get(status, messages["unavailable"]),
+                "candidates": [], "rejected": []}
+    groups: list[list[dict]] = []
+    rejected = []
+    for marker in page_hints["markers"]:
+        if marker["kind"] != "FAI":
+            continue
+        if not re.fullmatch(r"\d{1,6}", str(marker.get("value") or "")):
+            rejected.append({"marker": marker, "reason": "missing_fai_number"})
+            continue
+        group = next((g for g in groups if any(_same_marker(marker, m) for m in g)), None)
+        if group is None:
+            groups.append([marker])
+        else:
+            group.append(marker)
+    candidates = []
+    spcs = [m for m in page_hints["markers"] if m["kind"] == "SPC" and m.get("value")]
+    for group in groups:
+        if len({m["value"] for m in group}) != 1:
+            rejected.append({"markers": group, "reason": "conflicting_fai_numbers"})
+            continue
+        marker = group[0]
+        b = marker["bbox"]
+        cx, cy = _center(b)
+        diameter = max(b[2] - b[0], b[3] - b[1])
+        side = max(marker_scale * diameter, min_page_fraction * min(page_size))
+        seed = [max(0, math.floor(cx - side / 2)), max(0, math.floor(cy - side / 2)),
+                min(width, math.ceil(cx + side / 2)), min(height, math.ceil(cy + side / 2))]
+        # Proximity is diagnostic evidence only. Field extraction must confirm SPC
+        # from the final crop; do not persist a speculative code as an established field.
+        nearby_spcs = sorted((m for m in spcs if math.dist(_center(m["bbox"]), (cx, cy)) <= 3 * diameter),
+                             key=lambda m: math.dist(_center(m["bbox"]), (cx, cy)))
+        candidates.append({"marker_id": marker["id"], "fai_number": marker["value"],
+                           "marker_bbox_full_image": list(b), "initial_bbox_full_image": seed,
+                           "spc_code": None, "spc_candidates": nearby_spcs,
+                           "source_marker_ids": [m["id"] for m in group]})
+    return {"status": "needs_review" if rejected else "ok", "candidates": candidates, "rejected": rejected,
+            "message": f"{len(rejected)} 个 FAI 文字候选缺少编号或编号冲突，未自动提交 Stage 3。" if rejected else ""}
+
+
+def select_seed_in_region(seeds: list[dict], focus_box: list[int]) -> dict:
+    """Manual selection must intersect a real FAI marker, never infer a leader relation."""
+    x1, y1, x2, y2 = focus_box
+    matches = []
+    for seed in seeds:
+        b = seed["marker_bbox_full_image"]
+        if min(x2, b[2]) > max(x1, b[0]) and min(y2, b[3]) > max(y1, b[1]):
+            matches.append(seed)
+    if len(matches) != 1:
+        raise ValueError("请让选区包含一个可读取编号的 FAI 标记；当前没有唯一匹配，手动选框已保留。")
+    return matches[0]
 
 
 if __name__ == "__main__":

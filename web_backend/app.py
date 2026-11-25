@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shutil
 import time
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -14,7 +16,7 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 from PIL import Image, ImageDraw
@@ -22,14 +24,13 @@ from openpyxl import Workbook
 from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
-from .orchestrator import run_log
+from .orchestrator import run_log, stage1_pending
 from .extraction import cancel_queued_extractions, queue_record_extraction
-from .model_settings import PROXY_ENABLED, PROXY_URL
 from .store import ScanStore
 from .logging_config import logger, request_id_context
 from .metrics import HTTP_DURATION, HTTP_REQUESTS
 from .task_queue import TaskQueue
-from qwen_module_fai_pipeline import detect_fai_in_user_region
+from spire_fai_markers import generate_seed_candidates, load_page_markers, select_seed_in_region
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -59,15 +60,6 @@ cors_origins = [
     ).split(",")
     if origin.strip()
 ]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
 @app.middleware("http")
 async def observe_http(request, call_next):
     if request.url.path == "/metrics":
@@ -100,22 +92,14 @@ def metrics():
     return Response(content=generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
 
-@app.middleware("http")
-async def reject_runs_from_previous_backend(request, call_next):
-    path_parts = request.url.path.strip("/").split("/")
-    if len(path_parts) >= 3 and path_parts[:2] == ["api", "runs"]:
-        run_id = path_parts[2]
-        run = STORE.get_run(run_id)
-        if (
-            request.method not in {"DELETE", "OPTIONS"}
-            and run
-            and run.get("backend_instance_id") != BACKEND_INSTANCE_ID
-        ):
-            return JSONResponse(
-                status_code=410,
-                content={"detail": "该任务属于已停止的后端进程，无法恢复"},
-            )
-    return await call_next(request)
+_UPLOAD_MATCH_LOCK = threading.Lock()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class CropUpdate(BaseModel):
@@ -168,17 +152,25 @@ def create_run(pdf: UploadFile = File(...)) -> dict[str, Any]:
     try:
         limit = int(os.environ.get("CLAW_VIEW_MAX_PDF_BYTES", str(256 * 1024 * 1024)))
         size = 0
+        digest = hashlib.sha256()
         with pdf_path.open("wb") as destination:
             while chunk := pdf.file.read(1024 * 1024):
                 size += len(chunk)
                 if size > limit:
                     raise HTTPException(status_code=413, detail="PDF 文件超过大小限制")
+                digest.update(chunk)
                 destination.write(chunk)
         with pdf_path.open("rb") as source:
             is_pdf = source.read(5) == b"%PDF-"
         if not is_pdf:
             raise HTTPException(status_code=400, detail="上传文件不是有效 PDF")
-        STORE.create_run(run_id, pdf.filename, pdf_path, run_dir)
+        with _UPLOAD_MATCH_LOCK:
+            existing = STORE.latest_matching_pdf(digest.hexdigest())
+            if existing:
+                shutil.rmtree(run_dir, ignore_errors=True)
+                return {"run_id": existing["id"], "status": existing["status"],
+                        "backend_instance_id": BACKEND_INSTANCE_ID, "restored": True}
+            STORE.create_run(run_id, pdf.filename, pdf_path, run_dir, digest.hexdigest())
     except Exception:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
@@ -189,7 +181,26 @@ def create_run(pdf: UploadFile = File(...)) -> dict[str, Any]:
         "run_id": run_id,
         "status": "queued",
         "backend_instance_id": BACKEND_INSTANCE_ID,
+        "restored": False,
     }
+
+
+@app.post("/api/runs/{run_id}/resume")
+def resume_run(run_id: str) -> dict[str, str]:
+    run = STORE.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="扫描任务不存在")
+    if stage1_pending(run_id):
+        raise HTTPException(status_code=409, detail="上一轮页面处理仍在结束，请稍后重试")
+    if not Path(run['pdf_path']).is_file():
+        raise HTTPException(status_code=404, detail="原 PDF 文件不存在，无法继续")
+    if run['status'] not in {'cancelled', 'interrupted', 'partial_failed', 'failed'}:
+        raise HTTPException(status_code=409, detail="当前任务状态无法继续")
+    cancel_queued_extractions(run_id)
+    if not STORE.resume_run(run_id):
+        raise HTTPException(status_code=409, detail="当前任务状态无法继续")
+    TASK_QUEUE.wakeup.set()
+    return {"status": "queued"}
 
 
 @app.get("/api/runs/{run_id}")
@@ -200,8 +211,10 @@ def get_run(run_id: str) -> dict[str, Any]:
     run["queue_position"] = STORE.queue_ahead(run_id) if run["status"] == "queued" else None
     run.pop("pdf_path", None)
     run.pop("run_dir", None)
+    run.pop("browser_id", None)  # Existing databases may retain the retired column.
     run["records"] = [public_record(item) for item in STORE.list_records(run_id)]
     progress = STORE.get_progress(run_id)
+    progress["stage1_pending"] = stage1_pending(run_id)
     for page in progress["pages"]:
         page_index = page["page_index"]
         page["overview_url"] = f"/api/runs/{run_id}/progress/{page_index}/overview"
@@ -283,30 +296,18 @@ def detect_manual_audit_record(
     if x2 - x1 < 12 or y2 - y1 < 12:
         raise HTTPException(status_code=422, detail="手动画框区域过小")
 
-    # Keep visual context around the hand-drawn seed so Stage 2 can associate
-    # the selected feature with the FAI callout and its annotation.
-    pad = max(160, (x2 - x1), (y2 - y1))
-    cx1, cy1 = max(0, x1 - pad), max(0, y1 - pad)
-    cx2, cy2 = min(width, x2 + pad), min(height, y2 + pad)
-    context = page.crop((cx1, cy1, cx2, cy2))
+    # Manual association uses the same PDF markers and never calls a Stage 2 model.
+    hints = load_page_markers(Path(run["run_dir"]) / "spire_markers.json", page_index, page.size)
+    plan = generate_seed_candidates(hints, page.size)
+    if not plan["candidates"]:
+        raise HTTPException(status_code=422, detail=plan["message"] or "本页没有可读取编号的 FAI 标记。")
     try:
-        cluster = detect_fai_in_user_region(
-            context,
-            [x1 - cx1, y1 - cy1, x2 - cx1, y2 - cy1],
-            proxy_url=PROXY_URL if PROXY_ENABLED else "",
-        )
-    except (ValueError, RuntimeError) as exc:
+        seed = select_seed_in_region(plan["candidates"], [x1, y1, x2, y2])
+    except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        run_log(run_id, f"manual Stage 2 detection failed: {type(exc).__name__}: {exc}", component="API")
-        raise HTTPException(status_code=502, detail="Stage 2 FAI 识别失败，请保留选框后重试") from exc
-
-    bx1, by1, bx2, by2 = [round(value) for value in cluster.bbox_pixels]
-    bbox = [max(0, cx1 + bx1), max(0, cy1 + by1), min(width, cx1 + bx2), min(height, cy1 + by2)]
-    marker_bbox = None
-    if cluster.marker_bbox_pixels:
-        mx1, my1, mx2, my2 = [round(value) for value in cluster.marker_bbox_pixels]
-        marker_bbox = [max(0, cx1 + mx1), max(0, cy1 + my1), min(width, cx1 + mx2), min(height, cy1 + my2)]
+    marker_bbox = [round(v) for v in seed["marker_bbox_full_image"]]
+    bbox = [min(x1, marker_bbox[0]), min(y1, marker_bbox[1]),
+            max(x2, marker_bbox[2]), max(y2, marker_bbox[3])]
 
     progress = STORE.get_progress(run_id)
     page_progress = next((item for item in progress["pages"] if item["page_index"] == page_index), None)
@@ -347,13 +348,13 @@ def detect_manual_audit_record(
         "page_height": height,
         "bbox": bbox,
         "marker_bbox": marker_bbox,
-        "fai": cluster.fai_number,
-        "spc": cluster.spc_code,
-        "description": cluster.description or None,
+        "fai": seed["fai_number"],
+        "spc": None,
+        "description": None,
         "crop_path": str(crop_path.resolve()),
         "source_page_path": str(page_path.resolve()),
     })
-    _queue_extraction_safely(run_id, record_id)
+    _queue_extraction_safely(run_id, record_id, priority=True)
     record = STORE.get_record(run_id, record_id)
     return public_record(record) if record else {}
 
@@ -571,7 +572,7 @@ def update_crop(run_id: str, record_id: str, request: CropUpdate) -> dict[str, A
                 )
         crop.save(crop_path)
     STORE.save_user_crop(record_id, [x1, y1, x2, y2], crop_path)
-    queued = _queue_extraction_safely(run_id, record_id)
+    queued = _queue_extraction_safely(run_id, record_id, priority=True)
     updated = STORE.get_record(run_id, record_id)
     run_log(
         run_id,
@@ -583,9 +584,9 @@ def update_crop(run_id: str, record_id: str, request: CropUpdate) -> dict[str, A
     return public_record(updated) if updated else {}
 
 
-def _queue_extraction_safely(run_id: str, record_id: str) -> bool:
+def _queue_extraction_safely(run_id: str, record_id: str, *, priority: bool = False) -> bool:
     try:
-        return queue_record_extraction(STORE, run_id, record_id)
+        return queue_record_extraction(STORE, run_id, record_id, priority=priority)
     except Exception as exc:
         record = STORE.get_record(run_id, record_id)
         if record:

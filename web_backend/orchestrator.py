@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -24,6 +25,76 @@ POPPLER_BIN = Path(
     "/Users/macsuper/.cache/codex-runtimes/codex-primary-runtime/"
     "dependencies/bin/override"
 )
+
+_STAGE1_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage1-modules")
+_STAGE1_PENDING: dict[str, int] = {}
+_STAGE1_LOCK = threading.Lock()
+
+
+def stage1_pending(run_id: str) -> int:
+    with _STAGE1_LOCK:
+        return _STAGE1_PENDING.get(run_id, 0)
+
+
+def submit_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path,
+                  page_index: int, page_total: int, spire_markers: Path | None) -> None:
+    with _STAGE1_LOCK:
+        _STAGE1_PENDING[run_id] = _STAGE1_PENDING.get(run_id, 0) + 1
+    future = _STAGE1_EXECUTOR.submit(_run_stage1, store, run_id, page_path, output_dir,
+                                     page_index, page_total, spire_markers)
+    def finished(done):
+        with _STAGE1_LOCK:
+            remaining = _STAGE1_PENDING.get(run_id, 1) - 1
+            if remaining:
+                _STAGE1_PENDING[run_id] = remaining
+            else:
+                _STAGE1_PENDING.pop(run_id, None)
+        try:
+            done.result()
+        except RunCancelled:
+            pass
+        except Exception:
+            logger.exception("Stage 1 background task failed", extra={"run_id": run_id})
+    future.add_done_callback(finished)
+
+
+def _run_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path,
+                page_index: int, page_total: int, spire_markers: Path | None) -> None:
+    ensure_active(store, run_id)
+    stage_dir = output_dir / "stage1_parallel"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    event_path = stage_dir / "events.jsonl"
+    command = build_pipeline_command(page_path, stage_dir, event_path, page_index, page_total, spire_markers)
+    command.append("--stage1-only")
+    with (stage_dir / "pipeline.log").open("w", encoding="utf-8") as log_handle:
+        process = subprocess.Popen(command, cwd=PROJECT_DIR, env={**os.environ,
+            "CLAW_VIEW_PROXY_URL": get_enabled_proxy_url() or ""}, stdout=log_handle,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            while process.poll() is None:
+                ensure_active(store, run_id)
+                time.sleep(0.25)
+            ensure_active(store, run_id)
+        finally:
+            stop_process(process)
+    events = [json.loads(line) for line in event_path.read_text().splitlines()] if event_path.exists() else []
+    event = next((item for item in events if item.get("type") == "stage1_complete"), None)
+    if event is None:
+        from PIL import Image
+        with Image.open(page_path) as image:
+            width, height = image.size
+        fallback = stage_dir / "fallback.png"
+        shutil.copyfile(page_path, fallback)
+        event = {"page_index": page_index, "page_width": width, "page_height": height,
+                 "visualization_path": str(page_path), "modules": [{"id": 1,
+                 "description": "未分区", "bbox_pixels": [0, 0, width, height],
+                 "bbox_normalized": [0, 0, 1000, 1000], "crop_path": "fallback.png"}]}
+        run_log(run_id, f"page {page_index}: Stage 1 failed; using whole-page module; see {stage_dir / 'pipeline.log'}")
+    for module in event.get("modules", []):
+        module["crop_path"] = str(Path("stage1_parallel") / module["crop_path"])
+    ensure_active(store, run_id)
+    store.save_stage1_progress(run_id, event)
+    run_log(run_id, f"page {page_index}: Stage 1 modules ready")
 
 
 def executable(name: str) -> str:
@@ -138,7 +209,7 @@ def prepare_spire_markers(pdf_path: Path, output: Path, store: ScanStore, run_id
             if process.returncode == 0 and output.is_file():
                 run_log(run_id, "Spire PDF marker extraction complete")
                 return output
-            run_log(run_id, "Spire extraction unavailable; Stage 2 will use original module images. See spire_extraction.log")
+            run_log(run_id, "Spire extraction unavailable; Stage 2 cannot generate FAI seeds. See spire_extraction.log")
             return None
         finally:
             stop_process(process)
@@ -216,18 +287,6 @@ def consume_new_events(
                     )
             elif event_type == "stage2_module_complete":
                 store.save_stage2_progress(run_id, event)
-                if int(event.get("page_index") or 0) == 1:
-                    metadata_result = store.consolidate_page1_metadata(
-                        run_id, int(event.get("module_total") or 0)
-                    )
-                    if logger and metadata_result.get("status") == "complete":
-                        logger(
-                            "page 1 metadata consolidated: filled=%s conflicts=%s"
-                            % (
-                                metadata_result.get("filled", []),
-                                metadata_result.get("conflicts", []),
-                            )
-                        )
                 store.update_run(
                     run_id,
                     current_module=int(event.get("module_index", 0)),
@@ -279,7 +338,14 @@ def process_pdf_run(
         validate_pdf(pdf_path)
         run_log(run_id, f"rendering PDF: {pdf_path.name}")
         render_started = time.perf_counter()
-        pages = render_pdf(pdf_path, run_dir / "pages", store, run_id)
+        saved_pages = sorted((run_dir / "pages").glob("page-*.png"),
+                             key=lambda path: int(path.stem.rsplit("-", 1)[-1]))
+        if run.get("resume_requested") and run.get("total_pages") and len(saved_pages) == run["total_pages"]:
+            pages = saved_pages
+        else:
+            if run.get("resume_requested") and saved_pages and store.list_records(run_id):
+                raise RuntimeError("已保存的页面不完整，无法安全恢复已有截图坐标")
+            pages = render_pdf(pdf_path, run_dir / "pages", store, run_id)
         STAGE_DURATION.labels("render").observe(time.perf_counter() - render_started)
         if not pages:
             raise RuntimeError("PDF 中没有可处理的页面")
@@ -290,12 +356,17 @@ def process_pdf_run(
         store.update_run(run_id, status="processing", total_pages=len(pages))
         hint_started = time.perf_counter()
         run_log(run_id, "reading PDF text-layer FAI/SPC markers with Spire")
-        spire_markers = prepare_spire_markers(pdf_path, run_dir / "spire_markers.json", store, run_id)
+        saved_markers = run_dir / "spire_markers.json"
+        spire_markers = saved_markers if run.get("resume_requested") and saved_markers.is_file() else prepare_spire_markers(pdf_path, saved_markers, store, run_id)
         STAGE_DURATION.labels("spire_markers").observe(time.perf_counter() - hint_started)
+        page_issues = []
 
         for page_index, page_path in enumerate(pages, start=1):
             page_started = time.perf_counter()
             ensure_active(store, run_id)
+            if on_record_ready:
+                for record_id in store.unstarted_extractions(run_id):
+                    on_record_ready(run_id, record_id)
             store.update_run(
                 run_id,
                 current_page=page_index,
@@ -306,10 +377,44 @@ def process_pdf_run(
             output_dir = run_dir / "pipeline" / f"page_{page_index:04d}"
             events_file = output_dir / "ui_events.jsonl"
             output_dir.mkdir(parents=True, exist_ok=True)
+            previous_summary = {}
+            if run.get("resume_requested"):
+                try:
+                    previous_summary = json.loads((output_dir / "pipeline_results.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+            with store.connect() as db:
+                progress = db.execute("SELECT stage1_modules FROM page_progress WHERE run_id = ? AND page_index = ?",
+                                      (run_id, page_index)).fetchone()
+            if not progress or not json.loads(progress[0] or '[]'):
+                submit_stage1(store, run_id, page_path, output_dir, page_index, len(pages), spire_markers)
+            saved_keys = store.page_candidate_keys(run_id, page_index) if run.get("resume_requested") else []
+            submitted_count = previous_summary.get("stage3", {}).get("submitted_crop_count", 0)
+            results = previous_summary.get("stage3", {}).get("results", [])
+            expected_keys = {item.get("candidate_key") for item in results if item.get("candidate_key")}
+            saved_complete = (len(results) == submitted_count and len(expected_keys) == len(results)
+                              and expected_keys.issubset(saved_keys))
+            if previous_summary.get("status") == "ok" and saved_complete:
+                run_log(run_id, f"page {page_index}: reusing completed results")
+                continue
+            if previous_summary.get("status") == "partial_error":
+                if results and saved_complete and all(item.get("status") in {"finished", "max_rounds_exhausted", "boundary_exhausted"} for item in results):
+                    if previous_summary.get("message"):
+                        page_issues.append(f"第 {page_index} 页：{previous_summary['message']}")
+                    run_log(run_id, f"page {page_index}: reusing existing FAI results")
+                    continue
+            if run.get("resume_requested"):
+                events_file.write_text('', encoding='utf-8')
+                (output_dir / "pipeline_results.json").write_text('{"status":"processing"}', encoding='utf-8')
             log_path = output_dir / "pipeline.log"
             command = build_pipeline_command(
                 page_path, output_dir, events_file, page_index, len(pages), spire_markers
             )
+            command.append("--seeds-only")
+            if run.get("resume_requested"):
+                skip_file = output_dir / "resume_skip_candidates.json"
+                skip_file.write_text(json.dumps(saved_keys), encoding='utf-8')
+                command.extend(["--skip-candidates-file", str(skip_file)])
             with log_path.open("w", encoding="utf-8") as log_handle:
                 process = subprocess.Popen(
                     command,
@@ -347,10 +452,23 @@ def process_pdf_run(
                     if process.stdout:
                         process.stdout.close()
                 run_log(run_id, f"page {page_index}/{len(pages)} pipeline exited with code {process.returncode}")
+            summary_path = output_dir / "pipeline_results.json"
+            try:
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                summary = {}
+            if summary.get("status") not in {None, "ok"} or process.returncode != 0:
+                detail = summary.get("message") or "图纸处理未完整结束，请检查本页 pipeline.log。"
+                page_issues.append(f"第 {page_index} 页：{detail}")
+                store.update_run(run_id, error="\n".join(page_issues))
             STAGE_DURATION.labels("page_pipeline").observe(time.perf_counter() - page_started)
             # A partial pipeline result still yields valid refined rows. Continue pages.
 
-        store.update_run(run_id, status="extracting", current_page=len(pages))
+        if page_issues and not store.list_records(run_id):
+            store.update_run(run_id, status="failed", error="\n".join(page_issues))
+            return
+        store.update_run(run_id, status="extracting", current_page=len(pages),
+                         error="\n".join(page_issues) or None)
         run_log(run_id, "page recognition complete; waiting for field extraction")
     except RunCancelled:
         run_log(run_id, "cancellation requested")

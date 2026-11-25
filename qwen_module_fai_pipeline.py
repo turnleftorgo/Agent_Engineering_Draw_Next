@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Streaming dual-model pipeline with single-agent crop recovery."""
+"""Stage 1 module detection, deterministic Spire seeds, and Stage 3 crop recovery."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Iterable
@@ -23,7 +23,8 @@ from dotenv import load_dotenv
 
 import qwen_fai_cluster_detector as fai
 from spire_fai_markers import (
-    SPIRE_PROMPT_APPENDIX, draw_marker_hints, load_page_markers, markers_in_region,
+    DEFAULT_SEED_MARKER_SCALE, DEFAULT_SEED_MIN_PAGE_FRACTION,
+    draw_marker_hints, generate_seed_candidates, load_page_markers, markers_in_region,
 )
 
 
@@ -34,55 +35,6 @@ DEFAULT_ENDPOINT = os.environ.get("CLAW_VIEW_ENDPOINT", "")
 DEFAULT_MODEL = os.environ.get("CLAW_VIEW_MODEL", "")
 DEFAULT_RECOVERY_MODEL = os.environ.get("CLAW_VIEW_RECOVERY_MODEL") or DEFAULT_MODEL
 DEFAULT_API_KEY = os.environ.get("CLAW_VIEW_API_KEY", "")
-
-PAGE_ONE_METADATA_PROMPT = """
-
-【仅 PDF 第 1 页：图纸元数据补充识别】
-在完成当前 module 的原有 FAI 检测任务时，同时检查当前输入的 module 图像中是否能直接看到以下图纸级信息：
-- Project：定位图纸标题栏内标有 “METRIC, Inc.” / “TITLE” 的信息表，在该表格内部最底下一行读取 Project 对应的值。不要用表格外的大标题或相邻字段替代。
-- Revision、Author、Date：定位修订历史表，找到最新且有效的一条修订记录，并从同一行的 REV、AUTHOR、DATE 三列分别读取这三个值。三项必须来自同一行；不要把图纸编号当作 Revision，也不要把修订表的行号、其他行的作者或日期拼进来。
-- 如果修订历史没有明显的最新有效记录，或不能确认 REV、AUTHOR、DATE 属于同一行，这三项都标记为 ambiguous，不要猜选。
-
-本次只允许使用当前 module 图像中实际可见的信息。不要推断当前裁图之外的标题栏或修订历史内容；其他 module 和页面也不是当前字段的证据。并非每个 module 都包含这些信息：未出现时 value=null/status=not_found；可见但无法读清时 value=null/status=unreadable；有多个候选且无法判断时 value=null/status=ambiguous。禁止猜测、补全或自行转换日期格式，保留图纸原文。
-
-在原有 JSON 根对象中增加 page_metadata，不改变 fai_clusters 的结构：
-"page_metadata": {
-  "project": {"value": null, "status": "not_found", "evidence": ""},
-  "revision": {"value": null, "status": "not_found", "evidence": ""},
-  "author": {"value": null, "status": "not_found", "evidence": ""},
-  "date": {"value": null, "status": "not_found", "evidence": ""}
-}
-
-每项 status 只能是 found、not_found、unreadable、ambiguous。只有 status=found 且 value 有直接视觉证据时才填写非空 value；evidence 简短指出当前 module 图像中的依据。"""
-
-PAGE_METADATA_FIELDS = ("project", "revision", "author", "date")
-PAGE_METADATA_STATUSES = {"found", "not_found", "unreadable", "ambiguous"}
-
-
-def normalize_page_metadata(value: Any) -> dict[str, dict[str, str | None]]:
-    """Validate optional page-level metadata without invalidating FAI results."""
-    result: dict[str, dict[str, str | None]] = {}
-    source = value if isinstance(value, dict) else {}
-    for field in PAGE_METADATA_FIELDS:
-        item = source.get(field)
-        if not isinstance(item, dict):
-            result[field] = {"value": None, "status": "not_found", "evidence": ""}
-            continue
-        status = item.get("status")
-        candidate = item.get("value")
-        evidence = item.get("evidence")
-        if status not in PAGE_METADATA_STATUSES:
-            status = "not_found"
-        if not isinstance(candidate, str) or not candidate.strip() or status != "found":
-            candidate = None
-        else:
-            candidate = candidate.strip()[:500]
-        result[field] = {
-            "value": candidate,
-            "status": status,
-            "evidence": evidence.strip()[:500] if isinstance(evidence, str) else "",
-        }
-    return result
 
 RECOVERY_ACTIONS = {"finish", "expand"}
 RECOVERY_SIDES = {"left", "right", "up", "down"}
@@ -245,6 +197,7 @@ class RecoveryCandidate:
     spc_code: str | None = None
     description: str = ""
     target_summary: str = ""
+    source_marker_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -479,15 +432,9 @@ def call_recovery_agent(
             ],
             max_tokens=max_tokens,
             temperature=temperature,
-            top_p=0.95,
-            presence_penalty=0,
-            frequency_penalty=0,
-            reasoning_effort="xhigh",
-            extra_body={
-                "top_k": 20,
-                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "xhigh"},
-                "thinking_token_budget": 1024,
-            },
+            # The old Qwen 27B Stage 3 answered directly. Explicitly disable
+            # thinking here so a new server default cannot turn it back on.
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             response_format=RECOVERY_RESPONSE_FORMAT,
         )
         message = response.choices[0].message
@@ -691,6 +638,7 @@ def recover_crop_candidate(
         "status": status,
         "valid": status == "finished",
         "candidate_key": candidate.key,
+        "source_marker_id": candidate.source_marker_id,
         "module_index": candidate.module_index,
         "cluster_index": candidate.cluster_index,
         "fai_number": candidate.fai_number,
@@ -778,77 +726,6 @@ def call_vision_once(
         extra_body={"chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "xhigh"}},
     )
     return (response.choices[0].message.content or "").strip(), response_metadata(response)
-
-
-def detect_fai_in_user_region(
-    image: Image.Image,
-    focus_box: Iterable[int | float],
-    *,
-    endpoint: str | None = None,
-    model: str | None = None,
-    api_key: str | None = None,
-    proxy_url: str | None = None,
-) -> fai.FAICluster:
-    """Use the existing Stage 2 model/schema to identify a manually selected FAI."""
-    x1, y1, x2, y2 = [round(float(value)) for value in focus_box]
-    x1, x2 = sorted((max(0, min(image.width, x1)), max(0, min(image.width, x2))))
-    y1, y2 = sorted((max(0, min(image.height, y1)), max(0, min(image.height, y2))))
-    if x2 - x1 < 8 or y2 - y1 < 8:
-        raise ValueError("手动画框区域过小")
-
-    highlighted = image.convert("RGB").copy()
-    draw = ImageDraw.Draw(highlighted)
-    stroke = max(3, round(max(image.size) / 900))
-    draw.rectangle((x1, y1, x2, y2), outline=(255, 120, 0), width=stroke)
-    system_prompt = fai.SYSTEM_PROMPT + """
-
-【用户手动画框的聚焦识别模式】
-橙色矩形是用户明确选中的目标提示。只返回与该区域直接对应的 FAI 集群，不要返回画面中的其他 FAI。先检查该区域附近是否有明确 FAI 圆形标记，并按图上证据读取 FAI 编号。marker_bbox 必须框住真实的 FAI 标记，而不是用户橙框。若无法确认该区域对应的 FAI，请返回空 fai_clusters；不得猜编号或把无关 FAI 关联过来。bbox 仍应覆盖目标 FAI 集群及相关内容。
-"""
-    user_prompt = (
-        "请识别橙色框选区域对应的唯一 FAI 集群，并按规定 JSON 返回。"
-        "如果框内/附近没有可确认的 FAI 标记，返回空数组。"
-    )
-    resolved_endpoint = endpoint or os.environ.get("CLAW_VIEW_ENDPOINT", DEFAULT_ENDPOINT)
-    resolved_model = model or os.environ.get("CLAW_VIEW_MODEL", DEFAULT_MODEL)
-    resolved_key = api_key or os.environ.get("CLAW_VIEW_API_KEY", DEFAULT_API_KEY)
-    selected_proxy = proxy_url if proxy_url is not None else os.environ.get("CLAW_VIEW_PROXY_URL")
-    client_kwargs: dict[str, Any] = {
-        "base_url": resolved_endpoint.rstrip("/"),
-        "api_key": resolved_key,
-    }
-    client_kwargs["http_client"] = DefaultHttpxClient(
-        proxy=selected_proxy or None, trust_env=False
-    )
-    client = OpenAI(**client_kwargs)
-    raw, _metadata = call_vision_once(
-        client, resolved_model, system_prompt, user_prompt, highlighted,
-        max_tokens=4096, temperature=0.0,
-    )
-    parsed = fai.parse_response(raw)
-    clusters, invalid = fai.validate_clusters(parsed, image.width, image.height)
-    if not clusters:
-        detail = f"（{len(invalid)} 个模型结果未通过格式校验）" if invalid else ""
-        raise ValueError(f"Stage 2 未能确认该选区对应的 FAI{detail}")
-    def overlap_area(box: list[int] | None) -> int:
-        if not box or len(box) != 4:
-            return 0
-        left, top = max(x1, box[0]), max(y1, box[1])
-        right, bottom = min(x2, box[2]), min(y2, box[3])
-        return max(0, right - left) * max(0, bottom - top)
-
-    clusters.sort(
-        key=lambda cluster: (
-            overlap_area(cluster.marker_bbox_pixels) > 0,
-            overlap_area(cluster.marker_bbox_pixels),
-            overlap_area(cluster.bbox_pixels),
-        ),
-        reverse=True,
-    )
-    chosen = clusters[0]
-    if overlap_area(chosen.marker_bbox_pixels) == 0 and overlap_area(chosen.bbox_pixels) == 0:
-        raise ValueError("Stage 2 返回的 FAI 与手动画框区域不相交")
-    return chosen
 
 
 def save_jpeg(image: Image.Image, path: Path) -> None:
@@ -946,424 +823,72 @@ def stage1_detect_modules(
     return modules, crop_paths, result
 
 
-def save_stage2_crops(
-    image: Image.Image,
-    clusters: list[fai.FAICluster],
-    crop2_dir: Path,
-    module_index: int,
-    module_bbox: Iterable[int | float],
-    on_crop: Callable[[RecoveryCandidate], None] | None = None,
-) -> list[Path]:
-    """Persist crop2 images and immediately publish each recovery candidate."""
-    paths: list[Path] = []
-    for cluster_index, cluster in enumerate(clusters, start=1):
-        x1, y1, x2, y2 = cluster.bbox_pixels
-        filename = (
-            f"module_{module_index:03d}_FAI_"
-            f"{fai.safe_name(cluster.fai_number)}_{cluster_index:03d}.png"
-        )
-        path = crop2_dir / filename
-        image.crop((x1, y1, x2, y2)).save(path)
-        paths.append(path)
-        marker_pixels = getattr(cluster, "marker_bbox_pixels", None)
-        if on_crop is not None:
-            on_crop(
-                RecoveryCandidate(
-                    key=path.stem,
-                    module_index=module_index,
-                    cluster_index=cluster_index,
-                    fai_number=cluster.fai_number,
-                    spc_code=getattr(cluster, "spc_code", None),
-                    description=getattr(cluster, "description", ""),
-                    target_summary=getattr(cluster, "target_summary", ""),
-                    source_crop_path=path,
-                    initial_box=local_box_to_global(
-                        module_bbox, cluster.bbox_pixels
-                    ),
-                    marker_box=(
-                        local_box_to_global(module_bbox, marker_pixels)
-                        if marker_pixels is not None
-                        else None
-                    ),
-                )
-            )
-    return paths
+def group_seed_candidates(seeds: list[dict], module_boxes: list[list[int]]) -> tuple[dict[int, list[dict]], list[dict]]:
+    """Assign once by marker centre; overlap between modules cannot duplicate a job."""
+    groups = {i: [] for i in range(1, len(module_boxes) + 1)}
+    outside = []
+    for seed in seeds:
+        b = seed["marker_bbox_full_image"]
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        owners = [(i, box) for i, box in enumerate(module_boxes, 1)
+                  if box[0] <= cx < box[2] and box[1] <= cy < box[3]]
+        if not owners:
+            outside.append(seed)
+            continue
+        owner, _ = min(owners, key=lambda entry: ((entry[1][2] - entry[1][0]) *
+                                                 (entry[1][3] - entry[1][1]), entry[0]))
+        groups[owner].append(seed)
+    return groups, outside
 
 
-def _stage2_detect_fai_for_module_once(
-    *,
-    client: OpenAI,
-    model: str,
-    module_image: Image.Image,
-    module_path: Path,
-    module_bbox: Iterable[int | float],
-    module_index: int,
-    module_total: int,
-    page_index: int,
-    output_dir: Path,
-    max_tokens: int,
-    temperature: float,
+def stage2_generate_module_seeds(
+    *, full_image: Image.Image, module_image: Image.Image, module_path: Path,
+    module_bbox: list[int], module_index: int, page_index: int, output_dir: Path,
+    seeds: list[dict], marker_hints: list[dict],
     on_crop: Callable[[RecoveryCandidate], None] | None = None,
-    marker_hints: list[dict] | None = None,
 ) -> dict[str, Any]:
+    """Save deterministic page-sized seed crops and submit recovery, without a model."""
+    started = time.perf_counter()
     name = f"module_{module_index:03d}"
     detail_dir = output_dir / "stage2_fai" / name
-    visualization_dir = output_dir / "fai_visualizations"
-    crop2_dir = output_dir / "crop2"
+    crop_dir = output_dir / "crop2"
+    visualization_path = output_dir / "fai_visualizations" / f"{name}_visualization.jpg"
     detail_dir.mkdir(parents=True, exist_ok=True)
-    visualization_dir.mkdir(parents=True, exist_ok=True)
-    crop2_dir.mkdir(parents=True, exist_ok=True)
-
-    metadata_enabled = page_index == 1
-    system_prompt = fai.SYSTEM_PROMPT + SPIRE_PROMPT_APPENDIX
-    user_prompt = fai.USER_PROMPT
-    if metadata_enabled:
-        system_prompt += PAGE_ONE_METADATA_PROMPT
-        user_prompt += " 当前是 PDF 第 1 页；按附加规则检查当前 module 图像中的图纸元数据。"
-    (detail_dir / "system_prompt.txt").write_text(system_prompt, encoding="utf-8")
-    (detail_dir / "user_prompt.txt").write_text(user_prompt, encoding="utf-8")
-    log(
-        f"[Stage 2/3][{module_index}/{module_total}] 27B detecting FAI clusters in "
-        f"{module_path.name} ({module_image.width}x{module_image.height}) ..."
-    )
-    started = time.perf_counter()
-
-    try:
-        hint_started = time.perf_counter()
-        module_image.save(detail_dir / "module_original.png")
-        hints = marker_hints or []
-        model_image = draw_marker_hints(module_image, hints)
-        model_input_path = detail_dir / "model_input.png"
-        model_image.save(model_input_path)
-        write_json(detail_dir / "spire_markers.json", {"markers": hints})
-        hint_elapsed = time.perf_counter() - hint_started
-        log(
-            f"[Stage 2/3][{module_index}/{module_total}] Spire hint input saved "
-            f"({len(hints)} red/blue rectangles, {hint_elapsed:.2f}s)"
-        )
-        raw, metadata = call_vision_once(
-            client,
-            model,
-            system_prompt,
-            user_prompt,
-            model_image,
-            max_tokens,
-            temperature,
-        )
-        elapsed = time.perf_counter() - started
-        (detail_dir / "raw_response.txt").write_text(raw, encoding="utf-8")
-        write_json(detail_dir / "response_metadata.json", metadata)
-        log(
-            f"[Stage 2/3][{module_index}/{module_total}] 27B response received in "
-            f"{elapsed:.1f}s (finish_reason={metadata.get('finish_reason')})"
-        )
-
-        parsed = fai.parse_response(raw)
-        write_json(detail_dir / "parsed_response.json", parsed)
-        page_metadata = (
-            normalize_page_metadata(parsed.get("page_metadata"))
-            if metadata_enabled
-            else None
-        )
-        clusters, invalid = fai.validate_clusters(
-            parsed, module_image.width, module_image.height
-        )
-        crop_paths = save_stage2_crops(
-            module_image,
-            clusters,
-            crop2_dir,
-            module_index,
-            module_bbox,
-            on_crop,
-        )
-        visualization_path = visualization_dir / f"{name}_visualization.jpg"
-        save_jpeg(fai.draw_visualization(module_image, clusters), visualization_path)
-
-        serialized: list[dict[str, Any]] = []
-        for cluster, crop_path in zip(clusters, crop_paths):
-            item = asdict(cluster)
-            item["crop_path"] = str(crop_path.relative_to(output_dir))
-            item["bbox_full_image"] = local_box_to_global(
-                module_bbox, cluster.bbox_pixels
-            ).to_list()
-            item["recovery_key"] = crop_path.stem
-            serialized.append(item)
-
-        result = {
-            "status": "ok" if not invalid else "partial_schema_error",
-            "module_index": module_index,
-            "module_crop_path": str(module_path.relative_to(output_dir)),
-            "elapsed_seconds": round(elapsed, 3),
-            "response_metadata": metadata,
-            "hint_elapsed_seconds": round(hint_elapsed, 3),
-            "model_input_path": str(model_input_path.relative_to(output_dir)),
-            "hint_mode": "spire" if hints else "original",
-            "marker_hint_count": len(hints),
-            "valid_cluster_count": len(clusters),
-            "invalid_cluster_count": len(invalid),
-            "valid_clusters": serialized,
-            "invalid_clusters": invalid,
-            "page_metadata": page_metadata,
-            "visualization_path": str(visualization_path.relative_to(output_dir)),
-        }
-        write_json(detail_dir / "results.json", result)
-        log(
-            f"[Stage 2/3][{module_index}/{module_total}] Found {len(clusters)} valid "
-            f"FAI cluster(s); visualization saved"
-        )
-        return result
-    except Exception as exc:
-        elapsed = time.perf_counter() - started
-        result = {
-            "status": "error",
-            "module_index": module_index,
-            "module_crop_path": str(module_path.relative_to(output_dir)),
-            "elapsed_seconds": round(elapsed, 3),
-            "error": str(exc),
-            "valid_cluster_count": 0,
-            "valid_clusters": [],
-        }
-        write_json(detail_dir / "results.json", result)
-        log(
-            f"[Stage 2/3][{module_index}/{module_total}] ERROR: {exc}; "
-            "detection attempt failed"
-        )
-        return result
-
-
-def stage2_detect_fai_for_module(
-    *, client: OpenAI, model: str, module_image: Image.Image, module_path: Path,
-    module_bbox: Iterable[int | float], module_index: int, module_total: int,
-    page_index: int, output_dir: Path, max_tokens: int, temperature: float,
-    on_crop: Callable[[RecoveryCandidate], None] | None = None,
-    marker_hints: list[dict] | None = None,
-) -> dict[str, Any]:
-    """Retry errors or invalid results once; an empty valid response is successful."""
-    detail_dir = output_dir / "stage2_fai" / f"module_{module_index:03d}"
-    best_partial = None
-    for attempt in range(1, 3):
-        pending: list[RecoveryCandidate] = []
-        result = _stage2_detect_fai_for_module_once(
-            client=client, model=model, module_image=module_image, module_path=module_path,
-            module_bbox=module_bbox, module_index=module_index, module_total=module_total,
-            page_index=page_index, output_dir=output_dir, max_tokens=max_tokens,
-            temperature=temperature, on_crop=pending.append, marker_hints=marker_hints,
-        )
-        attempt_dir = detail_dir / f"attempt_{attempt:02d}"
-        attempt_dir.mkdir(parents=True, exist_ok=True)
-        write_json(attempt_dir / "results.json", result)
-        for filename in ("raw_response.txt", "response_metadata.json", "parsed_response.json"):
-            source = detail_dir / filename
-            if source.is_file():
-                (attempt_dir / filename).write_bytes(source.read_bytes())
-                source.unlink()
-        if result.get("status") == "ok":
-            selected, chosen, selected_attempt = result, pending, attempt_dir
-            break
-        if result.get("status") == "partial_schema_error":
-            best_partial = (result, pending, attempt_dir)
-        log(f"[Stage 2/3][{module_index}/{module_total}] attempt {attempt}/2 failed: {result.get('status')}")
-    else:
-        selected, chosen, selected_attempt = best_partial or (result, pending, attempt_dir)
-    for filename in ("raw_response.txt", "response_metadata.json", "parsed_response.json"):
-        source = selected_attempt / filename
-        if source.is_file():
-            (detail_dir / filename).write_bytes(source.read_bytes())
-    write_json(detail_dir / "results.json", selected)
-    if on_crop is not None and selected.get("status") != "error":
-        for candidate in chosen:
-            on_crop(candidate)
-    return selected
-
-
-def module_needs_tiling(module_size: tuple[int, int], page_size: tuple[int, int]) -> bool:
-    """Split only when the actual module crop exceeds one quarter of the page."""
-    width, height = module_size
-    page_width, page_height = page_size
-    if min(width, height, page_width, page_height) <= 0:
-        raise ValueError("Module and page dimensions must be positive")
-    return width * height * 4 > page_width * page_height
-
-
-def module_tile_boxes(width: int, height: int) -> list[CropBox]:
-    """Four quadrants with a 20% overlap of module width and height."""
-    if width < 2 or height < 2:
-        raise ValueError("A tiled module must be at least 2 pixels in each dimension")
-    left_end = min(width, max(1, round(width * 0.6)))
-    right_start = min(width - 1, max(0, round(width * 0.4)))
-    top_end = min(height, max(1, round(height * 0.6)))
-    bottom_start = min(height - 1, max(0, round(height * 0.4)))
-    return [CropBox(0, 0, left_end, top_end),
-            CropBox(right_start, 0, width, top_end),
-            CropBox(0, bottom_start, left_end, height),
-            CropBox(right_start, bottom_start, width, height)]
-
-
-def map_tile_cluster(cluster: fai.FAICluster, tile: CropBox, module_size: tuple[int, int]) -> fai.FAICluster:
-    """Map the tile-local cluster and marker into the original module."""
-    width, height = module_size
-    def mapped(box: list[int]) -> list[int]:
-        return local_box_to_global(tile.to_list(), box).clamp(width, height).to_list()
-    def normalized(box: list[int]) -> list[float]:
-        return [box[0] * 1000.0 / width, box[1] * 1000.0 / height,
-                box[2] * 1000.0 / width, box[3] * 1000.0 / height]
-    bbox = mapped(cluster.bbox_pixels)
-    marker = mapped(cluster.marker_bbox_pixels) if cluster.marker_bbox_pixels else None
-    return replace(cluster, bbox_pixels=bbox, bbox_normalized=normalized(bbox),
-                   marker_bbox_pixels=marker,
-                   marker_bbox_normalized=normalized(marker) if marker else None)
-
-
-def same_tile_marker(left: fai.FAICluster, right: fai.FAICluster) -> bool:
-    """Identify duplicates by substantial marker overlap, never by number alone."""
-    if not left.marker_bbox_pixels or not right.marker_bbox_pixels:
-        return False
-    a, b = left.marker_bbox_pixels, right.marker_bbox_pixels
-    overlap = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
-    area_a = max(0, a[2] - a[0]) * max(0, a[3] - a[1])
-    area_b = max(0, b[2] - b[0]) * max(0, b[3] - b[1])
-    return bool(min(area_a, area_b) and max(area_a, area_b) <= 2 * min(area_a, area_b)
-                and overlap / min(area_a, area_b) >= 0.65)
-
-
-def merge_tile_metadata(candidates: list[dict[str, Any]]) -> dict[str, dict[str, str | None]]:
-    """Combine project candidates but keep revision, author and date from one tile."""
-    empty = normalize_page_metadata(None)
-    if not candidates:
-        return empty
-    projects = {str(m['project']['value']).strip().casefold(): m['project'] for m in candidates
-                if m['project']['status'] == 'found' and m['project']['value'] and m['project']['evidence']}
-    if len(projects) == 1:
-        empty['project'] = next(iter(projects.values()))
-    elif len(projects) > 1:
-        empty['project'] = {'value': None, 'status': 'ambiguous', 'evidence': 'Conflicting tile values'}
-    row_fields = ('revision', 'author', 'date')
-    rows = {tuple(str(m[k]['value']).strip().casefold() for k in row_fields): m for m in candidates
-            if all(m[k]['status'] == 'found' and m[k]['value'] and m[k]['evidence'] for k in row_fields)}
-    if len(rows) == 1:
-        row = next(iter(rows.values()))
-        for field in row_fields:
-            empty[field] = row[field]
-    elif len(rows) > 1:
-        for field in row_fields:
-            empty[field] = {'value': None, 'status': 'ambiguous', 'evidence': 'Conflicting tile revision rows'}
-    return empty
-
-
-def stage2_detect_fai_for_tiled_module(
-    *, client: OpenAI, model: str, module_image: Image.Image, module_path: Path,
-    module_bbox: Iterable[int | float], module_index: int, module_total: int,
-    page_index: int, output_dir: Path, max_tokens: int, temperature: float,
-    on_crop: Callable[[RecoveryCandidate], None] | None = None,
-    marker_hints: list[dict] | None = None,
-) -> dict[str, Any]:
-    """Detect four overlapping tiles, then publish one merged original module."""
-    started = time.perf_counter()
-    name = f"module_{module_index:03d}"
-    detail_dir = output_dir / 'stage2_fai' / name
-    detail_dir.mkdir(parents=True, exist_ok=True)
-    module_image.save(detail_dir / 'module_original.png')
-    draw_marker_hints(module_image, marker_hints or []).save(detail_dir / 'model_input.png')
-    write_json(detail_dir / 'spire_markers.json', {'markers': marker_hints or []})
-    tile_results: list[dict[str, Any]] = []
-    candidates: list[tuple[int, fai.FAICluster]] = []
-    tile_failures: list[dict[str, Any]] = []
-    invalid_clusters: list[dict[str, Any]] = []
-    metadata_candidates: list[dict[str, Any]] = []
-    cluster_fields = {field.name for field in fields(fai.FAICluster)}
-    for number, tile in enumerate(module_tile_boxes(*module_image.size), start=1):
-        tile_output = detail_dir / 'tiles' / f'tile_{number:02d}'
-        tile_output.mkdir(parents=True, exist_ok=True)
-        tile_path = tile_output / 'input.png'
-        tile_image = module_image.crop(tuple(tile.to_list()))
-        tile_image.save(tile_path)
-        log(f"[Stage 2/3][{module_index}/{module_total}] tile {number}/4 started; box={tile.to_list()}")
-        result = stage2_detect_fai_for_module(
-            client=client, model=model, module_image=tile_image, module_path=tile_path,
-            module_bbox=[0, 0, tile.width, tile.height], module_index=module_index,
-            module_total=module_total, page_index=page_index, output_dir=tile_output,
-            max_tokens=max_tokens, temperature=temperature, on_crop=None,
-            marker_hints=markers_in_region(marker_hints or [], tile.to_list()),
-        )
-        tile_results.append({'tile': number, 'bbox_module': tile.to_list(),
-                             'status': result.get('status'), 'valid_cluster_count': result.get('valid_cluster_count', 0),
-                             'result_path': str((tile_output / 'stage2_fai' / name / 'results.json').relative_to(output_dir))})
-        if result.get('status') != 'ok':
-            tile_failures.append({'tile': number, 'status': result.get('status'),
-                                  'error': result.get('error') or f"{result.get('invalid_cluster_count', 0)} invalid cluster(s)"})
-        invalid_clusters.extend({'tile': number, **item} for item in result.get('invalid_clusters', []))
-        if result.get('page_metadata'):
-            metadata_candidates.append(result['page_metadata'])
-        for item in result.get('valid_clusters', []):
-            cluster = fai.FAICluster(**{key: item[key] for key in cluster_fields})
-            candidates.append((number, map_tile_cluster(cluster, tile, module_image.size)))
-        log(f"[Stage 2/3][{module_index}/{module_total}] tile {number}/4 complete: "
-            f"{result.get('valid_cluster_count', 0)} FAI, status={result.get('status')}")
-
-    # Group only detections from different tiles that overlap at the FAI marker.
-    groups: list[list[tuple[int, fai.FAICluster]]] = []
-    for tile_number, cluster in candidates:
-        matches = [group for group in groups
-                   if all(n != tile_number for n, _ in group)
-                   and any(same_tile_marker(cluster, existing) for _, existing in group)]
-        if matches:
-            matches[0].append((tile_number, cluster))
-        else:
-            groups.append([(tile_number, cluster)])
-
-    merged: list[fai.FAICluster] = []
-    conflicts: list[dict[str, Any]] = []
-    width, height = module_image.size
-    for group in groups:
-        numbers = {c.fai_number.strip().casefold() for _, c in group if c.fai_number and c.fai_number.strip()}
-        if len(numbers) > 1:
-            conflicts.append({'reason': 'conflicting_fai_numbers', 'candidates': [
-                {'tile': n, 'fai_number': c.fai_number, 'marker_bbox_pixels': c.marker_bbox_pixels} for n, c in group]})
-            continue
-        # Prefer a complete result with a known FAI number, then higher confidence.
-        chosen = max((c for _, c in group), key=lambda c: (bool(c.fai_number), c.complete, c.confidence))
-        boxes = [c.bbox_pixels for _, c in group]
-        bbox = [min(b[0] for b in boxes), min(b[1] for b in boxes),
-                max(b[2] for b in boxes), max(b[3] for b in boxes)]
-        normalized = [bbox[0] * 1000.0 / width, bbox[1] * 1000.0 / height,
-                      bbox[2] * 1000.0 / width, bbox[3] * 1000.0 / height]
-        merged.append(replace(chosen, id=len(merged) + 1, bbox_pixels=bbox, bbox_normalized=normalized))
-
-    crop_dir = output_dir / 'crop2'
     crop_dir.mkdir(parents=True, exist_ok=True)
-    crop_paths = save_stage2_crops(module_image, merged, crop_dir, module_index, module_bbox, on_crop)
-    visualization_path = output_dir / 'fai_visualizations' / f'{name}_visualization.jpg'
     visualization_path.parent.mkdir(parents=True, exist_ok=True)
-    save_jpeg(fai.draw_visualization(module_image, merged), visualization_path)
+    module_image.save(detail_dir / "module_original.png")
+    marked = draw_marker_hints(module_image, marker_hints)
+    marked.save(detail_dir / "spire_marked.png")
+    save_jpeg(marked, visualization_path)
+    write_json(detail_dir / "spire_markers.json", {"markers": marker_hints})
     serialized = []
-    for cluster, crop_path in zip(merged, crop_paths):
-        item = asdict(cluster)
-        item['crop_path'] = str(crop_path.relative_to(output_dir))
-        item['bbox_full_image'] = local_box_to_global(module_bbox, cluster.bbox_pixels).to_list()
-        item['recovery_key'] = crop_path.stem
-        serialized.append(item)
-    if len(tile_failures) == 4:
-        status = 'error'
-    elif tile_failures or conflicts:
-        status = 'partial_error'
-    else:
-        status = 'ok'
-    result = {'status': status, 'module_index': module_index,
-              'hint_mode': 'spire' if marker_hints else 'original',
-              'marker_hint_count': len(marker_hints or []),
-              'model_input_path': str((detail_dir / 'model_input.png').relative_to(output_dir)),
-              'module_crop_path': str(module_path.relative_to(output_dir)),
-              'elapsed_seconds': round(time.perf_counter() - started, 3),
-              'split_mode': 'four_overlapping_tiles', 'tile_results': tile_results,
-              'tile_failures': tile_failures, 'tile_conflicts': conflicts,
-              'valid_cluster_count': len(merged), 'valid_clusters': serialized,
-              'invalid_cluster_count': len(invalid_clusters),
-              'invalid_clusters': invalid_clusters,
-              'page_metadata': merge_tile_metadata(metadata_candidates) if page_index == 1 else None,
-              'visualization_path': str(visualization_path.relative_to(output_dir))}
-    write_json(detail_dir / 'results.json', result)
-    log(f"[Stage 2/3][{module_index}/{module_total}] merged {len(merged)} FAI; "
-        f"{len(tile_failures)} tile failure(s), {len(conflicts)} conflict(s), status={status}")
+    for index, seed in enumerate(seeds, 1):
+        marker_id = re.sub(r"[^A-Za-z0-9_-]", "_", seed["marker_id"])
+        key = f"page_{page_index:04d}_FAI_{fai.safe_name(seed['fai_number'])}_{marker_id}"
+        path = crop_dir / f"{key}.png"
+        initial = CropBox(*seed["initial_bbox_full_image"]).clamp(*full_image.size)
+        full_image.crop(tuple(initial.to_list())).save(path)
+        marker = CropBox(*(round(v) for v in seed["marker_bbox_full_image"])).clamp(*full_image.size)
+        # The seed may extend outside its owner module; full-page coordinates are authoritative.
+        local_box = [max(0, initial.x1 - module_bbox[0]), max(0, initial.y1 - module_bbox[1]),
+                     min(module_image.width, initial.x2 - module_bbox[0]),
+                     min(module_image.height, initial.y2 - module_bbox[1])]
+        serialized.append({**seed, "id": index, "recovery_key": key, "bbox_pixels": local_box,
+                           "bbox_full_image": initial.to_list(), "crop_path": str(path.relative_to(output_dir)),
+                           "complete": False, "missing": ["physical_target_not_evaluated"]})
+        if on_crop:
+            on_crop(RecoveryCandidate(key=key, module_index=module_index, cluster_index=index,
+                                     fai_number=seed["fai_number"], source_crop_path=path,
+                                     initial_box=initial, marker_box=marker, spc_code=None,
+                                     source_marker_id=seed["marker_id"]))
+    result = {"status": "ok", "method": "spire_seed", "model_requests": 0,
+              "module_index": module_index, "module_crop_path": str(module_path.relative_to(output_dir)),
+              "elapsed_seconds": round(time.perf_counter() - started, 3),
+              "valid_cluster_count": len(serialized), "valid_clusters": serialized,
+              "invalid_cluster_count": 0, "invalid_clusters": [], "page_metadata": None,
+              "visualization_path": str(visualization_path.relative_to(output_dir))}
+    write_json(detail_dir / "results.json", result)
+    log(f"[Stage 2/3][{module_index}] Spire generated {len(serialized)} seed(s), 0 model requests")
     return result
 
 
@@ -1385,8 +910,12 @@ def run(args: argparse.Namespace) -> int:
         Path(args.spire_markers) if args.spire_markers else None, args.page_index, large_image.size
     )
     write_json(output_dir / "spire_page_markers.json", page_hints)
-    if page_hints["status"] != "ok":
-        log(f"[Spire] {page_hints['status']}; Stage 2 uses original module images without hints")
+    seed_plan = generate_seed_candidates(page_hints, large_image.size, args.seed_marker_scale, args.seed_min_page_fraction)
+    if args.skip_candidates_file:
+        skipped = set(json.loads(Path(args.skip_candidates_file).read_text(encoding="utf-8")))
+        seed_plan["candidates"] = [seed for seed in seed_plan["candidates"] if
+            f"page_{args.page_index:04d}_FAI_{fai.safe_name(seed['fai_number'])}_{re.sub(r'[^A-Za-z0-9_-]', '_', seed['marker_id'])}" not in skipped]
+    write_json(output_dir / "stage2_seed_plan.json", seed_plan)
 
     write_json(
         output_dir / "run_config.json",
@@ -1396,26 +925,69 @@ def run(args: argparse.Namespace) -> int:
             "image_height": large_image.height,
             "endpoint": args.endpoint,
             "front_model": args.model,
-            "stage2_hint_mode": "spire",
+            "stage2_method": "spire_seed",
+            "seed_marker_scale": args.seed_marker_scale,
+            "seed_min_page_fraction": args.seed_min_page_fraction,
             "spire_status": page_hints["status"],
             "recovery_endpoint": args.recovery_endpoint or args.endpoint,
             "recovery_model": args.recovery_model,
             "module_max_tokens": args.module_max_tokens,
-            "fai_max_tokens": args.fai_max_tokens,
             "temperature": args.temperature,
             "recovery_max_rounds": args.recovery_max_rounds,
             "recovery_max_tokens": args.recovery_max_tokens,
+            "recovery_thinking": False,
             "recovery_response_format": "json_schema",
             "recovery_temperature": args.recovery_temperature,
             "recovery_context_fraction": args.recovery_context_fraction,
             "recovery_max_image_edge": args.recovery_max_image_edge,
             "recovery_step_norm": args.recovery_step_norm,
             "recovery_workers": args.recovery_workers,
-            "execution": "streaming dual-model pipeline with single-agent multi-side recovery",
+            "execution": "Spire seed crops with single-agent multi-side recovery",
             "page_index": args.page_index,
             "page_total": args.page_total,
         },
     )
+
+    pipeline_started = time.perf_counter()
+    log(f"[Start] Input: {image_path} ({large_image.width}x{large_image.height})")
+    if args.stage1_only:
+        client = create_openai_client(base_url=args.endpoint, api_key=args.api_key, timeout=args.timeout)
+        modules, module_paths, stage1_result = stage1_detect_modules(
+            client=client, module_detector=module_detector, model=args.model,
+            image=large_image, output_dir=output_dir, max_tokens=args.module_max_tokens,
+            temperature=args.temperature,
+        )
+        _, outside = group_seed_candidates(seed_plan["candidates"], [m.bbox_pixels for m in modules])
+        if outside:
+            index = len(modules) + 1
+            fallback = module_detector.Detection(id=index, description="未分区",
+                bbox_normalized=[0, 0, 1000, 1000], bbox_pixels=[0, 0, large_image.width, large_image.height])
+            crop_path = output_dir / "crop1" / f"module_{index:03d}.png"
+            large_image.save(crop_path)
+            stage1_result["valid_modules"].append({**asdict(fallback), "crop_path": str(crop_path.relative_to(output_dir))})
+            modules.append(fallback)
+            save_jpeg(module_detector.draw_detections(large_image, modules), output_dir / "visualization.jpg")
+        append_jsonl(events_file, {"type": "stage1_complete", "page_index": args.page_index,
+            "page_total": args.page_total, "output_dir": str(output_dir), "page_image": str(image_path),
+            "page_width": large_image.width, "page_height": large_image.height,
+            "module_count": len(modules), "modules": stage1_result.get("valid_modules", []),
+            "visualization_path": str((output_dir / "visualization.jpg").resolve())}, lock=events_lock)
+        return 0 if stage1_result.get("status") == "ok" else 4
+
+    if not seed_plan["candidates"]:
+        save_jpeg(large_image, output_dir / "visualization.jpg")
+        if not args.seeds_only:
+            append_jsonl(events_file, {"type": "stage1_complete", "page_index": args.page_index,
+                         "page_width": large_image.width, "page_height": large_image.height,
+                         "modules": [], "module_count": 0, "visualization_path": str(output_dir / "visualization.jpg")},
+                         lock=events_lock)
+        status = "ok" if seed_plan["status"] == "ok" else "unsupported"
+        message = seed_plan["message"] or "本页没有带有效编号的 FAI 标记，未生成 Stage 3 任务。"
+        write_json(output_dir / "pipeline_results.json", {"status": status, "message": message,
+                   "stage2_method": "spire_seed", "fai_cluster_count": 0, "stage2": [],
+                   "stage3": {"submitted_crop_count": 0, "results": []}, "seed_plan": seed_plan})
+        log(f"[Stage 2/3] {message} No Stage 2 model requests.")
+        return 0 if status == "ok" else 4
 
     front_client = create_openai_client(
         base_url=args.endpoint, api_key=args.api_key, timeout=args.timeout
@@ -1425,36 +997,59 @@ def run(args: argparse.Namespace) -> int:
         api_key=args.api_key,
         timeout=args.timeout,
     )
-    pipeline_started = time.perf_counter()
-    log(f"[Start] Input: {image_path} ({large_image.width}x{large_image.height})")
-    modules, module_paths, stage1_result = stage1_detect_modules(
-        client=front_client,
-        module_detector=module_detector,
-        model=args.model,
-        image=large_image,
-        output_dir=output_dir,
-        max_tokens=args.module_max_tokens,
-        temperature=args.temperature,
-    )
-    append_jsonl(
-        events_file,
-        {
-            "type": "stage1_complete",
-            "page_index": args.page_index,
-            "page_total": args.page_total,
-            "output_dir": str(output_dir),
-            "page_image": str(image_path),
-            "page_width": large_image.width,
-            "page_height": large_image.height,
-            "module_count": len(modules),
-            "modules": stage1_result.get("valid_modules", []),
-            "visualization_path": str((output_dir / "visualization.jpg").resolve()),
-        },
-        lock=events_lock,
-    )
+    if args.seeds_only:
+        module = module_detector.Detection(id=0, description="未分区",
+            bbox_normalized=[0, 0, 1000, 1000], bbox_pixels=[0, 0, large_image.width, large_image.height])
+        crop_path = output_dir / "crop1" / "page.png"
+        crop_path.parent.mkdir(parents=True, exist_ok=True)
+        large_image.save(crop_path)
+        modules, module_paths = [module], [crop_path]
+        stage1_result = {"status": "ok", "valid_modules": []}
+    else:
+        modules, module_paths, stage1_result = stage1_detect_modules(
+            client=front_client,
+            module_detector=module_detector,
+            model=args.model,
+            image=large_image,
+            output_dir=output_dir,
+            max_tokens=args.module_max_tokens,
+            temperature=args.temperature,
+        )
+    seed_groups, outside = group_seed_candidates(seed_plan["candidates"], [m.bbox_pixels for m in modules])
+    if outside:
+        # Retain markers that Stage 1 did not cover, and provide a real module image to the UI.
+        index = len(modules) + 1
+        fallback = module_detector.Detection(id=index, description="Spire FAI outside detected modules",
+                   bbox_normalized=[0, 0, 1000, 1000], bbox_pixels=[0, 0, large_image.width, large_image.height])
+        modules.append(fallback)
+        crop_path = output_dir / "crop1" / f"module_{index:03d}.png"
+        large_image.save(crop_path)
+        module_paths.append(crop_path)
+        stage1_result["valid_modules"].append({**asdict(fallback), "crop_path": str(crop_path.relative_to(output_dir))})
+        stage1_result["valid_module_count"] = len(modules)
+        seed_groups[index] = outside
+        save_jpeg(module_detector.draw_detections(large_image, modules), output_dir / "visualization.jpg")
+        write_json(output_dir / "stage1_modules" / "results.json", stage1_result)
+    if not args.seeds_only:
+        append_jsonl(
+            events_file,
+            {
+                "type": "stage1_complete",
+                "page_index": args.page_index,
+                "page_total": args.page_total,
+                "output_dir": str(output_dir),
+                "page_image": str(image_path),
+                "page_width": large_image.width,
+                "page_height": large_image.height,
+                "module_count": len(modules),
+                "modules": stage1_result.get("valid_modules", []),
+                "visualization_path": str((output_dir / "visualization.jpg").resolve()),
+            },
+            lock=events_lock,
+        )
 
     total = len(module_paths)
-    log(f"[Stage 2/3] Starting 27B FAI detection for {total} module(s)")
+    log(f"[Stage 2/3] Generating Spire seeds for {total} module(s); no model calls")
     stage2_results: list[dict[str, Any]] = []
     recovery_futures: dict[Future[dict[str, Any]], RecoveryCandidate] = {}
     recovery_results: list[dict[str, Any]] = []
@@ -1513,7 +1108,7 @@ def run(args: argparse.Namespace) -> int:
                     refined_relative and (output_dir / refined_relative).is_file()
                 )
                 if (
-                    result.get("status") in {"finished", "max_rounds_exhausted"}
+                    result.get("status") in {"finished", "max_rounds_exhausted", "boundary_exhausted"}
                     and refined_exists
                 ):
                     append_jsonl(
@@ -1540,6 +1135,8 @@ def run(args: argparse.Namespace) -> int:
         for index, (module, module_path) in enumerate(
             zip(modules, module_paths), start=1
         ):
+            if args.seeds_only:
+                index = 0
             append_jsonl(
                 events_file,
                 {
@@ -1553,22 +1150,12 @@ def run(args: argparse.Namespace) -> int:
             )
             with Image.open(module_path) as loaded:
                 module_image = loaded.convert("RGB")
-            use_tiles = module_needs_tiling(module_image.size, large_image.size)
-            detect_module = stage2_detect_fai_for_tiled_module if use_tiles else stage2_detect_fai_for_module
-            module_result = detect_module(
-                client=front_client,
-                model=args.model,
-                module_image=module_image,
-                module_path=module_path,
-                module_bbox=module.bbox_pixels,
-                module_index=index,
-                module_total=total,
-                page_index=args.page_index,
-                output_dir=output_dir,
-                max_tokens=args.fai_max_tokens,
-                temperature=args.temperature,
-                on_crop=submit_recovery,
+            module_result = stage2_generate_module_seeds(
+                full_image=large_image, module_image=module_image, module_path=module_path,
+                module_bbox=module.bbox_pixels, module_index=index, page_index=args.page_index,
+                output_dir=output_dir, seeds=seed_groups[1] if args.seeds_only else seed_groups[index],
                 marker_hints=markers_in_region(page_hints["markers"], module.bbox_pixels),
+                on_crop=submit_recovery,
             )
             stage2_results.append(module_result)
             module_visualization = module_result.get("visualization_path")
@@ -1644,9 +1231,13 @@ def run(args: argparse.Namespace) -> int:
     )
     recovery_unresolved = len(recovery_results) - recovery_finished
     pipeline_result = {
-        "status": "ok" if failed == 0 and recovery_unresolved == 0 and stage1_result.get("status", "ok") == "ok" else "partial_error",
+        "status": "ok" if failed == 0 and recovery_unresolved == 0 and seed_plan["status"] == "ok" and stage1_result.get("status", "ok") == "ok" else "partial_error",
         "elapsed_seconds": round(elapsed, 3),
         "module_count": len(modules),
+        "stage2_method": "spire_seed",
+        "message": "; ".join(part for part in [seed_plan["message"],
+                    f"{recovery_unresolved} 个 FAI 的目标范围未确认完整，请人工审核。" if recovery_unresolved else ""] if part),
+        "seed_plan": seed_plan,
         "fai_cluster_count": total_clusters,
         "failed_module_count": failed,
         "recovery_finished_count": recovery_finished,
@@ -1677,7 +1268,7 @@ def run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Detect modules and FAI clusters with 27B, then stream every crop2 "
+            "Detect modules with a model, generate FAI-centred Spire seeds, then stream every crop2 "
             "through single-agent multi-side crop recovery."
         )
     )
@@ -1705,11 +1296,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional recovery endpoint; defaults to --endpoint",
     )
     parser.add_argument("--module-max-tokens", type=int, default=8192)
-    parser.add_argument("--fai-max-tokens", type=int, default=8192)
+    parser.add_argument("--seed-marker-scale", type=float, default=DEFAULT_SEED_MARKER_SCALE)
+    parser.add_argument("--seed-min-page-fraction", type=float, default=DEFAULT_SEED_MIN_PAGE_FRACTION)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--recovery-max-rounds", type=int, default=6)
-    parser.add_argument("--recovery-max-tokens", type=int, default=4096)
-    parser.add_argument("--recovery-temperature", type=float, default=1.0)
+    parser.add_argument("--recovery-max-tokens", type=int, default=2048)
+    parser.add_argument("--recovery-temperature", type=float, default=0.1)
     parser.add_argument("--recovery-context-fraction", type=float, default=0.5)
     parser.add_argument("--recovery-max-image-edge", type=int, default=2400)
     parser.add_argument("--recovery-step-norm", type=int, default=250)
@@ -1731,6 +1323,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--page-index", type=int, default=1)
     parser.add_argument("--page-total", type=int, default=1)
     parser.add_argument("--spire-markers", help="Spire page marker JSON extracted from the original PDF")
+    parser.add_argument("--skip-candidates-file", help="JSON list of existing FAI candidate IDs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage1-only", action="store_true")
+    mode.add_argument("--seeds-only", action="store_true")
     return parser
 
 
@@ -1739,10 +1335,13 @@ def main() -> int:
     args = parser.parse_args()
     if (
         args.module_max_tokens < 1
-        or args.fai_max_tokens < 1
         or args.recovery_max_tokens < 1
     ):
         parser.error("token limits must be positive")
+    if not 1 <= args.seed_marker_scale <= 100:
+        parser.error("--seed-marker-scale must be within [1, 100]")
+    if not 0 < args.seed_min_page_fraction <= 1:
+        parser.error("--seed-min-page-fraction must be within (0, 1]")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     if args.recovery_max_rounds < 1:

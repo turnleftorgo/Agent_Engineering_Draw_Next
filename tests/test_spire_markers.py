@@ -8,7 +8,8 @@ from unittest.mock import patch
 from PIL import Image
 
 import qwen_module_fai_pipeline as pipeline
-from spire_fai_markers import draw_marker_hints, load_page_markers, markers_in_region, rotate_box
+from spire_fai_markers import (draw_marker_hints, generate_seed_candidates, load_page_markers,
+                               markers_in_region, rotate_box, select_seed_in_region)
 from web_backend import orchestrator
 from web_backend.store import ScanStore
 
@@ -44,42 +45,75 @@ class SpireHintsTests(unittest.TestCase):
         original = Image.new('RGB', (100, 100), 'white')
         self.assertEqual(draw_marker_hints(original, []).tobytes(), original.tobytes())
 
-    def test_model_gets_only_rectangles_and_crops_keep_original_pixels(self):
-        for tiled in (False, True):
-            with self.subTest(tiled=tiled), tempfile.TemporaryDirectory() as folder:
-                output = Path(folder)
-                source = Image.new('RGB', (200, 160), 'white')
-                path = output / 'module.png'
-                source.save(path)
-                original_bytes = source.tobytes()
-                hints = [{'kind': 'FAI', 'id': 'f', 'bbox': [80, 65, 95, 95]},
-                         {'kind': 'SPC', 'id': 's', 'bbox': [105, 65, 120, 95]}]
-                inputs = []
+    def test_seed_size_floor_edges_and_spc_is_only_a_candidate(self):
+        hints = {'status': 'ok', 'markers': [
+            {'kind': 'FAI', 'id': 'f', 'value': '10', 'bbox': [490, 390, 510, 410]},
+            {'kind': 'SPC', 'id': 's', 'value': 'J', 'bbox': [515, 390, 535, 410]}]}
+        seed = generate_seed_candidates(hints, (1000, 800))['candidates'][0]
+        self.assertEqual(seed['initial_bbox_full_image'], [400, 300, 600, 500])
+        self.assertIsNone(seed['spc_code'])
+        self.assertEqual(seed['spc_candidates'][0]['value'], 'J')
+        hints['markers'][0]['bbox'] = [498, 398, 502, 402]
+        seed = generate_seed_candidates(hints, (1000, 800))['candidates'][0]
+        self.assertEqual(seed['initial_bbox_full_image'], [452, 352, 548, 448])
+        hints['markers'][0]['bbox'] = [0, 0, 20, 20]
+        seed = generate_seed_candidates(hints, (1000, 800))['candidates'][0]
+        self.assertEqual(seed['initial_bbox_full_image'], [0, 0, 110, 110])
 
-                def model(client, name, system, user, image, tokens, temperature):
-                    colors = set(image.getdata())
-                    self.assertLessEqual(colors, {(255, 255, 255), (220, 0, 0), (0, 90, 230)})
-                    self.assertIn((220, 0, 0), colors)
-                    self.assertIn((0, 90, 230), colors)
-                    self.assertNotIn('Cxx', system)
-                    inputs.append(image.copy())
-                    return json.dumps({'fai_clusters': [{'id': 1, 'fai_number': '10', 'spc_code': 'J',
-                        'bbox': [0, 0, 1000, 1000], 'marker_bbox': [300, 300, 450, 450],
-                        'description': '', 'arrow_count': 1, 'target_summary': '',
-                        'complete': True, 'missing': [], 'confidence': .9}]}), {}
+    def test_dedup_uses_position_and_rejects_unknown_or_conflicting_numbers(self):
+        def marker(key, value, box):
+            return {'id': key, 'kind': 'FAI', 'value': value, 'bbox': box}
+        hints = {'status': 'ok', 'markers': [
+            marker('a', '10', [100, 100, 120, 120]),
+            marker('duplicate', '10', [101, 100, 121, 120]),
+            marker('elsewhere', '10', [300, 300, 320, 320]),
+            marker('unknown', None, [500, 500, 520, 520]),
+            marker('conflict1', '11', [600, 600, 620, 620]),
+            marker('conflict2', '12', [600, 600, 620, 620])]}
+        result = generate_seed_candidates(hints, (1000, 800))
+        self.assertEqual(result['status'], 'needs_review')
+        self.assertEqual([s['marker_id'] for s in result['candidates']], ['a', 'elsewhere'])
+        self.assertEqual(result['candidates'][0]['source_marker_ids'], ['a', 'duplicate'])
+        self.assertEqual({r['reason'] for r in result['rejected']},
+                         {'missing_fai_number', 'conflicting_fai_numbers'})
+        groups, outside = pipeline.group_seed_candidates(result['candidates'],
+                                                         [[0, 0, 250, 250], [80, 80, 150, 150]])
+        self.assertEqual(groups[1], [])
+        self.assertEqual(groups[2][0]['marker_id'], 'a')
+        self.assertEqual(outside[0]['marker_id'], 'elsewhere')
+        self.assertEqual(select_seed_in_region(result['candidates'], [105, 105, 125, 125])['marker_id'], 'a')
+        for box in ([0, 0, 10, 10], [0, 0, 400, 400]):
+            with self.assertRaises(ValueError):
+                select_seed_in_region(result['candidates'], box)
 
-                function = pipeline.stage2_detect_fai_for_tiled_module if tiled else pipeline.stage2_detect_fai_for_module
-                with patch.object(pipeline, 'call_vision_once', side_effect=model):
-                    result = function(client=None, model='mock', module_image=source, module_path=path,
-                        module_bbox=[0, 0, 200, 160], module_index=1, module_total=1, page_index=2,
-                        output_dir=output, max_tokens=1000, temperature=0, marker_hints=hints)
-                self.assertEqual(result['status'], 'ok')
-                self.assertEqual(len(inputs), 4 if tiled else 1)
-                self.assertEqual(source.tobytes(), original_bytes)
-                for item in result['valid_clusters']:
-                    with Image.open(output / item['crop_path']) as crop:
-                        self.assertEqual(set(crop.getdata()), {(255, 255, 255)})
-                self.assertTrue((output / result['model_input_path']).is_file())
+    def test_seed_crops_use_full_page_clean_pixels_and_preview_only_rectangles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            source = Image.new('RGB', (400, 300), 'white')
+            # Content outside the module must survive in the seed crop.
+            source.putpixel((240, 150), (0, 0, 0))
+            module_box = [100, 100, 200, 200]
+            module = source.crop(module_box)
+            path = output / 'module.png'
+            module.save(path)
+            hints = [{'kind': 'FAI', 'id': 'f', 'value': '10', 'bbox': [140, 140, 160, 160]},
+                     {'kind': 'SPC', 'id': 's', 'value': 'J', 'bbox': [165, 140, 185, 160]}]
+            seeds = generate_seed_candidates({'status': 'ok', 'markers': hints}, source.size)['candidates']
+            submitted = []
+            with patch.object(pipeline, 'call_vision_once', side_effect=AssertionError('Stage 2 called a model')):
+                result = pipeline.stage2_generate_module_seeds(full_image=source, module_image=module,
+                    module_path=path, module_bbox=module_box, module_index=1, page_index=2,
+                    output_dir=output, seeds=seeds, marker_hints=markers_in_region(hints, module_box),
+                    on_crop=submitted.append)
+            self.assertEqual(result['model_requests'], 0)
+            self.assertEqual(len(submitted), 1)
+            self.assertEqual(submitted[0].initial_box.to_list(), [50, 50, 250, 250])
+            self.assertEqual(submitted[0].source_marker_id, 'f')
+            with Image.open(output / result['valid_clusters'][0]['crop_path']) as crop:
+                self.assertEqual(crop.tobytes(), source.crop((50, 50, 250, 250)).tobytes())
+            with Image.open(output / 'stage2_fai/module_001/spire_marked.png') as marked:
+                self.assertEqual(set(marked.getdata()), {(255, 255, 255), (220, 0, 0), (0, 90, 230)})
+            self.assertEqual(set(module.getdata()), {(255, 255, 255)})
 
     def test_spire_subprocess_can_be_cancelled(self):
         original_popen = orchestrator.subprocess.Popen

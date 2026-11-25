@@ -1,4 +1,5 @@
 import tempfile
+import sys
 import threading
 import time
 import unittest
@@ -68,7 +69,7 @@ class CancellationTests(unittest.TestCase):
 
     def test_pipeline_process_is_stopped_and_data_kept(self):
         page=self.root/'page-1.png';page.write_bytes(b'page')
-        with patch.object(orchestrator,'render_pdf',return_value=[page]), patch.object(orchestrator,'prepare_spire_markers',return_value=None), patch.object(orchestrator,'build_pipeline_command',return_value=['/bin/sleep','20']):
+        with patch.object(orchestrator,'render_pdf',return_value=[page]), patch.object(orchestrator,'prepare_spire_markers',return_value=None), patch.object(orchestrator,'submit_stage1'), patch.object(orchestrator,'build_pipeline_command',return_value=[sys.executable, '-c', 'import time; time.sleep(20)']):
             t=threading.Thread(target=orchestrator.process_pdf_run,args=(self.store,'run'))
             t.start();self.wait_status('processing');time.sleep(.1)
             self.store.request_cancellation('run'); t.join(5)
