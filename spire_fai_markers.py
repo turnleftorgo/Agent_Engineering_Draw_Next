@@ -1,4 +1,4 @@
-"""Spire.PDF text markers and deterministic FAI-centred Stage 2 seed crops."""
+"""PyMuPDF text markers and deterministic FAI-centred Stage 2 seed crops."""
 from __future__ import annotations
 
 import argparse
@@ -13,19 +13,31 @@ from PIL import Image, ImageDraw
 
 DEFAULT_SEED_MARKER_SCALE = 10.0
 DEFAULT_SEED_MIN_PAGE_FRACTION = 0.12
+MARKER_SCHEMA_VERSION = 2
+MARKER_EXTRACTOR = "pymupdf"
 
 
 def _center(box: list[float]) -> tuple[float, float]:
     return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
 
 
-def _bounds(fragment: Any) -> list[float] | None:
-    bounds = list(fragment.Bounds)
-    if not bounds:
-        return None
-    box = [min(float(b.X) for b in bounds), min(float(b.Y) for b in bounds),
-           max(float(b.X + b.Width) for b in bounds), max(float(b.Y + b.Height) for b in bounds)]
-    return box if all(math.isfinite(v) for v in box) and box[2] > box[0] and box[3] > box[1] else None
+def _extract_page_words(page: Any, fitz: Any) -> list[dict[str, Any]]:
+    """Extract page words in displayed CropBox top-left coordinates (points)."""
+    page_rect = page.rect
+    rotation_matrix = page.rotation_matrix
+    words: list[dict[str, Any]] = []
+    for entry in page.get_text("words"):
+        text = str(entry[4]).strip()
+        if not text:
+            continue
+        rect = fitz.Rect(entry[0], entry[1], entry[2], entry[3]) * rotation_matrix
+        box = [float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)]
+        if not (all(math.isfinite(v) for v in box) and box[2] > box[0] and box[3] > box[1]):
+            continue
+        if not rect.intersects(page_rect):
+            continue
+        words.append({"text": text, "bbox": box})
+    return words
 
 
 def _value_below(label: dict, words: list[dict], pattern: str) -> dict | None:
@@ -63,29 +75,21 @@ def rotate_box(box: list[float], size: tuple[float, float], rotation: int) -> li
 
 
 def extract_pdf_markers(pdf_path: Path, output: Path) -> dict:
-    # Lazy import keeps image-only CLI operation usable without Spire's native runtime.
-    from spire.pdf import PdfDocument, PdfTextFinder, PdfPageRotateAngle
+    # Lazy import keeps image-only CLI operation usable without PyMuPDF installed.
+    import fitz
 
-    doc = PdfDocument()
     pages = []
-    try:
-        doc.LoadFromFile(str(pdf_path.resolve()))
-        for index in range(doc.Pages.Count):
+    with fitz.open(str(pdf_path.resolve())) as doc:
+        for index, page in enumerate(doc):
             item: dict[str, Any] = {"page_index": index + 1, "markers": []}
             try:
-                page = doc.Pages.get_Item(index)
-                rotation = page.Rotation.value * 90
-                # Extract in a stable frame; Spire's rotated text rectangles are not
-                # the same coordinate frame as Poppler's displayed page.
-                page.Rotation = PdfPageRotateAngle.RotateAngle0
-                size = float(page.ActualSize.Width), float(page.ActualSize.Height)
+                rotation = int(page.rotation) % 360
+                # page.rect is already the displayed (post-rotation) CropBox in points,
+                # matching `pdftoppm -png -cropbox`.
+                size = float(page.rect.width), float(page.rect.height)
                 item["rotation"] = rotation
-                item["size_points"] = list(reversed(size)) if rotation in {90, 270} else list(size)
-                words = []
-                for fragment in PdfTextFinder(page).FindAllText():
-                    text, box = str(fragment.Text).strip(), _bounds(fragment)
-                    if text and box:
-                        words.append({"text": text, "bbox": box})
+                item["size_points"] = [size[0], size[1]]
+                words = _extract_page_words(page, fitz)
                 item["text_fragments"] = len(words)
                 for word in words:
                     kind = word["text"].upper()
@@ -97,15 +101,14 @@ def extract_pdf_markers(pdf_path: Path, output: Path) -> dict:
                         continue
                     item["markers"].append({"id": f"p{index+1:03d}_{len(item['markers'])+1:03d}",
                                             "kind": kind, "value": value["text"] if value else None,
-                                            "bbox": rotate_box(box, size, rotation)})
+                                            "bbox": box})
                 item["status"] = "ok" if words else "no_text"
             except Exception as exc:
                 item.update(status="error", error=f"{type(exc).__name__}: {exc}", markers=[])
             pages.append(item)
-    finally:
-        doc.Close()
-    result = {"schema_version": 1, "source_pdf": str(pdf_path.resolve()),
-              "coordinate_system": "Spire page top-left, points", "pages": pages}
+    result = {"schema_version": MARKER_SCHEMA_VERSION, "extractor": MARKER_EXTRACTOR,
+              "source_pdf": str(pdf_path.resolve()),
+              "coordinate_system": "PyMuPDF displayed CropBox top-left, points", "pages": pages}
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(".tmp")
     temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -189,9 +192,9 @@ def generate_seed_candidates(
     if not math.isfinite(min_page_fraction) or not 0 < min_page_fraction <= 1:
         raise ValueError("Seed minimum page fraction must be within (0, 1]")
     messages = {
-        "no_text": "PDF 本页没有可提取文字层，无法用 Spire 生成 FAI 初始框；请使用带文字层的 PDF。",
-        "error": "Spire 本页文字提取失败，无法生成 FAI 初始框；请检查 spire_extraction.log。",
-        "unavailable": "缺少或无法读取 Spire 提取结果，无法生成 FAI 初始框；请检查依赖及提取日志。",
+        "no_text": "PDF 本页没有可提取文字层，无法生成 FAI 初始框；请使用带文字层的 PDF。",
+        "error": "PDF 本页文字提取失败，无法生成 FAI 初始框；请检查 spire_extraction.log。",
+        "unavailable": "缺少或无法读取 PDF 标记提取结果，无法生成 FAI 初始框；请检查依赖及提取日志。",
     }
     status = page_hints.get("status", "unavailable")
     if status != "ok":
@@ -254,4 +257,4 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     result = extract_pdf_markers(args.pdf, args.output)
-    print(f"Spire: {len(result['pages'])} pages, {sum(len(p['markers']) for p in result['pages'])} marker hints")
+    print(f"PyMuPDF: {len(result['pages'])} pages, {sum(len(p['markers']) for p in result['pages'])} marker hints")

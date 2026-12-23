@@ -8,7 +8,8 @@ from unittest.mock import patch
 from PIL import Image
 
 import qwen_module_fai_pipeline as pipeline
-from spire_fai_markers import (draw_marker_hints, generate_seed_candidates, load_page_markers,
+from spire_fai_markers import (MARKER_EXTRACTOR, MARKER_SCHEMA_VERSION, draw_marker_hints,
+                               extract_pdf_markers, generate_seed_candidates, load_page_markers,
                                markers_in_region, rotate_box, select_seed_in_region)
 from web_backend import orchestrator
 from web_backend.store import ScanStore
@@ -144,6 +145,111 @@ class SpireHintsTests(unittest.TestCase):
                 worker.join(4)
             self.assertFalse(worker.is_alive())
             self.assertEqual(cancelled, [True])
+
+    def test_pymupdf_extracts_per_glyph_tj_without_truncation_or_false_positives(self):
+        import fitz
+
+        doc = fitz.open()
+        page = doc.new_page(width=600, height=400)
+        font = fitz.Font('helv')
+
+        def draw_per_glyph(x, y, text, fontsize=12, y_jitters=None, double_struck=False):
+            cx = x
+            for i, ch in enumerate(text):
+                dy = y_jitters[i] if y_jitters else 0.0
+                page.insert_text((cx, y + dy), ch, fontname='helv', fontsize=fontsize)
+                if double_struck:
+                    page.insert_text((cx + 0.08, y + dy), ch, fontname='helv', fontsize=fontsize)
+                cx += font.text_length(ch, fontsize=fontsize)
+
+        draw_per_glyph(100, 100, 'FAI')
+        draw_per_glyph(100, 116, '1024')
+        draw_per_glyph(160, 100, 'SPC', y_jitters=[0.04, -0.06, 0.04])
+        draw_per_glyph(164, 116, 'AB')
+        draw_per_glyph(280, 100, 'FAIL')
+        draw_per_glyph(280, 116, '99')
+        draw_per_glyph(380, 100, 'SPC', double_struck=True)
+        draw_per_glyph(384, 116, 'J', double_struck=True)
+        # Blank second page with no text layer.
+        doc.new_page(width=400, height=300)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pdf_path = root / 'abbyy_like.pdf'
+            out_path = root / 'markers.json'
+            doc.save(pdf_path)
+            doc.close()
+
+            result = extract_pdf_markers(pdf_path, out_path)
+            self.assertEqual(result['schema_version'], MARKER_SCHEMA_VERSION)
+            self.assertEqual(result['extractor'], MARKER_EXTRACTOR)
+            self.assertEqual(result['pages'][0]['status'], 'ok')
+            self.assertEqual(result['pages'][1]['status'], 'no_text')
+            markers = result['pages'][0]['markers']
+            fais = [m for m in markers if m['kind'] == 'FAI']
+            spcs = [m for m in markers if m['kind'] == 'SPC']
+            self.assertEqual([m['value'] for m in fais], ['1024'])
+            self.assertEqual(sorted(m['value'] for m in spcs), ['AB', 'J'])
+
+            page_hints = load_page_markers(out_path, 1, (1200, 800))
+            plan = generate_seed_candidates(page_hints, (1200, 800))
+            self.assertEqual(plan['status'], 'ok')
+            self.assertEqual([c['fai_number'] for c in plan['candidates']], ['1024'])
+            self.assertEqual([s['value'] for s in plan['candidates'][0]['spc_candidates']], ['AB'])
+
+    def test_pymupdf_handles_rotated_page_with_nonzero_cropbox(self):
+        import fitz
+
+        doc = fitz.open()
+        page = doc.new_page(width=600, height=800)
+        # Text rotated +90 CCW in unrotated coords becomes visually upright under /Rotate 90.
+        page.insert_text((200, 300), 'FAI', fontsize=14, rotate=90)
+        page.insert_text((218, 300), '740', fontsize=14, rotate=90)
+        # Outside CropBox text must be ignored.
+        page.insert_text((15, 20), 'FAI', fontsize=14, rotate=90)
+        page.set_cropbox(fitz.Rect(50, 40, 550, 760))
+        page.set_rotation(90)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pdf_path = root / 'rotated.pdf'
+            out_path = root / 'markers.json'
+            doc.save(pdf_path)
+            doc.close()
+
+            result = extract_pdf_markers(pdf_path, out_path)
+            p1 = result['pages'][0]
+            self.assertEqual(p1['status'], 'ok')
+            self.assertEqual(p1['rotation'], 90)
+            self.assertEqual(p1['size_points'], [720.0, 500.0])
+            self.assertEqual(len(p1['markers']), 1)
+            self.assertEqual(p1['markers'][0]['kind'], 'FAI')
+            self.assertEqual(p1['markers'][0]['value'], '740')
+
+            # Verify mapped marker box covers the actual rendered text pixels.
+            with fitz.open(pdf_path) as check_doc:
+                pix = check_doc[0].get_pixmap(dpi=72)
+                xs, ys = [], []
+                for y in range(pix.height):
+                    for x in range(pix.width):
+                        if pix.pixel(x, y)[0] < 200:
+                            xs.append(x)
+                            ys.append(y)
+            box = p1['markers'][0]['bbox']
+            self.assertLessEqual(box[0], min(xs))
+            self.assertLessEqual(box[1], min(ys))
+            self.assertGreaterEqual(box[2], max(xs))
+            self.assertGreaterEqual(box[3], max(ys))
+
+    def test_orchestrator_invalidates_legacy_v1_marker_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy = root / 'legacy.json'
+            legacy.write_text(json.dumps({'schema_version': 1, 'pages': []}), encoding='utf-8')
+            self.assertFalse(orchestrator._can_reuse_markers(legacy))
+            current = root / 'current.json'
+            current.write_text(json.dumps({'schema_version': MARKER_SCHEMA_VERSION, 'pages': []}), encoding='utf-8')
+            self.assertTrue(orchestrator._can_reuse_markers(current))
 
 
 if __name__ == '__main__':

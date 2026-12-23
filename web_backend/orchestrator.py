@@ -194,6 +194,22 @@ def render_pdf(pdf_path: Path, pages_dir: Path, store: ScanStore, run_id: str) -
     )
 
 
+def _can_reuse_markers(path: Path) -> bool:
+    """Reuse cached markers on resume unless written by a legacy schema (< v2)."""
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    version = data.get("schema_version")
+    if version is not None and version < 2:
+        return False
+    return True
+
+
 def prepare_spire_markers(pdf_path: Path, output: Path, store: ScanStore, run_id: str) -> Path | None:
     """Extract once per PDF in a cancellable native-library subprocess."""
     ensure_active(store, run_id)
@@ -207,9 +223,9 @@ def prepare_spire_markers(pdf_path: Path, output: Path, store: ScanStore, run_id
                 time.sleep(0.25)
             ensure_active(store, run_id)
             if process.returncode == 0 and output.is_file():
-                run_log(run_id, "Spire PDF marker extraction complete")
+                run_log(run_id, "PDF marker extraction complete")
                 return output
-            run_log(run_id, "Spire extraction unavailable; Stage 2 cannot generate FAI seeds. See spire_extraction.log")
+            run_log(run_id, "PDF marker extraction unavailable; Stage 2 cannot generate FAI seeds. See spire_extraction.log")
             return None
         finally:
             stop_process(process)
@@ -355,9 +371,10 @@ def process_pdf_run(
         )
         store.update_run(run_id, status="processing", total_pages=len(pages))
         hint_started = time.perf_counter()
-        run_log(run_id, "reading PDF text-layer FAI/SPC markers with Spire")
+        run_log(run_id, "reading PDF text-layer FAI/SPC markers with PyMuPDF")
         saved_markers = run_dir / "spire_markers.json"
-        spire_markers = saved_markers if run.get("resume_requested") and saved_markers.is_file() else prepare_spire_markers(pdf_path, saved_markers, store, run_id)
+        reused_markers = bool(run.get("resume_requested") and _can_reuse_markers(saved_markers))
+        spire_markers = saved_markers if reused_markers else prepare_spire_markers(pdf_path, saved_markers, store, run_id)
         STAGE_DURATION.labels("spire_markers").observe(time.perf_counter() - hint_started)
         page_issues = []
 
@@ -394,7 +411,7 @@ def process_pdf_run(
             expected_keys = {item.get("candidate_key") for item in results if item.get("candidate_key")}
             saved_complete = (len(results) == submitted_count and len(expected_keys) == len(results)
                               and expected_keys.issubset(saved_keys))
-            if previous_summary.get("status") == "ok" and saved_complete:
+            if previous_summary.get("status") == "ok" and saved_complete and (reused_markers or submitted_count > 0):
                 run_log(run_id, f"page {page_index}: reusing completed results")
                 continue
             if previous_summary.get("status") == "partial_error":

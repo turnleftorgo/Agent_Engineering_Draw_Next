@@ -1,0 +1,611 @@
+// Claw View (Vision_Ironman_Max) 完整 C4 系统架构模型 - LikeC4 DSL
+// 涵盖 L1 系统上下文、L2 容器架构、L3 组件架构、L4 核心代码级视图，以及动态流程与 Docker 部署视图。
+// 在 Antigravity IDE 中打开本文件，点击任意 view 上方的 "open preview" 即可实时交互浏览并逐层下钻。
+
+specification {
+  element actor {
+    style {
+      shape person
+      color slate
+    }
+  }
+
+  element system {
+    style {
+      shape rectangle
+      color primary
+    }
+  }
+
+  element externalSystem {
+    style {
+      shape rectangle
+      color muted
+    }
+  }
+
+  element container {
+    style {
+      shape rectangle
+      color blue
+    }
+  }
+
+  element webApp {
+    style {
+      shape browser
+      color sky
+    }
+  }
+
+  element component {
+    style {
+      shape component
+      color indigo
+    }
+  }
+
+  element database {
+    style {
+      shape cylinder
+      color amber
+    }
+  }
+
+  element storage {
+    style {
+      shape storage
+      color amber
+    }
+  }
+
+  element monitoring {
+    style {
+      shape rectangle
+      color green
+    }
+  }
+
+  // Level 4 (Code) 元素类型
+  element codeFunction {
+    style {
+      shape rectangle
+      color sky
+    }
+  }
+
+  element codeWorker {
+    style {
+      shape rectangle
+      color indigo
+      border dashed
+    }
+  }
+
+  element codeQueue {
+    style {
+      shape queue
+      color amber
+    }
+  }
+
+  element codeGuard {
+    style {
+      shape rectangle
+      color red
+    }
+  }
+
+  deploymentNode host {
+    style {
+      color slate
+    }
+  }
+
+  deploymentNode dockerCompose {
+    style {
+      color blue
+    }
+  }
+
+  deploymentNode dockerContainer {
+    style {
+      color indigo
+    }
+  }
+
+  deploymentNode volume {
+    style {
+      shape storage
+      color amber
+    }
+  }
+
+  deploymentNode cloud {
+    style {
+      color muted
+    }
+  }
+}
+
+model {
+  // ===== 角色与外部依赖 =====
+  engineer = actor '质量 / 检验工程师' {
+    description '上传工程图纸 PDF，实时查看识别进度、核查并框选重截 FAI 截图、编辑字段并导出 Excel 检验表'
+  }
+
+  ops = actor '运维 / 开发者' {
+    description '查看服务健康状态、队列积压、各阶段耗时与视觉模型调用监控'
+  }
+
+  vlmService = externalSystem '外部视觉大模型服务' {
+    technology 'OpenAI-compatible Chat Completions API (如 Qwen VL)'
+    description '提供 Stage 1 模块划分、Stage 3 截图完整性恢复与检验字段 JSON 抽取能力（可选经由 HTTP 代理访问）'
+  }
+
+  // ===== 核心系统：Claw View =====
+  clawView = system 'Claw View 工程图纸检验系统' {
+    description '自动解析机械工程图纸 PDF 中的 FAI / SPC 检验项，结合确定性文字层定位与视觉大模型恢复完整截图、抽取结构化字段并导出 Excel'
+
+    gateway = container 'Nginx 反向代理网关' {
+      technology 'Nginx (nginx:stable-alpine)'
+      description '宿主机默认入口 :3030 -> 容器 :80，支持最大 1GB PDF 上传；/api 路由至后端 :8010，其余请求转发至前端 :3030'
+    }
+
+    frontend = webApp 'Web 前端应用' {
+      technology 'React 19 / Next.js 16 / TypeScript (Docker 使用 vinext/Vite)'
+      description '提供 PDF 上传、扫描进度可视化、Canvas 交互式截图调整与人工新增 FAI、检验字段编辑及 Excel 导出'
+
+      homePage = component '首页入口' {
+        technology 'web_frontend/app/page.tsx'
+        description '品牌展示页（含可拖拽视觉元素）与功能模块导航入口'
+      }
+
+      scanController = component '扫描状态机与轮询控制器' {
+        technology 'ScanPage (web_frontend/app/scan/page.tsx)'
+        description '管理 activeRun 与 localStorage 断点恢复、PDF 上传/取消/恢复/删除、定时轮询任务与进度、触发 Excel 导出'
+      }
+
+      interactiveCanvas = component '图纸交互画布' {
+        technology 'InteractiveDrawing (Pointer Events)'
+        description '支持缩放平移、切换 page/overview/module 视图、叠加展示 Stage 1/2 与活跃 Stage 3 细化框、拖拽框选重截或手动画框新增 FAI'
+      }
+
+      auditPanel = component '截图核查与微调面板' {
+        technology 'AuditPanel / AuditCropCanvas / AuditFaiSelector'
+        description '基于 HTML Canvas 实时渲染裁剪预览（含红色 FAI 框），支持切换 FAI 记录并提交人工重截覆盖'
+      }
+
+      inspectionTable = component '检验记录表格与编辑浮层' {
+        technology 'EditableCell / CropPreview'
+        description '展示 FAI/SPC/尺寸/公差与抽取状态，支持单元格行内编辑（即时 PATCH 落库）与悬浮截图放大预览'
+      }
+
+      comparePage = component '版本对比页面 (规划中)' {
+        technology 'web_frontend/app/compare/page.tsx'
+        description '双版本工程图纸差异定位入口占位页'
+      }
+    }
+
+    backend = container 'FastAPI 后端服务' {
+      technology 'Python 3.11 / FastAPI / Uvicorn (:8010)'
+      description '提供 REST API、单进程 PDF 队列调度、视觉流水线编排、并发字段抽取、人工重截处理与 Excel 导出'
+
+      api = component 'REST API 与导出服务' {
+        technology 'web_backend/app.py'
+        description '任务上传/查询/恢复/取消/删除、Pillow 人工重截与手动画框关联、字段与元数据编辑、openpyxl 导出带截图 Excel、/metrics 暴露'
+      }
+
+      taskQueue = component '单进程任务调度器' {
+        technology 'web_backend/task_queue.py'
+        description '通过 scheduler.lock 文件锁保证单实例运行，基于 SQLite 队列串行调度 PDF 扫描任务，支持启动恢复与延迟删除清理'
+      }
+
+      orchestrator = component '扫描编排器' {
+        technology 'web_backend/orchestrator.py'
+        description '编排 PDF 渲染、Spire 标记提取、后台 Stage 1 线程与逐页流水线子进程，实时消费 ui_events.jsonl，支持进程组级任务取消'
+
+        // Level 4 (Code): orchestrator.py 内部核心函数与并发控制
+        processPdfRun = codeFunction 'process_pdf_run()' {
+          technology '主编排循环 + 断点续跑校验'
+          description '校验 PDF、决定复用或重新渲染页面、调度 Spire 提取、按页触发 Stage 1 与 --seeds-only 流水线、汇总 page_issues 并收尾'
+        }
+
+        renderPdf = codeFunction 'render_pdf()' {
+          technology 'subprocess.Popen(pdftoppm)'
+          description '在新会话中运行 pdftoppm -png -cropbox，每 0.25s 轮询取消状态，输出排序后的 page-*.png'
+        }
+
+        prepareSpireMarkers = codeFunction 'prepare_spire_markers()' {
+          technology 'subprocess.Popen(spire_fai_markers.py)'
+          description '每份 PDF 启动一次可取消的原生子进程提取文字层 FAI/SPC 坐标并记录 spire_extraction.log'
+        }
+
+        stage1Executor = codeWorker 'submit_stage1() / _run_stage1()' {
+          technology '_STAGE1_EXECUTOR (ThreadPoolExecutor max_workers=1)'
+          description '后台并发运行 --stage1-only 子进程并维护 _STAGE1_PENDING 计数；失败时自动复制原图作为整页兜底模块'
+        }
+
+        consumeNewEvents = codeFunction 'consume_new_events()' {
+          technology '增量 JSONL 消费器 (seek + readline)'
+          description '按字节偏移增量读取 ui_events.jsonl，分发 stage1/stage2/refinement/refined_crop_ready 事件落库并触发字段抽取'
+        }
+
+        streamPipelineOutput = codeWorker 'stream_pipeline_output()' {
+          technology '后台日志守护线程 (Tee)'
+          description '实时将流水线子进程 stdout 同时写入页面 pipeline.log 与结构化日志 run_log'
+        }
+
+        cancelGuard = codeGuard 'ensure_active() / stop_process()' {
+          technology 'RunCancelled + os.killpg(SIGTERM/SIGKILL)'
+          description '轮询 SQLite 取消标记，触发 RunCancelled 后向子进程组发送 SIGTERM（2s 超时升级 SIGKILL）彻底终止进程树'
+        }
+      }
+
+      extractionPool = component '字段抽取线程池' {
+        technology 'web_backend/extraction.py'
+        description '优先级队列异步调用视觉模型 JSON mode 抽取 FAI/SPC/尺寸/公差等字段，结合截图 SHA-256、版本号与人工编辑标记保护数据'
+
+        // Level 4 (Code): extraction.py 内部优先级队列与防覆盖逻辑
+        queueSubmission = codeFunction 'queue_record_extraction()' {
+          technology 'SHA-256 哈希 + 竞态取消检查'
+          description '读取有效截图计算 SHA-256，调用 store.prepare_extraction 递增/预留 crop_version，按 priority=0/1 入队并防范与取消操作的竞态'
+        }
+
+        priorityQueue = codeQueue '_EXTRACTION_QUEUE & _FUTURES' {
+          technology 'queue.PriorityQueue + _FUTURES_LOCK'
+          description '按 (priority, seq) 排序保证人工重截/新增插队优先；_FUTURES 映射 Future -> run_id 支持按任务批量取消'
+        }
+
+        cancelExtractions = codeGuard 'cancel_queued_extractions() / _forget_future()' {
+          technology '锁外快照取消 Future'
+          description '在 _FUTURES_LOCK 内快照目标 run_id 的全部排队 Future，锁外调用 future.cancel() 避免回调死锁并回退队列指标'
+        }
+
+        extractionWorker = codeWorker '_extraction_worker()' {
+          technology '守护线程 qwen-vl-extract'
+          description '循环消费优先队列，通过 future.set_running_or_notify_cancel() 原子跳过已取消任务并执行 _run_extraction'
+        }
+
+        runExtraction = codeFunction '_run_extraction()' {
+          technology '版本乐观锁 + 指标埋点'
+          description '校验 crop_version 切换为 processing，调用模型并解析结果，通过 store.apply_extraction(version, sha256) 防止迟到结果覆盖新版截图或人工编辑'
+        }
+
+        callModel = codeFunction '_call_model()' {
+          technology 'urllib + ProxyHandler + json_object'
+          description '将有效截图 Base64 编码并附带 SYSTEM_PROMPT，以 temperature=0、enable_thinking=False 请求外部 VLM Chat Completions 接口'
+        }
+
+        parseResponse = codeFunction '_parse_response()' {
+          technology 'JSON 清洗与 9 字段归一化'
+          description '剥离 <think> 与 Markdown 代码围栏，归一化 fai/spc/nominal/usl/lsl 等 9 个字段的 value/status/confidence 并判定 needs_review'
+        }
+      }
+
+      store = component '状态持久层' {
+        technology 'web_backend/store.py (ScanStore)'
+        description '封装 SQLite WAL 事务，管理 runs / records / crop_revisions / page_progress / active_refinements 五张表与版本防覆盖校验'
+      }
+
+      metrics = component '监控指标采集' {
+        technology 'web_backend/metrics.py'
+        description '采集 HTTP 请求、队列与运行数、阶段耗时、字段抽取及模型调用的 Prometheus 指标'
+      }
+    }
+
+    pipeline = container '视觉识别流水线 (子进程集)' {
+      technology 'Python / Poppler / Spire.PDF / Pillow / OpenAI SDK'
+      description '由后端编排器按任务与页面启动的独立子进程流水线，负责渲染、定位、模块划分与多轮截图恢复'
+
+      popplerRenderer = component 'PDF 页面渲染器' {
+        technology 'Poppler (pdftoppm -cropbox)'
+        description '按配置 DPI（默认 180）将原始 PDF 渲染为逐页 PNG 图像'
+      }
+
+      spireExtractor = component 'Spire.PDF 文本层标记提取' {
+        technology 'spire_fai_markers.py (Spire.PDF)'
+        description '每份 PDF 提取一次文字层 FAI/SPC 坐标并处理页面旋转映射，输出 spire_markers.json，同时服务手动新增 FAI 关联'
+      }
+
+      stage1Detector = component 'Stage 1 模块划分' {
+        technology 'stage1_module_detector.py'
+        description '后台并行调用视觉模型将图纸页面划分为逻辑模块区域，失败时自动回退为整页兜底模块'
+      }
+
+      stage2SeedPlanner = component 'Stage 2 确定性初始框规划' {
+        technology 'spire_fai_markers.py'
+        description '以 FAI 标记为中心按规则 max(10×D, 短边×0.12) 生成初始框并去重，不调用模型，输出 stage2_seed_plan.json 与预览图'
+      }
+
+      stage3Refiner = component 'Stage 3 截图完整性恢复' {
+        technology 'qwen_module_fai_pipeline.py'
+        description '四边外扩 50% 上下文观察图（最长边限 2400px），调用视觉模型关闭 thinking 最多 6 轮按方向扩 25%，经 ui_events.jsonl 实时发布结果'
+      }
+    }
+
+    sqliteDb = database 'SQLite 状态数据库' {
+      technology 'SQLite (WAL Mode) - web_data/claw_view.sqlite3'
+      description '持久化扫描任务、队列状态、逐页 Stage 1/2 进度、检验记录、字段抽取状态与截图版本'
+    }
+
+    fileStorage = storage '本地文件存储' {
+      technology 'Filesystem - web_data/runs/'
+      description '存储源 PDF、页面 PNG、spire_markers.json、流水线产物、ui_events.jsonl、模型与人工截图及运行日志'
+    }
+
+    monitoringStack = monitoring '可观测性监控栈 (可选 profile)' {
+      technology 'Prometheus + Grafana'
+      description '通过 Docker Compose monitoring profile 启用的指标采集、告警与看板服务'
+
+      prometheus = component 'Prometheus' {
+        technology 'prom/prometheus:v3.4.2 (:9090)'
+        description '每 15s 拉取后端 /metrics 指标并评估 alerts.yml 告警规则'
+      }
+
+      grafana = component 'Grafana 监控看板' {
+        technology 'grafana/grafana:11.6.2 (:3001)'
+        description '基于预置 Provisioning Dashboard 展示任务吞吐、流水线耗时与模型请求指标'
+      }
+    }
+  }
+
+  // ===== 顶层交互关系 =====
+  engineer -> clawView.gateway '上传图纸、核查截图、编辑字段并导出 Excel' 'HTTP / WebSocket'
+  ops -> clawView.monitoringStack.grafana '查看系统指标与告警看板' 'HTTP :3001'
+  ops -> clawView.monitoringStack.prometheus '查询原始时序指标' 'HTTP :9090'
+
+  // ===== 网关与前端 L3 内部关系 =====
+  clawView.gateway -> clawView.frontend.homePage '转发首页路由 (/)' 'HTTP :3030'
+  clawView.gateway -> clawView.frontend.scanController '转发扫描工作台路由 (/scan)' 'HTTP :3030'
+  clawView.gateway -> clawView.frontend.comparePage '转发对比页路由 (/compare)' 'HTTP :3030'
+  clawView.gateway -> clawView.backend.api '反向代理 API 请求 (/api/*)' 'HTTP :8010'
+
+  clawView.frontend.homePage -> clawView.frontend.scanController '导航进入图纸扫描工作台'
+  clawView.frontend.homePage -> clawView.frontend.comparePage '导航进入版本对比页'
+  clawView.frontend.scanController -> clawView.gateway '调用 /api/runs/* 上传、轮询进度、取消/恢复、保存重截、改字段与导出 Excel' 'REST JSON / Multipart'
+  clawView.frontend.scanController -> clawView.frontend.interactiveCanvas '下发页面图、Stage 1/2/3 框与选中状态；接收重截/手动画框坐标'
+  clawView.frontend.scanController -> clawView.frontend.auditPanel '打开核查抽屉并同步选中的检验记录与候选选区'
+  clawView.frontend.scanController -> clawView.frontend.inspectionTable '渲染检验记录列表并处理单元格编辑与聚焦定位'
+  clawView.frontend.auditPanel -> clawView.frontend.interactiveCanvas '切换 FAI 记录或调整选区后联动定位画布焦点'
+  clawView.frontend.inspectionTable -> clawView.frontend.auditPanel '点击某条记录截图进入人工微调审核'
+
+  // ===== 后端组件级关系 =====
+  clawView.backend.api -> clawView.backend.store '创建/查询/取消任务，保存人工重截与字段修改'
+  clawView.backend.api -> clawView.backend.taskQueue '唤醒调度线程处理新任务或恢复任务'
+  clawView.backend.api -> clawView.backend.extractionPool.queueSubmission '人工重截/新增 FAI 后提交高优先级抽取 (priority=True)'
+  clawView.backend.api -> clawView.backend.extractionPool.cancelExtractions '取消或恢复任务时撤销排队中的字段抽取'
+  clawView.backend.api -> clawView.pipeline.spireExtractor '手动画框新增 FAI 时复用 Spire 标记与种子选择规则'
+  clawView.backend.api -> clawView.fileStorage '写入上传 PDF、人工截图，读取页面图与截图生成 Excel'
+  clawView.backend.api -> clawView.backend.metrics '记录 HTTP 请求计数与耗时，并暴露 /metrics'
+
+  clawView.backend.taskQueue -> clawView.backend.store '领取排队任务、轮询抽取完成态、更新任务终态'
+  clawView.backend.taskQueue -> clawView.backend.orchestrator.processPdfRun '启动单个 PDF 任务的端到端扫描编排'
+  clawView.backend.taskQueue -> clawView.backend.extractionPool.queueSubmission '恢复未提交的字段抽取任务'
+  clawView.backend.taskQueue -> clawView.backend.metrics '上报排队数、总任务数与任务耗时'
+
+  // ===== L4：orchestrator.py 内部与外部关系 =====
+  clawView.backend.orchestrator.processPdfRun -> clawView.backend.orchestrator.renderPdf '渲染或校验复用 PDF 页面图'
+  clawView.backend.orchestrator.processPdfRun -> clawView.backend.orchestrator.prepareSpireMarkers '整份 PDF 仅提取一次 Spire 文本层标记'
+  clawView.backend.orchestrator.processPdfRun -> clawView.backend.orchestrator.stage1Executor '按页提交异步 Stage 1 模块划分任务'
+  clawView.backend.orchestrator.processPdfRun -> clawView.backend.orchestrator.streamPipelineOutput '启动后台线程实时收集子进程日志'
+  clawView.backend.orchestrator.processPdfRun -> clawView.backend.orchestrator.consumeNewEvents '每 0.25s 增量消费 ui_events.jsonl 事件'
+  clawView.backend.orchestrator.processPdfRun -> clawView.backend.orchestrator.cancelGuard '每个阶段检查取消并在退出时终止进程组'
+  clawView.backend.orchestrator.processPdfRun -> clawView.pipeline.stage2SeedPlanner '逐页启动 --seeds-only 流水线子进程'
+  clawView.backend.orchestrator.processPdfRun -> clawView.backend.store '更新渲染/处理/抽取状态、恢复检查与终态收尾'
+  clawView.backend.orchestrator.processPdfRun -> clawView.backend.metrics '上报 RUNS_ACTIVE 与 STAGE_DURATION'
+  clawView.backend.orchestrator.processPdfRun -> clawView.fileStorage '读取 pipeline_results.json、写入 resume_skip_candidates.json'
+
+  clawView.backend.orchestrator.renderPdf -> clawView.pipeline.popplerRenderer '执行 pdftoppm -png -cropbox 渲染页面'
+  clawView.backend.orchestrator.renderPdf -> clawView.backend.orchestrator.cancelGuard '渲染等待期间轮询取消并清理进程组'
+
+  clawView.backend.orchestrator.prepareSpireMarkers -> clawView.pipeline.spireExtractor '执行 spire_fai_markers.py 子进程'
+  clawView.backend.orchestrator.prepareSpireMarkers -> clawView.backend.orchestrator.cancelGuard '提取期间轮询取消并清理进程组'
+  clawView.backend.orchestrator.prepareSpireMarkers -> clawView.fileStorage '写入 spire_extraction.log'
+
+  clawView.backend.orchestrator.stage1Executor -> clawView.pipeline.stage1Detector '启动 --stage1-only 子进程划分模块'
+  clawView.backend.orchestrator.stage1Executor -> clawView.backend.orchestrator.cancelGuard '执行期间轮询取消并在退出时终止进程组'
+  clawView.backend.orchestrator.stage1Executor -> clawView.backend.store '保存 Stage 1 模块分区进度 (含整页兜底)'
+  clawView.backend.orchestrator.stage1Executor -> clawView.fileStorage '读取 stage1_parallel/events.jsonl 并写日志'
+
+  clawView.backend.orchestrator.consumeNewEvents -> clawView.fileStorage '按偏移量 seek/readline 读取 ui_events.jsonl'
+  clawView.backend.orchestrator.consumeNewEvents -> clawView.backend.store '写入 Stage 1/2 进度、细化轮次与 refined 检验记录'
+  clawView.backend.orchestrator.consumeNewEvents -> clawView.backend.extractionPool.queueSubmission '收到 refined_crop_ready 后触发自动字段抽取 (priority=False)'
+  clawView.backend.orchestrator.consumeNewEvents -> clawView.backend.orchestrator.cancelGuard '每消费一行事件校验任务是否被取消'
+
+  clawView.backend.orchestrator.streamPipelineOutput -> clawView.fileStorage '持续追加写入页面 pipeline.log'
+  clawView.backend.orchestrator.cancelGuard -> clawView.backend.store '查询 cancellation_requested 标志'
+
+  // ===== L4：extraction.py 内部与外部关系 =====
+  clawView.backend.extractionPool.queueSubmission -> clawView.backend.store '读取记录、调用 prepare_extraction 预留 crop_version 并检查取消竞态'
+  clawView.backend.extractionPool.queueSubmission -> clawView.fileStorage '读取 effective_crop_path 计算图片 SHA-256'
+  clawView.backend.extractionPool.queueSubmission -> clawView.backend.extractionPool.priorityQueue '封装 Future 按 (priority, seq) 入队并登记归属 run_id'
+  clawView.backend.extractionPool.queueSubmission -> clawView.backend.metrics '递增 EXTRACTION_QUEUED'
+
+  clawView.backend.extractionPool.cancelExtractions -> clawView.backend.extractionPool.priorityQueue '快照指定 run_id 的全部 Future 并调用 cancel()'
+  clawView.backend.extractionPool.cancelExtractions -> clawView.backend.metrics '取消回调时递减 EXTRACTION_QUEUED'
+
+  clawView.backend.extractionPool.extractionWorker -> clawView.backend.extractionPool.priorityQueue '阻塞获取最高优先级未取消任务'
+  clawView.backend.extractionPool.extractionWorker -> clawView.backend.extractionPool.runExtraction '执行单条检验记录的视觉字段抽取'
+
+  clawView.backend.extractionPool.runExtraction -> clawView.backend.store '校验 crop_version 置为 processing；完成后按 (version, sha256) 安全写回'
+  clawView.backend.extractionPool.runExtraction -> clawView.backend.extractionPool.callModel '发送截图至视觉大模型获取 JSON 响应'
+  clawView.backend.extractionPool.runExtraction -> clawView.backend.extractionPool.parseResponse '清洗并归一化 9 个检验字段与审核标记'
+  clawView.backend.extractionPool.runExtraction -> clawView.backend.metrics '上报 EXTRACTION_* 与 MODEL_* 活跃数/耗时/结果'
+
+  clawView.backend.extractionPool.callModel -> clawView.fileStorage '读取有效截图 PNG 进行 Base64 编码'
+  clawView.backend.extractionPool.callModel -> vlmService 'JSON mode 抽取 FAI/SPC/公差等结构化字段 (关闭 thinking)' 'HTTPS / OpenAI API'
+
+  // ===== 视觉流水线内部与外部关系 =====
+  clawView.pipeline.popplerRenderer -> clawView.fileStorage '输出 pages/page-*.png'
+  clawView.pipeline.spireExtractor -> clawView.fileStorage '读取 source.pdf 并写入 spire_markers.json'
+  clawView.pipeline.stage1Detector -> clawView.fileStorage '读取页面 PNG，保存模块裁剪图与 Stage 1 事件'
+  clawView.pipeline.stage1Detector -> vlmService '调用视觉模型进行页面模块分区' 'HTTPS / OpenAI API'
+  clawView.pipeline.stage2SeedPlanner -> clawView.fileStorage '读取 spire_markers.json，写入 stage2_seed_plan.json 与标记预览'
+  clawView.pipeline.stage2SeedPlanner -> clawView.pipeline.stage3Refiner '传递去重后的 FAI 初始框候选'
+  clawView.pipeline.stage3Refiner -> vlmService '多轮视觉判定尺寸/引线/目标是否完整 (关闭 thinking)' 'HTTPS / OpenAI API'
+  clawView.pipeline.stage3Refiner -> clawView.fileStorage '保存最终截图并追加写入 ui_events.jsonl'
+
+  // ===== 数据层与监控栈关系 =====
+  clawView.backend.store -> clawView.sqliteDb 'WAL 模式读写任务、进度与检验记录' 'SQLite3'
+  clawView.monitoringStack.prometheus -> clawView.backend.api '每 15s 抓取 /metrics 监控指标' 'HTTP :8010'
+  clawView.monitoringStack.grafana -> clawView.monitoringStack.prometheus '查询时序数据渲染运维看板' 'PromQL'
+}
+
+deployment {
+  host dockerHost '宿主机 (Docker Host)' {
+    dockerCompose composeStack 'Docker Compose 运行环境' {
+      dockerContainer proxyContainer 'proxy (nginx:stable-alpine)' {
+        technology '宿主机 :3030 -> 容器 :80'
+        instanceOf clawView.gateway
+      }
+
+      dockerContainer frontendContainer 'frontend (vinext / Vite)' {
+        technology '容器端口 :3030'
+        instanceOf clawView.frontend
+      }
+
+      dockerContainer backendContainer 'backend (Python 3.11 + Uvicorn)' {
+        technology '容器端口 :8010 (含 Poppler 与 Spire.PDF 运行时)'
+        instanceOf clawView.backend
+        instanceOf clawView.pipeline
+      }
+
+      dockerContainer prometheusContainer 'prometheus (profile: monitoring)' {
+        technology '127.0.0.1:9090 -> :9090'
+        instanceOf clawView.monitoringStack.prometheus
+      }
+
+      dockerContainer grafanaContainer 'grafana (profile: monitoring)' {
+        technology '127.0.0.1:3001 -> :3000'
+        instanceOf clawView.monitoringStack.grafana
+      }
+    }
+
+    volume webDataVolume '宿主机挂载目录 ./web_data' {
+      technology 'Bind Mount -> /app/web_data'
+      instanceOf clawView.sqliteDb
+      instanceOf clawView.fileStorage
+    }
+  }
+
+  cloud externalAiCloud '外部模型服务环境' {
+    instanceOf vlmService
+  }
+}
+
+views {
+  // ===== Level 1：系统上下文视图 =====
+  view index {
+    title 'L1 系统上下文视图 (System Context)'
+    description 'Claw View 与检验工程师、运维人员及外部视觉大模型服务之间的高层交互关系'
+    include *
+    autoLayout TopBottom
+  }
+
+  // ===== Level 2：容器架构视图 =====
+  view containers of clawView {
+    title 'L2 容器架构视图 (Container Architecture)'
+    description '展示 Nginx 网关、Web 前端、FastAPI 后端、视觉流水线、SQLite、文件存储与监控栈的协作边界'
+    include *
+    include engineer, ops, vlmService
+    autoLayout TopBottom
+  }
+
+  // ===== Level 3：组件架构视图 =====
+  view frontendComponents of clawView.frontend {
+    title 'L3 Web 前端内部组件视图'
+    description '展示首页、扫描状态机与轮询控制器、Pointer Events 图纸画布、Canvas 审核微调面板、可编辑检验表格与版本对比页的协作'
+    include *
+    include clawView.gateway
+    autoLayout LeftRight
+  }
+
+  view backendComponents of clawView.backend {
+    title 'L3 FastAPI 后端内部组件视图'
+    description '展示 API、单进程任务调度器、扫描编排器、字段抽取线程池、状态持久层与监控指标之间的协作（可下钻至 L4 代码视图）'
+    include *
+    include clawView.gateway
+    include clawView.sqliteDb
+    include clawView.fileStorage
+    include clawView.pipeline
+    include vlmService
+    autoLayout LeftRight
+  }
+
+  view pipelineComponents of clawView.pipeline {
+    title 'L3 图纸视觉识别流水线组件视图'
+    description '展示 Poppler 渲染、Spire.PDF 文本层提取、Stage 1 模块划分、Stage 2 确定性初始框与 Stage 3 截图恢复流程'
+    include *
+    include clawView.backend.orchestrator
+    include clawView.backend.api
+    include clawView.fileStorage
+    include vlmService
+    autoLayout LeftRight
+  }
+
+  // ===== Level 4：核心模块代码级视图 =====
+  view orchestratorCode of clawView.backend.orchestrator {
+    title 'L4 代码视图：扫描编排与子进程控制 (orchestrator.py)'
+    description '拆解 process_pdf_run 主循环、并发 Stage 1 执行器、增量 JSONL 消费、日志线程与基于进程组的任务取消守卫'
+    include *
+    include clawView.backend.taskQueue
+    include clawView.backend.store
+    include clawView.backend.extractionPool
+    include clawView.backend.metrics
+    include clawView.fileStorage
+    include clawView.pipeline.popplerRenderer
+    include clawView.pipeline.spireExtractor
+    include clawView.pipeline.stage1Detector
+    include clawView.pipeline.stage2SeedPlanner
+    autoLayout LeftRight
+  }
+
+  view extractionCode of clawView.backend.extractionPool {
+    title 'L4 代码视图：字段抽取优先队列与防覆盖 (extraction.py)'
+    description '拆解 PriorityQueue 插队调度、Future 锁外取消、守护线程消费、基于 crop_version + SHA-256 的乐观锁写回与 JSON 响应归一化'
+    include *
+    include clawView.backend.api
+    include clawView.backend.taskQueue
+    include clawView.backend.orchestrator
+    include clawView.backend.store
+    include clawView.backend.metrics
+    include clawView.fileStorage
+    include vlmService
+    autoLayout LeftRight
+  }
+
+  // ===== 补充视图：动态流程 & 部署拓扑 =====
+  dynamic view pdfScanFlow {
+    title '补充 · 动态流程：PDF 工程图纸扫描与检验字段抽取'
+    description '从上传 PDF 到渲染、Spire 定位、三阶段识别、视觉字段抽取及导出 Excel 的完整数据流'
+
+    engineer -> clawView.gateway '1. 上传工程图纸 PDF'
+    clawView.gateway -> clawView.backend.api '2. 转发 POST /api/runs'
+    clawView.backend.api -> clawView.fileStorage '3. 保存 source.pdf 并计算 SHA-256 去重'
+    clawView.backend.api -> clawView.backend.store '4. 写入 queued 任务记录'
+    clawView.backend.api -> clawView.backend.taskQueue '5. 唤醒单进程调度器'
+    clawView.backend.taskQueue -> clawView.backend.orchestrator '6. 领取任务并启动编排'
+    clawView.backend.orchestrator -> clawView.pipeline.popplerRenderer '7. 渲染 PDF 为逐页 PNG'
+    clawView.backend.orchestrator -> clawView.pipeline.spireExtractor '8. 提取文字层 FAI/SPC 坐标'
+    clawView.backend.orchestrator -> clawView.pipeline.stage1Detector '9a. 后台并发执行 Stage 1 模块划分'
+    clawView.pipeline.stage1Detector -> vlmService '9b. 请求视觉模型划分模块'
+    clawView.backend.orchestrator -> clawView.pipeline.stage2SeedPlanner '10. 启动逐页 Stage 2 确定性初始框规划'
+    clawView.pipeline.stage2SeedPlanner -> clawView.pipeline.stage3Refiner '11. 移交 FAI 初始框进行完整性恢复'
+    clawView.pipeline.stage3Refiner -> vlmService '12. 多轮外扩判定直至尺寸与目标完整'
+    clawView.pipeline.stage3Refiner -> clawView.fileStorage '13. 保存最终截图并追加 ui_events.jsonl'
+    clawView.backend.orchestrator -> clawView.backend.store '14. 消费事件并写入检验记录'
+    clawView.backend.orchestrator -> clawView.backend.extractionPool '15. 触发异步字段抽取'
+    clawView.backend.extractionPool -> vlmService '16. JSON mode 抽取 FAI/SPC/公差字段'
+    clawView.backend.extractionPool -> clawView.backend.store '17. 校验截图版本并落库抽取结果'
+    engineer -> clawView.frontend.scanController '18. 核查/重截并导出带截图 Excel'
+  }
+
+  deployment view dockerDeployment {
+    title '补充 · 部署拓扑视图 (Docker Compose)'
+    description 'Claw View 在 Docker Compose 下的容器划分、端口映射、./web_data 挂载与外部模型服务连接'
+    include dockerHost.**
+    include externalAiCloud.**
+    autoLayout TopBottom
+  }
+}
