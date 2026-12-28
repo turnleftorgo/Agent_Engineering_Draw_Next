@@ -1,5 +1,25 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-28：导出全部图片包与统一 SPC 截图命名
+
+### 改动方案
+- **统一 SPC 截图命名（`web_backend/app.py`）**：
+  - 新增统一命名规划与文件名清洗函数，按 `STORE.list_records(run_id)` 顺序为每条有效截图记录生成唯一导出名（优先 `{SPC}.png`，空 SPC 降级 `FAI_{FAI}.png`，均为空兜底 `ROW_{no:03d}.png`；按大小写不敏感判重，冲突依次加 `_2`、`_3` 后缀；针对 OOXML `/xl/media/` 路径额外做 ASCII URI 安全兜底，防止非 ASCII SPC 触发 Excel 修复提示）。
+- **改造 Excel 导出 `GET /api/runs/{run_id}/export.xlsx`（`web_backend/app.py`）**：
+  - 新增 `NamedExcelImage(ExcelImage)` 覆写 `path` 为 `/xl/media/{media_name}`；按原比例缩放后构造带自定义 `PictureFrame` 的 `OneCellAnchor`，设置唯一递增 `cNvPr.id` 及 `cNvPr.name` / `descr` 为导出图片名，保持 Q 列原有嵌图尺寸与外观不变。
+- **新增图片包导出 `GET /api/runs/{run_id}/export-images.zip`（`web_backend/app.py`）**：
+  - 复用同一命名规划函数，校验每条记录的 `effective_crop_path` 位于 `run["run_dir"]` 内且存在，使用标准库 `zipfile.ZIP_STORED` 写入 `tempfile.SpooledTemporaryFile` 并以 `StreamingResponse` 分块输出 `{base_name}_images.zip`；任务不存在或无有效截图返回 `404`。
+- **前端底部导出按钮与样式（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+  - 新增 `exportingImages` 状态与 `exportImages()` 下载逻辑（解析后端 `detail` 错误提示并写入 `editError`）；在 `.inspection-table-actions` 右侧以 `.inspection-table-action-buttons` 包裹“导出全部图片包”（线框次级按钮）和“导出 Excel”主按钮。
+
+### 验证计划与实际结论
+- 新增后端单测 `tests/test_export_images.py`（5 个用例），覆盖 Excel 内嵌图片名/媒体路径、ZIP 图片包内容与顺序、人工重截优先、空 SPC 降级（`FAI_{fai}.png` / `ROW_{no:03d}.png`）、重名去重（含大小写冲突）、非法与非 ASCII 字符清洗、缺失文件跳过、空包 404 及路径越界防护。
+- **实际验证结果**：
+  - `python3 -m unittest discover -s tests -p "test_*.py" -v`：**40/40 通过**（含 `test_export_images.py` 5 项）。
+  - `cd web_frontend && npm run lint`：**通过（0 错误/警告）**。
+  - `cd web_frontend && npx tsc --noEmit`：**通过（0 类型错误）**。
+  - 注：当前 macOS 沙箱策略限制加载本地未签名 `.node` 原生绑定（`@rolldown/binding-darwin-arm64` / `@next/swc-darwin-arm64`），`vinext build` / `next build` 需在宿主机常规环境或 Docker 容器内执行。
+
 ## 2026-11-25：同一 PDF 恢复最近任务
 
 - 上传时计算 SHA-256，匹配历史记录中最近创建的相同文件；历史记录缺少哈希时读取保留的原 PDF 补算。匹配时直接打开旧任务，不再上传新任务覆盖结果。

@@ -712,6 +712,7 @@ export default function ScanPage() {
   const [draggingFile, setDraggingFile] = useState(false);
   const [error, setError] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [exportingImages, setExportingImages] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [editError, setEditError] = useState('');
   const [leftWidth, setLeftWidth] = useState(60);
@@ -935,24 +936,58 @@ export default function ScanPage() {
     } : current);
   };
 
+  const readErrorMessage = async (response: Response, fallback: string) => {
+    const text = await response.text();
+    try {
+      const body = JSON.parse(text) as { detail?: string };
+      if (body?.detail) return body.detail;
+    } catch {
+      // fall back to raw text
+    }
+    return text || fallback;
+  };
+
   const exportExcel = async () => {
     if (!run || exporting) return;
     setExporting(true);
     setEditError('');
     try {
       const response = await fetch(apiUrl(`/api/runs/${run.id}/export.xlsx`));
-      if (!response.ok) throw new Error(await response.text());
+      if (!response.ok) throw new Error(await readErrorMessage(response, 'Excel 导出失败'));
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = `${run.pdf_name.replace(/\.pdf$/i, '').replace(/[^\w.-]+/g, '_')}_inspection.xlsx`;
+      const stem = run.pdf_name.replace(/\.pdf$/i, '').replace(/[^\w.-]+/g, '_').replace(/^[._]+|[._]+$/g, '') || 'inspection';
+      anchor.download = `${stem}_inspection.xlsx`;
       anchor.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (exportError) {
       setEditError(exportError instanceof Error ? exportError.message : 'Excel 导出失败');
     } finally {
       setExporting(false);
+    }
+  };
+
+  const exportImages = async () => {
+    if (!run || exportingImages) return;
+    setExportingImages(true);
+    setEditError('');
+    try {
+      const response = await fetch(apiUrl(`/api/runs/${run.id}/export-images.zip`));
+      if (!response.ok) throw new Error(await readErrorMessage(response, '图片包导出失败'));
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      const stem = run.pdf_name.replace(/\.pdf$/i, '').replace(/[^\w.-]+/g, '_').replace(/^[._]+|[._]+$/g, '') || 'inspection';
+      anchor.download = `${stem}_images.zip`;
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (exportError) {
+      setEditError(exportError instanceof Error ? exportError.message : '图片包导出失败');
+    } finally {
+      setExportingImages(false);
     }
   };
 
@@ -1389,7 +1424,7 @@ export default function ScanPage() {
               ))}
               {!run?.records.length && <tr className="empty-table-row"><td colSpan={13}>crop2_refined 完成后，结果会按 FAI 从小到大出现在这里</td></tr>}
             </tbody>
-          </table></div><div className="inspection-table-actions"><span>{editError}</span><button type="button" disabled={!run?.records.length || exporting} onClick={() => void exportExcel()}>{exporting ? '正在导出…' : '导出 Excel'}</button></div></div>
+          </table></div><div className="inspection-table-actions"><span>{editError}</span><div className="inspection-table-action-buttons"><button type="button" className="export-secondary-button" disabled={!run?.records.length || exportingImages} onClick={() => void exportImages()}>{exportingImages ? '正在打包…' : '导出全部图片包'}</button><button type="button" disabled={!run?.records.length || exporting} onClick={() => void exportExcel()}>{exporting ? '正在导出…' : '导出 Excel'}</button></div></div></div>
           </>}
         </aside>
 

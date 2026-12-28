@@ -5,9 +5,11 @@ import hashlib
 import os
 import re
 import shutil
+import tempfile
 import time
 import threading
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
@@ -21,8 +23,14 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 from PIL import Image, ImageDraw
 from openpyxl import Workbook
+from openpyxl.drawing.fill import Blip
+from openpyxl.drawing.geometry import PresetGeometry2D
 from openpyxl.drawing.image import Image as ExcelImage
+from openpyxl.drawing.picture import PictureFrame
+from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils.cell import coordinate_to_tuple
+from openpyxl.utils.units import pixels_to_EMU
 
 from .orchestrator import run_log, stage1_pending
 from .extraction import cancel_queued_extractions, queue_record_extraction
@@ -370,12 +378,148 @@ def update_metadata(run_id: str, request: MetadataUpdate) -> dict[str, str]:
     return {"status": "ok"}
 
 
+class NamedExcelImage(ExcelImage):
+    """ExcelImage subclass that stores its media under a custom /xl/media/ filename."""
+
+    def __init__(self, img: str | Path, media_name: str) -> None:
+        super().__init__(str(img))
+        self._media_name = media_name
+
+    @property
+    def path(self) -> str:
+        return f"/xl/media/{self._media_name}"
+
+
+def _export_base_name(pdf_name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", Path(pdf_name).stem).strip("._") or "inspection"
+
+
+def _sanitize_export_stem(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", text)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._")
+    return cleaned[:80].strip("._")
+
+
+def _sanitize_media_stem(stem: str, fallback: str) -> str:
+    ascii_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem)
+    ascii_stem = re.sub(r"_+", "_", ascii_stem).strip("._")
+    ascii_stem = ascii_stem[:80].strip("._")
+    return ascii_stem or fallback
+
+
+def _allocate_unique_name(stem: str, ext: str, used_keys: set[str]) -> str:
+    candidate = f"{stem}.{ext}"
+    if candidate.casefold() not in used_keys:
+        used_keys.add(candidate.casefold())
+        return candidate
+    suffix = 2
+    while True:
+        candidate = f"{stem}_{suffix}.{ext}"
+        if candidate.casefold() not in used_keys:
+            used_keys.add(candidate.casefold())
+            return candidate
+        suffix += 1
+
+
+def _resolve_record_crop_path(run_dir: Path, record: dict[str, Any]) -> Path | None:
+    raw_path = record.get("effective_crop_path")
+    if not raw_path:
+        return None
+    try:
+        image_path = Path(raw_path).resolve()
+    except OSError:
+        return None
+    if run_dir not in image_path.parents or not image_path.is_file():
+        return None
+    return image_path
+
+
+def _plan_export_images(
+    run: dict[str, Any], records: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Assign unified SPC-first export names shared by Excel and the ZIP archive."""
+    run_dir = Path(run["run_dir"]).resolve()
+    used_export_keys: set[str] = set()
+    used_media_keys: set[str] = set()
+    planned: dict[str, dict[str, Any]] = {}
+    for number, record in enumerate(records, start=1):
+        image_path = _resolve_record_crop_path(run_dir, record)
+        if image_path is None:
+            continue
+        spc_stem = _sanitize_export_stem(record.get("spc"))
+        fai_stem = _sanitize_export_stem(record.get("fai"))
+        row_fallback = f"ROW_{number:03d}"
+        if spc_stem:
+            stem = spc_stem
+        elif fai_stem:
+            stem = fai_stem if fai_stem.upper().startswith("FAI_") else f"FAI_{fai_stem}"
+        else:
+            stem = row_fallback
+        ext = image_path.suffix.lstrip(".").lower() or "png"
+        export_name = _allocate_unique_name(stem, ext, used_export_keys)
+        ascii_fai = _sanitize_media_stem(fai_stem, "")
+        media_fallback = (
+            (ascii_fai if ascii_fai.upper().startswith("FAI_") else f"FAI_{ascii_fai}")
+            if ascii_fai
+            else row_fallback
+        )
+        media_stem = _sanitize_media_stem(stem, media_fallback)
+        if media_stem == stem and export_name.casefold() not in used_media_keys:
+            media_name = export_name
+            used_media_keys.add(media_name.casefold())
+        else:
+            media_name = _allocate_unique_name(media_stem, ext, used_media_keys)
+        planned[record["id"]] = {
+            "path": image_path,
+            "export_name": export_name,
+            "media_name": media_name,
+        }
+    return planned
+
+
+def _build_named_excel_image(
+    image_path: Path,
+    cell_ref: str,
+    pic_id: int,
+    display_name: str,
+    media_name: str,
+    max_width: float = 250,
+    max_height: float = 48,
+) -> tuple[NamedExcelImage, OneCellAnchor]:
+    image = NamedExcelImage(image_path, media_name)
+    if image.width and image.height:
+        scale = min(max_width / image.width, max_height / image.height)
+        image.width *= scale
+        image.height *= scale
+    row_idx, col_idx = coordinate_to_tuple(cell_ref.upper())
+    anchor = OneCellAnchor()
+    anchor._from.row = row_idx - 1
+    anchor._from.col = col_idx - 1
+    anchor.ext.width = pixels_to_EMU(image.width)
+    anchor.ext.height = pixels_to_EMU(image.height)
+    pic = PictureFrame()
+    pic.nvPicPr.cNvPr.id = pic_id
+    pic.nvPicPr.cNvPr.name = display_name
+    pic.nvPicPr.cNvPr.descr = display_name
+    pic.blipFill.blip = Blip(cstate="print")
+    pic.spPr.prstGeom = PresetGeometry2D(prst="rect")
+    pic.spPr.ln = None
+    anchor.pic = pic
+    return image, anchor
+
+
 @app.get("/api/runs/{run_id}/export.xlsx")
 def export_run_xlsx(run_id: str) -> StreamingResponse:
     run = STORE.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
     records = STORE.list_records(run_id)
+    planned_images = _plan_export_images(run, records)
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Inspection"
@@ -395,6 +539,7 @@ def export_run_xlsx(run_id: str) -> StreamingResponse:
     widths = [7, 18, 14, 18, 13, 24, 9, 9, 12, 34, 14, 10, 10, 10, 10, 22, 38]
     for index, width in enumerate(widths, start=1):
         sheet.column_dimensions[chr(64 + index)].width = width
+    pic_id = 0
     for number, record in enumerate(records, start=1):
         row = number + 1
         sheet.append([
@@ -408,24 +553,68 @@ def export_run_xlsx(run_id: str) -> StreamingResponse:
         for cell in sheet[row]:
             cell.alignment = Alignment(vertical="center", wrap_text=True)
             cell.border = Border(left=thin, right=thin, top=thin, bottom=thin)
-        image_path = Path(record["effective_crop_path"])
-        if image_path.is_file():
-            image = ExcelImage(str(image_path))
-            scale = min(250 / image.width, 48 / image.height)
-            image.width *= scale
-            image.height *= scale
-            sheet.add_image(image, f"Q{row}")
+        image_item = planned_images.get(record["id"])
+        if image_item is not None:
+            pic_id += 1
+            image, anchor = _build_named_excel_image(
+                image_item["path"],
+                f"Q{row}",
+                pic_id,
+                image_item["export_name"],
+                image_item["media_name"],
+            )
+            sheet.add_image(image, anchor)
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     output = BytesIO()
     workbook.save(output)
     output.seek(0)
-    base_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(run["pdf_name"]).stem).strip("._") or "inspection"
+    base_name = _export_base_name(run["pdf_name"])
     filename = f"{base_name}_inspection.xlsx"
     return StreamingResponse(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={filename}; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+@app.get("/api/runs/{run_id}/export-images.zip")
+def export_run_images_zip(run_id: str) -> StreamingResponse:
+    run = STORE.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="扫描任务不存在")
+    records = STORE.list_records(run_id)
+    planned_images = _plan_export_images(run, records)
+    if not planned_images:
+        raise HTTPException(status_code=404, detail="当前任务没有可导出的截图文件")
+    spool = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)
+    try:
+        with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_STORED) as archive:
+            for item in planned_images.values():
+                archive.write(item["path"], arcname=item["export_name"])
+        content_length = spool.tell()
+        spool.seek(0)
+    except Exception:
+        spool.close()
+        raise
+
+    def iter_archive():
+        try:
+            while chunk := spool.read(64 * 1024):
+                yield chunk
+        finally:
+            spool.close()
+
+    base_name = _export_base_name(run["pdf_name"])
+    filename = f"{base_name}_images.zip"
+    run_log(run_id, f"exported images archive: {len(planned_images)} image(s)", component="API")
+    return StreamingResponse(
+        iter_archive(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}; filename*=UTF-8''{quote(filename)}",
+            "Content-Length": str(content_length),
+        },
     )
 
 
