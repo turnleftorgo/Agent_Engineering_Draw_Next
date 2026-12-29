@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -11,6 +12,11 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
+
+from PIL import Image
+
+from qwen_fai_cluster_detector import safe_name
+from spire_fai_markers import generate_seed_candidates, load_page_markers
 
 from .store import ScanStore
 from .model_settings import get_enabled_proxy_url
@@ -80,7 +86,6 @@ def _run_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path
     events = [json.loads(line) for line in event_path.read_text().splitlines()] if event_path.exists() else []
     event = next((item for item in events if item.get("type") == "stage1_complete"), None)
     if event is None:
-        from PIL import Image
         with Image.open(page_path) as image:
             width, height = image.size
         fallback = stage_dir / "fallback.png"
@@ -231,6 +236,39 @@ def prepare_spire_markers(pdf_path: Path, output: Path, store: ScanStore, run_id
             stop_process(process)
 
 
+def inspection_candidates(
+    pages: list[Path], markers: Path | None, *, check_active: Callable[[], None] | None = None,
+) -> list[tuple[int, str]] | None:
+    """Plan all automatic points before per-page resume filtering. None means unknown."""
+    if markers is None:
+        return None
+    try:
+        candidates = []
+        has_readable_page = False
+        for index, path in enumerate(pages, 1):
+            if check_active:
+                check_active()
+            with Image.open(path) as image:
+                size = image.size
+            hints = load_page_markers(markers, index, size)
+            if hints["status"] in {"no_text", "error"}:
+                continue  # The original pipeline still reports these page errors.
+            if hints["status"] != "ok":
+                return None
+            has_readable_page = True
+            for seed in generate_seed_candidates(hints, size)["candidates"]:
+                # Match stage2_generate_module_seeds and --skip-candidates-file.
+                marker_id = re.sub(r"[^A-Za-z0-9_-]", "_", seed["marker_id"])
+                key = f"page_{index:04d}_FAI_{safe_name(seed['fai_number'])}_{marker_id}"
+                candidates.append((index, key))
+        if not has_readable_page or len(set(candidates)) != len(candidates):
+            return None
+        return candidates
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, Image.DecompressionBombError):
+        logger.warning("Could not determine inspection point count", exc_info=True)
+        return None
+
+
 def build_pipeline_command(
     page_path: Path,
     output_dir: Path,
@@ -325,6 +363,8 @@ def consume_new_events(
                 record_id = store.upsert_refined_record(run_id, event)
                 if record_id is None:
                     raise RunCancelled()
+                if not record_id:
+                    continue
                 if on_record_ready:
                     on_record_ready(run_id, record_id)
                 if logger:
@@ -376,6 +416,10 @@ def process_pdf_run(
         reused_markers = bool(run.get("resume_requested") and _can_reuse_markers(saved_markers))
         spire_markers = saved_markers if reused_markers else prepare_spire_markers(pdf_path, saved_markers, store, run_id)
         STAGE_DURATION.labels("spire_markers").observe(time.perf_counter() - hint_started)
+        candidates = inspection_candidates(pages, spire_markers, check_active=lambda: ensure_active(store, run_id))
+        ensure_active(store, run_id)
+        if candidates is not None:
+            store.prepare_inspection(run_id, candidates)
         page_issues = []
 
         for page_index, page_path in enumerate(pages, start=1):

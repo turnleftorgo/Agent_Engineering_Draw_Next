@@ -1,15 +1,36 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
+INSPECTION_SAMPLE_SIZE = 10
+MAX_CROP_HISTORY = 3
+TERMINAL_EXTRACTION_STATUSES = {"completed", "needs_review", "failed"}
+
+
+class CropHistoryError(ValueError):
+    """Domain error for crop history operations with an explicit HTTP status."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _is_manual_crop(original_path: str) -> bool:
+    # The original path survives recrops and history switches, including legacy rows.
+    return Path(original_path).parent.name == "manual_crops"
 
 
 class ScanStore:
@@ -116,6 +137,27 @@ class ScanStore:
                     FOREIGN KEY(record_id) REFERENCES records(id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_records_run ON records(run_id);
+                CREATE TABLE IF NOT EXISTS inspection_points (
+                    run_id TEXT NOT NULL REFERENCES runs(id),
+                    page_index INTEGER NOT NULL,
+                    candidate_key TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    started_tick REAL,
+                    PRIMARY KEY(run_id, page_index, candidate_key)
+                );
+                CREATE TABLE IF NOT EXISTS inspection_timing (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(id),
+                    completed_in_attempt INTEGER NOT NULL DEFAULT 0,
+                    sample_tick REAL,
+                    seconds_per_point REAL
+                );
+                CREATE TABLE IF NOT EXISTS deleted_candidates (
+                    run_id TEXT NOT NULL REFERENCES runs(id),
+                    page_index INTEGER NOT NULL,
+                    candidate_key TEXT NOT NULL,
+                    deleted_at TEXT NOT NULL,
+                    PRIMARY KEY(run_id, page_index, candidate_key)
+                );
                 CREATE TABLE IF NOT EXISTS page_progress (
                     run_id TEXT NOT NULL,
                     page_index INTEGER NOT NULL,
@@ -155,9 +197,26 @@ class ScanStore:
                 ("extraction_model", "TEXT"),
                 ("recovery_status", "TEXT"),
                 ("user_edited_fields", "TEXT NOT NULL DEFAULT '[]'"),
+                ("active_crop_index", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if column not in record_columns:
                     db.execute(f"ALTER TABLE records ADD COLUMN {column} {declaration}")
+            crop_rev_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(crop_revisions)").fetchall()
+            }
+            for column, declaration in (
+                ("source", "TEXT NOT NULL DEFAULT 'user'"),
+                ("history_index", "INTEGER"),
+                ("crop_sha256", "TEXT"),
+                ("extraction_status", "TEXT"),
+            ):
+                if column not in crop_rev_columns:
+                    db.execute(f"ALTER TABLE crop_revisions ADD COLUMN {column} {declaration}")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_crop_revisions_record_history "
+                "ON crop_revisions(record_id, history_index)"
+            )
+            self._backfill_crop_history(db)
             run_columns = {
                 row[1] for row in db.execute("PRAGMA table_info(runs)").fetchall()
             }
@@ -187,6 +246,53 @@ class ScanStore:
             if "resume_requested" not in run_columns:
                 db.execute("ALTER TABLE runs ADD COLUMN resume_requested INTEGER NOT NULL DEFAULT 0")
             db.execute("CREATE INDEX IF NOT EXISTS idx_runs_pdf_sha256 ON runs(pdf_sha256)")
+
+    @staticmethod
+    def _backfill_crop_history(db: sqlite3.Connection) -> None:
+        """Populate active 3-slot history indices for legacy manually-edited records."""
+        legacy_records = db.execute(
+            """SELECT id, model_bbox, model_crop_path, user_bbox, user_crop_path,
+                      created_at, updated_at
+               FROM records
+               WHERE user_bbox IS NOT NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM crop_revisions cr
+                     WHERE cr.record_id = records.id AND cr.history_index IS NOT NULL
+                 )"""
+        ).fetchall()
+        for record in legacy_records:
+            revs = db.execute(
+                """SELECT id, bbox, crop_path, created_at
+                   FROM crop_revisions WHERE record_id = ? ORDER BY id ASC""",
+                (record["id"],),
+            ).fetchall()
+            timeline: list[tuple[str, int | None, str, str, str]] = [
+                ("model", None, record["model_bbox"], record["model_crop_path"], record["created_at"])
+            ]
+            if revs:
+                for rev in revs:
+                    timeline.append(("user", rev["id"], rev["bbox"], rev["crop_path"], rev["created_at"]))
+            elif record["user_crop_path"]:
+                timeline.append(("user", None, record["user_bbox"], record["user_crop_path"], record["updated_at"]))
+
+            window = timeline[-MAX_CROP_HISTORY:]
+            for idx, (source, rev_id, bbox_json, crop_path, created_at) in enumerate(window):
+                if rev_id is not None:
+                    db.execute(
+                        "UPDATE crop_revisions SET history_index = ?, source = ? WHERE id = ?",
+                        (idx, source, rev_id),
+                    )
+                else:
+                    db.execute(
+                        """INSERT INTO crop_revisions
+                           (record_id, bbox, crop_path, created_at, source, history_index)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (record["id"], bbox_json, crop_path, created_at, source, idx),
+                    )
+            db.execute(
+                "UPDATE records SET active_crop_index = ? WHERE id = ?",
+                (max(0, len(window) - 1), record["id"]),
+            )
 
     def recover_interrupted_runs(self) -> None:
         """Fail non-resumable in-flight work after the scheduler lock is acquired."""
@@ -293,13 +399,118 @@ class ScanStore:
             db.execute("""UPDATE runs SET status = 'queued', resume_requested = 1, error = NULL,
                        backend_instance_id = ?, updated_at = ? WHERE id = ?""",
                        (self.backend_instance_id, utc_now(), run_id))
+            # Monotonic samples only make sense within one uninterrupted attempt.
+            db.execute("DELETE FROM inspection_timing WHERE run_id = ?", (run_id,))
             return True
 
     def page_candidate_keys(self, run_id: str, page_index: int) -> list[str]:
         with self.connect() as db:
             rows = db.execute("SELECT candidate_key, model_crop_path FROM records WHERE run_id = ? AND page_index = ?",
                               (run_id, page_index)).fetchall()
-        return [row['candidate_key'] for row in rows if Path(row['model_crop_path']).is_file()]
+            deleted = db.execute(
+                "SELECT candidate_key FROM deleted_candidates WHERE run_id = ? AND page_index = ?",
+                (run_id, page_index),
+            ).fetchall()
+        keys = [row['candidate_key'] for row in rows if Path(row['model_crop_path']).is_file()]
+        seen = set(keys)
+        for row in deleted:
+            key = row['candidate_key']
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+        return keys
+
+    def prepare_inspection(self, run_id: str, candidates: list[tuple[int, str]]) -> None:
+        """Install the full plan before any resume skips or extraction submissions."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM runs WHERE id = ? AND status = 'processing'", (run_id,)).fetchone():
+                return
+            # Keep first successes across recrops. Older runs only have the record status.
+            completed = set(map(tuple, db.execute(
+                """SELECT page_index, candidate_key FROM inspection_points
+                       WHERE run_id = ? AND state = 'completed'
+                   UNION SELECT page_index, candidate_key FROM records
+                       WHERE run_id = ? AND extraction_status IN ('completed', 'needs_review')""",
+                (run_id, run_id),
+            )))
+            deleted = set(map(tuple, db.execute(
+                "SELECT page_index, candidate_key FROM deleted_candidates WHERE run_id = ?",
+                (run_id,),
+            )))
+            db.execute("DELETE FROM inspection_points WHERE run_id = ?", (run_id,))
+            db.executemany(
+                """INSERT INTO inspection_points(run_id, page_index, candidate_key, state)
+                   VALUES (?, ?, ?, ?)""",
+                ((run_id, page, key, 'completed' if (page, key) in completed else 'pending')
+                 for page, key in set(candidates) if (page, key) not in deleted),
+            )
+            db.execute("INSERT OR REPLACE INTO inspection_timing(run_id) VALUES (?)", (run_id,))
+
+    @staticmethod
+    def _start_inspection_point(db: sqlite3.Connection, run_id: str, page_index: int, key: str) -> None:
+        # An existing crop on resume goes directly to extraction, without a refinement event.
+        db.execute(
+            """UPDATE inspection_points SET started_tick = ?, state = 'pending'
+               WHERE run_id = ? AND page_index = ? AND candidate_key = ?
+                 AND state != 'completed' AND started_tick IS NULL""",
+            (time.monotonic(), run_id, page_index, key),
+        )
+
+    @staticmethod
+    def _finish_inspection_point(db: sqlite3.Connection, record: sqlite3.Row) -> None:
+        identity = (record["run_id"], record["page_index"], record["candidate_key"])
+        timing = db.execute(
+            """SELECT p.started_tick, t.completed_in_attempt, t.sample_tick
+               FROM inspection_points p JOIN inspection_timing t ON t.run_id = p.run_id
+               WHERE p.run_id = ? AND p.page_index = ? AND p.candidate_key = ?
+                 AND p.state != 'completed'""", identity,
+        ).fetchone()
+        if timing is None:
+            return  # Manual row, repeated crop or a run without a usable plan.
+        db.execute(
+            """UPDATE inspection_points SET state = 'completed'
+               WHERE run_id = ? AND page_index = ? AND candidate_key = ?""", identity,
+        )
+        count = timing["completed_in_attempt"] + 1
+        # Completions 1, 11, 21, ... measure actual throughput across overlapping stages.
+        if (count - 1) % INSPECTION_SAMPLE_SIZE == 0:
+            tick = time.monotonic()
+            start = timing["started_tick"] if count == 1 else timing["sample_tick"]
+            size = 1 if count == 1 else INSPECTION_SAMPLE_SIZE
+            seconds = (tick - start) / size if start is not None and tick > start else None
+            db.execute(
+                """UPDATE inspection_timing SET completed_in_attempt = ?, sample_tick = ?,
+                       seconds_per_point = ? WHERE run_id = ?""",
+                (count, tick, seconds, record["run_id"]),
+            )
+        else:
+            db.execute("UPDATE inspection_timing SET completed_in_attempt = ? WHERE run_id = ?",
+                       (count, record["run_id"]))
+
+    @staticmethod
+    def _inspection_progress(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+        row = db.execute(
+            """SELECT r.status, t.completed_in_attempt, t.seconds_per_point,
+                      COUNT(p.candidate_key) AS total, COALESCE(SUM(p.state = 'completed'), 0) AS completed,
+                      COALESCE(SUM(p.state = 'failed'), 0) AS failed
+               FROM inspection_timing t JOIN runs r ON r.id = t.run_id
+               LEFT JOIN inspection_points p ON p.run_id = t.run_id
+               WHERE t.run_id = ? GROUP BY t.run_id""", (run_id,),
+        ).fetchone()
+        if not row:
+            return None
+        remaining = row["total"] - row["completed"] - row["failed"]
+        seconds = row["seconds_per_point"]
+        estimate = None
+        if row["status"] in {"processing", "extracting"} and remaining > 0 and seconds is not None:
+            estimate = max(1, round(remaining * seconds))
+        return {
+            "total": row["total"], "completed": row["completed"], "failed": row["failed"],
+            "estimated_seconds": estimate,
+            "sample_size": (INSPECTION_SAMPLE_SIZE if row["completed_in_attempt"] > INSPECTION_SAMPLE_SIZE
+                            else 1) if seconds is not None else 0,
+        }
 
     def queued_run_count(self) -> int:
         with self.connect() as db:
@@ -366,6 +577,15 @@ class ScanStore:
                 f"UPDATE runs SET {assignments} WHERE id = ? AND status NOT IN ('cancelling', 'cancelled')",
                 (*values.values(), run_id),
             )
+            if cursor.rowcount and values.get("status") == "extracting":
+                # The page pipeline is over. A failed page may never have emitted a crop.
+                db.execute(
+                    """UPDATE inspection_points SET state = 'failed', started_tick = NULL
+                       WHERE run_id = ? AND state = 'pending' AND NOT EXISTS (
+                           SELECT 1 FROM records r WHERE r.run_id = inspection_points.run_id
+                             AND r.page_index = inspection_points.page_index
+                             AND r.candidate_key = inspection_points.candidate_key)""", (run_id,),
+                )
             if cursor.rowcount and values.get("status") in {"completed", "partial_failed", "failed", "interrupted", "cancelled"}:
                 db.execute("DELETE FROM active_refinements WHERE run_id = ?", (run_id,))
 
@@ -387,7 +607,7 @@ class ScanStore:
                 status = 'cancelling'
             elif status == 'extracting':
                 status = 'cancelled'
-            elif status in {'completed', 'failed'} and pending:
+            elif status in {'completed', 'partial_failed', 'failed'} and pending:
                 status = 'cancelled'
             elif status not in {'cancelling', 'cancelled'}:
                 return status
@@ -415,6 +635,16 @@ class ScanStore:
             row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return dict(row) if row else None
 
+    def get_run_snapshot(self, run_id: str) -> dict[str, Any] | None:
+        """Read the table and its progress at the same committed SQLite version."""
+        with self.connect() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                return None
+            return {**dict(row), "records": self._list_records(db, run_id),
+                    "progress": self._get_progress(db, run_id)}
+
     @staticmethod
     def _delete_run_rows(db: sqlite3.Connection, run_id: str) -> str | None:
         row = db.execute("SELECT run_dir FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -425,7 +655,7 @@ class ScanStore:
             "(SELECT id FROM records WHERE run_id = ?)",
             (run_id,),
         )
-        for table in ("records", "active_refinements", "page_progress"):
+        for table in ("records", "active_refinements", "page_progress", "inspection_points", "inspection_timing", "deleted_candidates"):
             db.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
         db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
         return str(row["run_dir"])
@@ -458,7 +688,9 @@ class ScanStore:
             return self._delete_run_rows(db, run_id)
 
     def upsert_refined_record(self, run_id: str, event: dict[str, Any]) -> str | None:
-        record_id = f"{run_id}-p{event['page_index']}-{event['candidate_key']}"
+        page_index = int(event["page_index"])
+        candidate_key = str(event["candidate_key"])
+        record_id = f"{run_id}-p{page_index}-{candidate_key}"
         now = utc_now()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -468,15 +700,20 @@ class ScanStore:
             ).fetchone()
             if not metadata or metadata['status'] in {'cancelling', 'cancelled'}:
                 return None
+            if db.execute(
+                "SELECT 1 FROM deleted_candidates WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
+                (run_id, page_index, candidate_key),
+            ).fetchone():
+                return ""
             page = db.execute("SELECT stage1_modules FROM page_progress WHERE run_id = ? AND page_index = ?",
-                              (run_id, int(event["page_index"]))).fetchone()
+                              (run_id, page_index)).fetchone()
             modules = json.loads(page[0] or "[]") if page else []
             module_index = self._match_module(event.get("marker_bbox_full_image"), modules)
             if not modules:
                 module_index = int(event.get("module_index") or 0) or None
             sequence = db.execute(
-                "SELECT COUNT(*) FROM records WHERE run_id = ?", (run_id,)
-            ).fetchone()[0] + 1
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM records WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
             db.execute(
                 """INSERT INTO records (
                     id, run_id, candidate_key, sequence,
@@ -536,10 +773,18 @@ class ScanStore:
                     "DELETE FROM active_refinements WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
                     (run_id, page_index, candidate_key),
                 )
+                if event.get("status") == "error":
+                    db.execute(
+                        """UPDATE inspection_points SET state = 'failed', started_tick = NULL
+                           WHERE run_id = ? AND page_index = ? AND candidate_key = ? AND state = 'pending'""",
+                        (run_id, page_index, candidate_key),
+                    )
                 return
             bbox = event.get("bbox")
             if not isinstance(bbox, list) or len(bbox) != 4:
                 return
+            if event["type"] == "refinement_started":
+                self._start_inspection_point(db, run_id, page_index, candidate_key)
             db.execute(
                 """INSERT INTO active_refinements (
                     run_id, page_index, candidate_key, module_index, fai_number,
@@ -641,17 +886,20 @@ class ScanStore:
 
     def get_progress(self, run_id: str) -> dict[str, Any]:
         with self.connect() as db:
-            rows = db.execute(
-                "SELECT * FROM page_progress WHERE run_id = ? ORDER BY page_index",
-                (run_id,),
-            ).fetchall()
-            refined_count = db.execute(
-                "SELECT COUNT(*) FROM records WHERE run_id = ?", (run_id,)
-            ).fetchone()[0]
-            active_rows = db.execute(
-                "SELECT * FROM active_refinements WHERE run_id = ? ORDER BY page_index, candidate_key",
-                (run_id,),
-            ).fetchall()
+            return self._get_progress(db, run_id)
+
+    def _get_progress(self, db: sqlite3.Connection, run_id: str) -> dict[str, Any]:
+        rows = db.execute(
+            "SELECT * FROM page_progress WHERE run_id = ? ORDER BY page_index",
+            (run_id,),
+        ).fetchall()
+        refined_count = db.execute(
+            "SELECT COUNT(*) FROM records WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+        active_rows = db.execute(
+            "SELECT * FROM active_refinements WHERE run_id = ? ORDER BY page_index, candidate_key",
+            (run_id,),
+        ).fetchall()
         refinements_by_page: dict[int, list[dict[str, Any]]] = {}
         for raw in active_rows:
             active = dict(raw)
@@ -682,6 +930,7 @@ class ScanStore:
             )
         percent = round(refined_count / candidate_count * 100) if candidate_count else 0
         return {
+            "inspection": self._inspection_progress(db, run_id),
             "stage1_module_count": module_count,
             "candidate_count": candidate_count,
             "refined_count": refined_count,
@@ -691,10 +940,27 @@ class ScanStore:
 
     def list_records(self, run_id: str) -> list[dict[str, Any]]:
         with self.connect() as db:
-            rows = db.execute(
-                "SELECT * FROM records WHERE run_id = ?", (run_id,)
+            return self._list_records(db, run_id)
+
+    def _list_records(self, db: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+        rows = db.execute(
+            "SELECT * FROM records WHERE run_id = ?", (run_id,)
+        ).fetchall()
+        counts = {
+            row["record_id"]: int(row["cnt"])
+            for row in db.execute(
+                """SELECT cr.record_id, COUNT(*) AS cnt
+                   FROM crop_revisions cr
+                   JOIN records r ON r.id = cr.record_id
+                   WHERE r.run_id = ? AND cr.history_index IS NOT NULL
+                   GROUP BY cr.record_id""",
+                (run_id,),
             ).fetchall()
-        records = [self._serialize_record(dict(row)) for row in rows]
+        }
+        records = [
+            self._serialize_record(dict(row), history_count=counts.get(row["id"], 1))
+            for row in rows
+        ]
 
         def fai_key(item: dict[str, Any]) -> tuple[int, float | str, int]:
             value = (item.get("fai") or "").strip()
@@ -711,21 +977,65 @@ class ScanStore:
                 "SELECT * FROM records WHERE run_id = ? AND id = ?",
                 (run_id, record_id),
             ).fetchone()
-        return self._serialize_record(dict(row)) if row else None
+            if not row:
+                return None
+            count = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM crop_revisions WHERE record_id = ? AND history_index IS NOT NULL",
+                    (record_id,),
+                ).fetchone()[0]
+            )
+        return self._serialize_record(dict(row), history_count=count)
 
-    def create_manual_record(self, run_id: str, event: dict[str, Any]) -> str:
-        """Persist a user-selected region associated with a Spire FAI marker."""
-        candidate_key = str(event["candidate_key"])
-        record_id = f"{run_id}-p{int(event['page_index'])}-{candidate_key}"
+    def delete_record(self, run_id: str, record_id: str) -> dict[str, Any] | None:
+        """Atomically delete one inspection row and tombstone its candidate key."""
         now = utc_now()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT id, page_index, candidate_key, fai FROM records WHERE run_id = ? AND id = ?",
+                (run_id, record_id),
+            ).fetchone()
+            if not row:
+                return None
+            page_index = int(row["page_index"])
+            candidate_key = str(row["candidate_key"])
+            db.execute("DELETE FROM crop_revisions WHERE record_id = ?", (record_id,))
+            db.execute("DELETE FROM records WHERE run_id = ? AND id = ?", (run_id, record_id))
+            db.execute(
+                "DELETE FROM active_refinements WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
+                (run_id, page_index, candidate_key),
+            )
+            db.execute(
+                "DELETE FROM inspection_points WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
+                (run_id, page_index, candidate_key),
+            )
+            db.execute(
+                """INSERT OR REPLACE INTO deleted_candidates(run_id, page_index, candidate_key, deleted_at)
+                   VALUES (?, ?, ?, ?)""",
+                (run_id, page_index, candidate_key, now),
+            )
+            return dict(row)
+
+    def create_manual_record(self, run_id: str, event: dict[str, Any]) -> str:
+        """Persist a user-selected region even when the FAI is still unknown."""
+        candidate_key = str(event["candidate_key"])
+        page_index = int(event["page_index"])
+        record_id = f"{run_id}-p{page_index}-{candidate_key}"
+        now = utc_now()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             run = db.execute(
                 "SELECT project, revision, author, drawing_date FROM runs WHERE id = ?",
                 (run_id,),
             ).fetchone()
+            db.execute(
+                "DELETE FROM deleted_candidates WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
+                (run_id, page_index, candidate_key),
+            )
             sequence = db.execute(
-                "SELECT COUNT(*) FROM records WHERE run_id = ?", (run_id,)
-            ).fetchone()[0] + 1
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM records WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
             db.execute(
                 """INSERT INTO records (
                     id, run_id, candidate_key, sequence,
@@ -906,36 +1216,221 @@ class ScanStore:
             }
 
     def save_user_crop(
-        self, record_id: str, bbox: list[int], crop_path: Path
+        self,
+        record_id: str,
+        bbox: list[int],
+        crop_path: Path,
+        crop_sha256: str | None = None,
     ) -> None:
         now = utc_now()
         serialized = json.dumps(bbox)
         with self.connect() as db:
-            db.execute(
-                """UPDATE records
-                SET user_bbox = ?, user_crop_path = ?, updated_at = ?
-                WHERE id = ?""",
-                (serialized, str(crop_path), now, record_id),
-            )
-            db.execute(
-                """INSERT INTO crop_revisions(record_id, bbox, crop_path, created_at)
-                VALUES (?, ?, ?, ?)""",
-                (record_id, serialized, str(crop_path), now),
+            db.execute("BEGIN IMMEDIATE")
+            record = db.execute(
+                "SELECT * FROM records WHERE id = ?", (record_id,)
+            ).fetchone()
+            if not record:
+                raise CropHistoryError(404, "检验记录不存在")
+
+            window = db.execute(
+                """SELECT id, history_index FROM crop_revisions
+                   WHERE record_id = ? AND history_index IS NOT NULL
+                   ORDER BY history_index ASC""",
+                (record_id,),
+            ).fetchall()
+
+            current_status = record["extraction_status"]
+            terminal_status = (
+                current_status if current_status in TERMINAL_EXTRACTION_STATUSES else None
             )
 
+            if not window:
+                model_sha = record["crop_sha256"] if record["user_bbox"] is None else None
+                db.execute(
+                    """INSERT INTO crop_revisions
+                       (record_id, bbox, crop_path, created_at, source, history_index, crop_sha256, extraction_status)
+                       VALUES (?, ?, ?, ?, 'model', 0, ?, ?)""",
+                    (
+                        record_id,
+                        record["model_bbox"],
+                        record["model_crop_path"],
+                        record["created_at"],
+                        model_sha,
+                        terminal_status,
+                    ),
+                )
+                window_len = 1
+            else:
+                active_index = max(
+                    0, min(len(window) - 1, int(record["active_crop_index"] or 0))
+                )
+                if terminal_status is not None:
+                    db.execute(
+                        "UPDATE crop_revisions SET extraction_status = ? WHERE id = ?",
+                        (terminal_status, window[active_index]["id"]),
+                    )
+                if active_index < len(window) - 1:
+                    db.execute(
+                        "UPDATE crop_revisions SET history_index = NULL "
+                        "WHERE record_id = ? AND history_index > ?",
+                        (record_id, active_index),
+                    )
+                window_len = active_index + 1
+
+            if window_len >= MAX_CROP_HISTORY:
+                evict_max = window_len - MAX_CROP_HISTORY
+                shift = evict_max + 1
+                db.execute(
+                    "UPDATE crop_revisions SET history_index = NULL "
+                    "WHERE record_id = ? AND history_index IS NOT NULL AND history_index <= ?",
+                    (record_id, evict_max),
+                )
+                db.execute(
+                    "UPDATE crop_revisions SET history_index = history_index - ? "
+                    "WHERE record_id = ? AND history_index IS NOT NULL",
+                    (shift, record_id),
+                )
+                next_index = MAX_CROP_HISTORY - 1
+            else:
+                next_index = window_len
+
+            db.execute(
+                """INSERT INTO crop_revisions
+                   (record_id, bbox, crop_path, created_at, source, history_index, crop_sha256)
+                   VALUES (?, ?, ?, ?, 'user', ?, ?)""",
+                (record_id, serialized, str(crop_path), now, next_index, crop_sha256),
+            )
+
+            next_status = (
+                "not_started"
+                if current_status in {"queued", "processing"}
+                else current_status
+            )
+            db.execute(
+                """UPDATE records
+                   SET user_bbox = ?, user_crop_path = ?, active_crop_index = ?,
+                       crop_version = crop_version + 1, extraction_status = ?, updated_at = ?
+                   WHERE id = ?""",
+                (serialized, str(crop_path), next_index, next_status, now, record_id),
+            )
+
+    def select_crop_revision(
+        self, run_id: str, record_id: str, target_index: int, run_dir: Path
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically switch a record to a revision in its active 3-slot history window."""
+        now = utc_now()
+        resolved_run_dir = run_dir.resolve()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = db.execute(
+                "SELECT * FROM records WHERE run_id = ? AND id = ?",
+                (run_id, record_id),
+            ).fetchone()
+            if not record:
+                raise CropHistoryError(404, "检验记录不存在")
+
+            window = db.execute(
+                """SELECT * FROM crop_revisions
+                   WHERE record_id = ? AND history_index IS NOT NULL
+                   ORDER BY history_index ASC""",
+                (record_id,),
+            ).fetchall()
+            if len(window) < 2:
+                raise CropHistoryError(409, "没有可切换的历史截图版本")
+            if target_index < 0 or target_index >= len(window):
+                raise CropHistoryError(422, "截图版本索引无效")
+
+            current_index = max(
+                0, min(len(window) - 1, int(record["active_crop_index"] or 0))
+            )
+            if target_index == current_index:
+                return self._serialize_record(dict(record), history_count=len(window)), False
+
+            current_status = record["extraction_status"]
+            if current_status in TERMINAL_EXTRACTION_STATUSES:
+                db.execute(
+                    "UPDATE crop_revisions SET extraction_status = ? WHERE id = ?",
+                    (current_status, window[current_index]["id"]),
+                )
+
+            target = window[target_index]
+            try:
+                target_path = Path(target["crop_path"]).resolve()
+            except OSError as exc:
+                raise CropHistoryError(404, "历史截图文件不存在") from exc
+            if resolved_run_dir not in target_path.parents or not target_path.is_file():
+                raise CropHistoryError(404, "历史截图文件不存在")
+
+            target_sha256 = target["crop_sha256"]
+            if not target_sha256:
+                target_sha256 = hashlib.sha256(target_path.read_bytes()).hexdigest()
+                db.execute(
+                    "UPDATE crop_revisions SET crop_sha256 = ? WHERE id = ?",
+                    (target_sha256, target["id"]),
+                )
+
+            if target["source"] == "model":
+                next_user_bbox = None
+                next_user_crop_path = None
+            else:
+                next_user_bbox = target["bbox"]
+                next_user_crop_path = str(target_path)
+
+            interrupted_active = current_status in {"queued", "processing"}
+            next_status = current_status
+            next_error = record["extraction_error"]
+            if interrupted_active:
+                target_saved_status = target["extraction_status"]
+                if target_saved_status in TERMINAL_EXTRACTION_STATUSES:
+                    next_status = target_saved_status
+                else:
+                    next_status = "cancelled"
+                next_error = None
+
+            db.execute(
+                """UPDATE records
+                   SET user_bbox = ?, user_crop_path = ?, active_crop_index = ?,
+                       crop_version = crop_version + 1, crop_sha256 = ?,
+                       extraction_status = ?, extraction_error = ?, updated_at = ?
+                   WHERE id = ?""",
+                (
+                    next_user_bbox,
+                    next_user_crop_path,
+                    target_index,
+                    target_sha256,
+                    next_status,
+                    next_error,
+                    now,
+                    record_id,
+                ),
+            )
+            updated = db.execute(
+                "SELECT * FROM records WHERE id = ?", (record_id,)
+            ).fetchone()
+            return self._serialize_record(dict(updated), history_count=len(window)), interrupted_active
+
     def prepare_extraction(
-        self, record_id: str, crop_sha256: str, model: str
+        self, record_id: str, crop_sha256: str, model: str, *,
+        expected_version: int | None = None, retry: bool = False,
     ) -> dict[str, Any] | None:
-        """Create a new extraction version only when effective crop pixels change."""
+        """Claim a changed crop, or an explicit retry of the current manual crop."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT records.*, runs.status AS run_status FROM records JOIN runs ON runs.id = records.run_id WHERE records.id = ?", (record_id,)
             ).fetchone()
-            if (not row or row['run_status'] in {'cancelling', 'cancelled'} or
-                    (row["crop_sha256"] == crop_sha256 and row["extraction_status"] != 'not_started')):
+            if not row or row["run_status"] in {"cancelling", "cancelled"}:
+                return None
+            if expected_version is not None and row["crop_version"] != expected_version:
+                return None
+            is_manual = _is_manual_crop(row["model_crop_path"])
+            if retry:
+                if not is_manual or row["extraction_status"] not in {"failed", "needs_review"}:
+                    return None
+            elif row["crop_sha256"] == crop_sha256 and row["extraction_status"] != "not_started":
                 return None
             version = int(row["crop_version"] or 0) + 1
+            self._start_inspection_point(db, row["run_id"], row["page_index"], row["candidate_key"])
             db.execute(
                 """UPDATE records SET crop_sha256 = ?, crop_version = ?,
                     extraction_status = 'queued', extraction_error = NULL,
@@ -949,6 +1444,7 @@ class ScanStore:
                 crop_version=version,
                 extraction_status="queued",
                 extraction_model=model,
+                is_manual=is_manual,
                 effective_crop_path=row["user_crop_path"] or row["model_crop_path"],
             )
             return result
@@ -973,6 +1469,21 @@ class ScanStore:
                     version,
                 ),
             )
+            if cursor.rowcount and status == "failed":
+                db.execute(
+                    """UPDATE inspection_points SET state = 'failed', started_tick = NULL
+                       WHERE state = 'pending' AND (run_id, page_index, candidate_key) = (
+                           SELECT run_id, page_index, candidate_key FROM records WHERE id = ?)""",
+                    (record_id,),
+                )
+                db.execute(
+                    """UPDATE crop_revisions
+                       SET extraction_status = 'failed'
+                       WHERE record_id = ? AND history_index = (
+                           SELECT active_crop_index FROM records WHERE id = ?
+                       )""",
+                    (record_id, record_id),
+                )
             return cursor.rowcount == 1
 
     def apply_extraction(
@@ -997,10 +1508,17 @@ class ScanStore:
             current = db.execute(
                 "SELECT * FROM records WHERE id = ?", (record_id,)
             ).fetchone()
+            # A user can identify the target while an unmarked crop is in flight.
+            # Never merge a different FAI's dimensions into that row.
+            if (not current["marker_bbox"] and _is_manual_crop(current["model_crop_path"])
+                    and current["fai"] and fields.get("fai") and fields["fai"] != current["fai"]):
+                status = "needs_review"
+                fields = {}
+            edited = set(json.loads(current["user_edited_fields"] or "[]"))
             updates = {
                 key: value for key, value in fields.items()
                 if key in allowed
-                and key not in set(json.loads(current["user_edited_fields"] or "[]"))
+                and key not in edited
                 and value
                 and not current[key]
             }
@@ -1017,15 +1535,30 @@ class ScanStore:
                     record_id, version,
                 ),
             )
+            db.execute(
+                """UPDATE crop_revisions
+                   SET extraction_status = ?, crop_sha256 = COALESCE(crop_sha256, ?)
+                   WHERE record_id = ? AND history_index = (
+                       SELECT active_crop_index FROM records WHERE id = ?
+                   )""",
+                (status, crop_sha256, record_id, record_id),
+            )
+            if status in {"completed", "needs_review"} and row["run_status"] in {"processing", "extracting"}:
+                self._finish_inspection_point(db, current)
             return True
 
     @staticmethod
-    def _serialize_record(row: dict[str, Any]) -> dict[str, Any]:
+    def _serialize_record(row: dict[str, Any], *, history_count: int = 1) -> dict[str, Any]:
         for key in ("model_bbox", "user_bbox", "marker_bbox"):
             row[key] = json.loads(row[key]) if row.get(key) else None
         row["effective_bbox"] = row["user_bbox"] or row["model_bbox"]
         row["effective_crop_path"] = row["user_crop_path"] or row["model_crop_path"]
+        row["is_manual"] = _is_manual_crop(row["model_crop_path"])
         row["user_override"] = row["user_bbox"] is not None
+        count = history_count if history_count >= 2 else 1
+        active_index = int(row.get("active_crop_index") or 0)
+        row["crop_history_count"] = count
+        row["crop_history_index"] = 0 if count == 1 else max(0, min(count - 1, active_index))
         if row.get("extraction_result"):
             try:
                 row["extraction_result"] = json.loads(row["extraction_result"])

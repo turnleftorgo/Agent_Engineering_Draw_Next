@@ -1,5 +1,319 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-29：工作台 50/50 分栏、无外圈放大镜光标与审核模式定点锁定不缩放
+
+### 改动方案
+
+本次为纯前端交互与样式微调，涉及 `web_frontend/app/globals.css` 与 `web_frontend/app/scan/page.tsx`，不改动后端 API 或依赖：
+
+- **去外圈纯放大镜光标（`web_frontend/app/globals.css`）**：重写 `--cursor-zoom-in` 与 `--cursor-zoom-out` 为 `22×22` 纯放大镜 SVG（热点 `9 9` 居中镜片中心，内部带 `+` / `−` 号与半透明白底镜片 + 白色细描边衬底），移除外围圆环。
+- **默认 50 / 50 左右等宽分栏（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：将 `ScanPage` 的 `leftWidth` 初始值由 `60` 改为 `50`，并将内联 `gridTemplateColumns` 与 `.scan-workspace` 初始样式统一改为 `calc(${leftWidth}% - 4px) 8px minmax(0, 1fr)` / `minmax(0, calc(50% - 4px)) 8px minmax(0, 1fr)`，覆盖常规模式与审核模式并保留分隔条 `30%–75%` 拖拽能力。
+- **审核模式右侧点击圆点固定视野不缩放（`web_frontend/app/scan/page.tsx`）**：
+  - 在 `auditOverlays.onClick` 中移除 `resetDrawingZoom()` 以及按 `module_index` 自动切换至 `viewMode = 'module'` 的逻辑，点击圆点仅锁定 `lockedAuditId` / `selectedId` / `auditDraft` 并保持当前图纸页面、缩放倍率与滚动位置完全不变。
+  - 在 `InteractiveDrawing` 的 `.audit-marker` 按钮上补充 `onPointerDown` / `onClick` 的 `stopPropagation()`，确保点击圆点绝不向画布层冒泡触发点击缩放。
+  - 新增 `lockedAuditBox` 绑定至审核整页图黄色选框，`auditOverlays.onMouseEnter` 不再覆盖已锁定项的 `auditDraft`，且 `saveAuditCrop` 优先针对 `lockedAuditRecord` 保存，避免在全页视图中悬停其他圆点时干扰正在拖拽的黄框或误存目标。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | 13/13 通过 |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（CSS/PostCSS、TypeScript 与全部 5 个静态页面含 `/scan` 编译通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-29：截图与图纸统一点击逐级放大及审核模式简化
+
+### 改动方案
+
+本次为纯前端交互与布局重构，不改动后端接口、SQLite 结构或引入外部依赖，涉及 `web_frontend/app/scan/zoom-utils.ts`（新增）、`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css` 及 `web_frontend/tests/zoom-utils.test.mjs`（新增）：
+
+- **纯函数缩放工具（`web_frontend/app/scan/zoom-utils.ts`）**：
+  - 定义统一逐级循环倍率常量 `ZOOM_STEPS = [1, 1.75, 2.5, 3.5]`，提供 `nextZoomIndex`、`isMaxZoomIndex`、`computeTopLeftAnchorScroll`（以视口左上角为锚点按倍率比换算滚动偏移，兼顾容器内边距，回 `1×` 自动归位）与 `computeContainedFitSize`（计算 `1×` 基准展示尺寸，确保放大无跳变、宽窄屏拖拽分隔线自适应）。
+- **彻底回收旧局部放大与审核模式 3× 卡片（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+  - 删除 `FocusRequest`、`focusWindow`、`focusRequest`、`selectAndFocusRecord`、`InteractiveDrawing` 内的 `focusBounds` / `drawing-focus-canvas` / `focus-return` / `.frame-magnifier` / `hideFocusControls` / `scopeKey`，同步清理对应 CSS。
+  - 删除 `AuditPanel` 内的「3× 局部放大」卡片（`audit-zoom-card` / `audit-zoom-editor`）及不再使用的 `onDraftChange`/`onSave`/`onSaveError` props；将 `.audit-images` 调整为单列全宽卡片展示「FAI 截圖」。
+  - 为审核模式右侧整页图与部件图的 `InteractiveDrawing` 补齐 `onDraftChange` 回调（部件图按 `moduleOrigin` 还原至整页坐标），使拖拽右侧黄框期间左侧全宽「FAI 截圖」实时刷新。
+- **迷你圆形放大镜光标与三类视图统一接入（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+  - 在 `globals.css` 中通过 CSS 自定义变量提供内联 SVG 光标（`24×24` 圆形白底细黑边，放大态 `+` / 满档还原态 `−`，热点居中 `12 12`），仅作用于内层图片/画布元素（外层滚动容器保持 `cursor: default` 不污染滑条），黄框、手柄、FAI 圆点、手动框选模式沿用各自光标。
+  - **右侧图纸（`InteractiveDrawing` + `.drawing-body` / `.drawing-viewport`）**：将右侧图纸区拆为「弹性滚动视口 `.drawing-viewport`（`flex: 1; min-height: 0; overflow: auto`）+ 固定底部控制条（`.audit-right-controls` / `.drawing-right-controls`）」，移除隐藏滚动条与仅悬停中缝才显示滚动条的旧规则；`ScanPage` 以单一状态 `drawingZoom = { index, scroll }` 统一驱动倍率与 `useLayoutEffect` 滚动归位（满足 React Compiler `react-hooks/refs` 约束，零渲染期 ref 读写），`zoomable` 默认为 `true`（仅「部件全覽」传 `zoomable={false}`），通过 `ResizeObserver` 跟踪基准宽度并以布局像素宽度 `baseWidth * zoom` 放大 `.drawing-image-layer`，所有百分比叠加层与拖框/画框坐标天然对齐；仅主按钮点击且指针位移 `≤ 4px`、非交互子元素且非 `drawMode` 时推进倍率。
+  - **常规模式截图浮窗（`CropPreview`）**：增加 `.crop-preview-viewport` 滚动视口，在从 `1×` 放大前锁定外框基准宽高（容器与弹窗位置完全不跳动），图片按 `fitWidth * zoom × fitHeight * zoom` 从左上角撑开；在捕获阶段全局 `scroll` 监听中过滤 `previewRef.current.contains(event.target)` 避免内部滑条滚动触发重算抖动；通过 React `key`（`${record.id}-${record.crop_version}`）在记录或框选版本切换时自动重置回 `1×`。
+  - **审核模式「FAI 截圖」（`AuditCropCanvas`）**：将 Canvas 分辨率上限提升至 `2400×1800` 保证 `3.5×` 清晰度；`.audit-crop-canvas-wrap` 改为固定外框的显式双滑条容器，`1×` 时居中展示、`zoom > 1` 时切换为左上对齐块级布局避免 Grid 居中裁切左上角，通过 `key={record.id}` 在切换 FAI 记录时自动归零，拖拽右侧黄框改变宽高比时按新比例实时重算无拉伸。
+  - **macOS 显式双滑条样式（`.zoom-scroll-viewport`）**：复用左侧检验表同款暖纸轨道 `#dedad2` 与深灰圆角滑块 `#79746d`（悬停加深、拖拽橙色高亮、宽高 `12px` + `::-webkit-scrollbar-corner` + Firefox 回退）。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | 13/13 通过（含新增 4 项 `zoom-utils.test.mjs`） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（CSS/PostCSS、TypeScript 与全部 5 个静态页面含 `/scan` 编译通过；说明：`npm run build` 即 `vinext build` 因本地 macOS 未装 `@rolldown/binding-darwin-arm64` 原生包未执行，Docker Linux 镜像构建不受影响） |
+| `git diff --check` 与旧放大代码残留扫描 | 通过，`focusWindow` / `focusBounds` / `focusRequest` / `frame-magnifier` / `focus-return` / `audit-zoom` / `drawing-scroll` / `drawing-focus-canvas` 均已清除 |
+| 浏览器界面实测 | 未实测；待在 `/scan` 实际操作中验证 macOS 浏览器下自定义 SVG 迷你放大镜光标渲染、双滑条拖拽手感、`CropPreview` 固定外框及审核模式右拖黄框联动左侧全宽「FAI 截圖」表现 |
+
+## 2026-12-29：截图字段识别增加 SPC 纯字母编码规则（方案 A）
+
+### 改动方案
+
+本次改动聚焦截图到字段抽取环节（`web_backend/extraction.py`）与对应单测（`tests/test_extraction_request.py`），不改变 `system + user` 调用架构、数据库结构、前端界面或外部模型服务接口：
+
+- **提示词与版本更新（`web_backend/extraction.py`）**：
+  - 升级 `PROMPT_VERSION` 为 `inspection-crop-v8-spc-letters`，同步升级 `MANUAL_PROMPT_VERSION` 为 `inspection-manual-unmarked-v2-spc-letters`，便于在 `extraction_result` 中区分新旧版本结果。
+  - 在红框/无红框共用的 `_FIELD_RULES`（`- spc：` 条目）和 `_KEY_RULES` 中明确加入 SPC 编码规则：严格为 1～3 位纯大写英文字母（第一轮 `A–Z`、第二轮 `AA–ZZ`、第三轮 `AAA–ZZZ`），绝不含数字（0–9）；显式提醒遇到形似 `1/0/5/2/8` 的字形时严禁输出数字而应辨认对应字母（如 `I/O/S/Z/B`），确实无法辨认时标 `unreadable` 不得猜测，并排除 `SPC` 标签本身、数字编号和几何公差基准字母干扰；同时适度精简 `_KEY_RULES` 冗余措辞以保持非思考模式信噪比。
+  - 在 `SYSTEM_PROMPT` 的「识别顺序与归属」第 2 条、`USER_PROMPT` 与 `MANUAL_USER_PROMPT` 中补充一句话前置提醒（无红框提示词继续保持不含「红框/红色矩形框」文案）。
+- **解析层纯字母兜底校验（`web_backend/extraction.py`）**：
+  - 在 `_parse_response()` 中新增 `SPC_CODE_RE = re.compile(r"^[A-Za-z]{1,3}$")` 与保留标签排除集 `{"FAI", "SPC"}`。
+  - 当模型返回 `spc` 且 `status == "found"` 时：合法的 1～3 位纯英文字母统一转为大写写入 `cleaned["spc"]` 与 `normalized["spc"]["value"]`；若含数字、超长、含非字母字符或误读标签，则拦截不写入 `cleaned`，将 `normalized["spc"]` 降级为 `value=None, status="unreadable", confidence=0.0`（保留 `evidence` 便于排查），并置 `needs_review = True`。
+
+### 验证计划与实际结论
+
+- 在 `tests/test_extraction_request.py` 中补充 4 项单测及 1 项遗留无红框用例，覆盖红框与无红框两套提示词均携带 SPC 纯字母规则及版本更新，以及 `_parse_response()` 对合法 1～3 位字母（含大小写与首尾空白归一化）放行、对纯数字/字母数字混合/超长/符号/`SPC`/`FAI` 标签拦截并置 `needs_review=True`（涵盖常规模式与 `manual_unmarked` 模式）。
+- **实际验证结果**：
+  - `python3 -m unittest discover -s tests -p "test_extraction_request.py" -v`：**10/10 通过**。
+  - 隔离默认库路径执行全量后端回归测试（全部 `tests/test_*.py`）：**74/74 通过**（3.72s），无回归。
+  - `git diff --check`：通过，无空白或格式问题。
+  - 说明：本次验证均使用离线模型桩，未消耗外部大模型请求；待实际图纸扫描中观察线上 VLM 对形近字母（如 `I/1`、`O/0`、`B/8`）的识别改善效果。
+
+## 2026-12-29：扫描工作台工程蓝图分色动效升级（方案 B）
+
+### 改动方案
+
+本次为纯前端视觉与动效升级，仅改动 `web_frontend/app/globals.css` 与 `web_frontend/app/scan/page.tsx`，不改动后端 API、SQLite 结构或引入外部依赖：
+
+- **左侧检验表整行连续光轨与字段骨架微光（`web_frontend/app/globals.css`、`web_frontend/app/scan/page.tsx`）**：
+  - 为 `.inspection-table-scroll` 启用 `container-type: inline-size`（`100cqi` 精确等于扣除原生垂直滚动条后的表格可视宽度；`CropPreview` 与 `RowContextMenu` 均挂载至 `document.body` Portal，不受 containment 影响）。
+  - 删除此前挂在全部 13 个 `td::after` 上的紫青渐变规则；改为在 `tr.is-ai-filling td:first-child` 的 `::before` / `::after` 绘制 `width: 100cqi; height: 2px` 的上下连续工程蓝（`#1d64b8`）扫光轨，确保跨列完全连续且在 `td:first-child`（`z-index: 2`）层级下低于吸顶表头 `th`（`z-index: 3/4`）。
+  - 整行单元格施加柔和淡蓝图呼吸底色，`No.` 列左侧添加 `3px` 工程蓝条；当 `tr.is-selected.is-ai-filling` 叠加时保留暖橙选中底色与左侧 `4px` 信号橙条，仅叠加工程蓝连续光轨。
+  - 为 `EditableCell` 增加可选 `aiFilling?: boolean` 属性；在数据行渲染中仅对 `extraction_status === 'processing'` 且字段为空且不在 `user_edited_fields` 中的 AI 抽取字段传入 `aiFilling`，以轻量淡蓝骨架微光条展示待填状态，点击即进入编辑不阻断操作。
+- **右侧图纸工程蓝图测绘扩框与元数据徽标（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+  - 扩展 `InteractiveDrawing` 的 `refiningFrames` 类型为 `{ key: string; box: Box; faiNumber?: string | null; roundNumber?: number }[]`，在 `pageRefiningFrames` 与 `moduleRefiningFrames` 中透传后端已下发的 `fai_number` 与 `round_number`。
+  - 在 `.refinement-frame` 内渲染横向扫描层 `.refinement-scan`、四角定位方点 `.refinement-corner-*` 与紧凑蓝底徽标 `.refinement-badge`（`FAI xx · Rx`）。
+  - 替换原四边紫青渐变与 `16px` 紫色外发光为 `1.5px solid #1d64b8`、内侧 `1px` 白色反差衬线、极淡蓝底与横向扫光，并为 `left / top / width / height` 添加 `280ms cubic-bezier(0.22, 1, 0.36, 1)` 缓动过渡。
+- **审核模式字段等待态统一降噪（`web_frontend/app/globals.css`、`web_frontend/app/scan/page.tsx`）**：
+  - 重写 `.audit-field.is-model-filling`，移除 `0 0 14px` 亮蓝发光晕，改为 `1px solid rgba(29, 100, 184, 0.55)` 细边、左侧 `2px` 工程蓝条与柔和淡蓝微光扫过；`AuditPanel` 同步将 `modelFilling` 透传至 `EditableCell` 的 `aiFilling`，与主检验表空白格骨架微光保持一致。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | 9/9 通过 |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（CSS/PostCSS、TypeScript 与全部 5 个静态页面含 `/scan` 编译通过；说明：`npm run build` 即 `vinext build` 因本地 macOS `node_modules` 未装 `@rolldown/binding-darwin-arm64` 原生包未执行，Docker Linux 镜像构建不受影响） |
+| `git diff --check` 与残留检查 | 通过，旧紫青分段渐变与 `ai-row-flow` / `refinement-border-flow` / `audit-field-glow` 已全部清除 |
+| 浏览器界面实测 | 未实测；待在 `/scan` 实际扫描任务中观察拖拽分隔线时 100cqi 连续光轨适配、吸顶表头层级及多框并发扩框过渡效果 |
+
+## 2026-12-29：手动新增与文字层唯一标记解耦
+
+### 改动方案
+
+- `web_backend/app.py` 保留页码和范围校验，把文字层唯一匹配改为可选提示。保存人工截图与正式记录后提交优先抽取，提供原行重试接口。隔离人工请求标识及文件路径，防止刷新后复用旧截图。
+- `web_backend/extraction.py` 复用原模型服务及优先队列，为无唯一标记的人工选区切换为不依赖红框的提示词，对目标不明确的结果标记待审核。
+- `web_backend/store.py` 复用现有记录、版本及人工编辑保护，允许显式重试失败或待审核截图，防止重复提交和过期写回。保持 PDF 队列、自动候选及进度统计规则不变。
+- `web_frontend/app/scan/` 在新增成功后合并正式记录，展示识别状态并支持原行重试。新选框使用独立请求标识，失败重发复用标识。
+
+### 验证计划
+
+在隔离数据库用模型桩验证单标记、零/多标记、缺缓存、识别失败与重试、已结束任务、重复请求和人工编辑保护。复测第 5 页 FAI 222 原始大框，并运行后端回归、前端测试、类型检查及 lint。
+
+### 实施结果与验证
+
+- `POST .../audit/detect` 接受裁剪至页内后宽高均至少 12 像素的选区。保留单一标记的红框与编号，其他情况保存原选区。前端使用随机标识，后端为每次写入分配独立文件路径，同页同键同框复用已有行，异框返回 409。通过原截图所在目录识别人工项并返回 `is_manual`，无需改表。
+- 无红框模式采用 `inspection-manual-unmarked-v1`。模型可明确指向单一目标但缺少编号时保留可读尺寸并提示复核。目标不明确或模型返回的编号与已填写编号冲突时不混填。通过 `POST /api/runs/{run_id}/records/{record_id}/extraction/retry` 对 `failed` 或 `needs_review` 人工行重新排队，事务内检查版本，重复点击不重复提交在途任务。`partial_failed` 的在途人工识别也可取消。
+- `web_frontend/app/scan/page.tsx`、`manual-audit.ts`、`ui-errors.ts` 和 `globals.css` 区分未提交的临时框与已落库的正式行，展示繁体状态和重试操作，合并响应时防止过期快照覆盖新增行。
+- 真实图纸第 5 页在临时库分别模拟 `completed`、`partial_failed`。FAI 222 原始大框（同时覆盖 115）、无标记框、仅含 222 的框共 6 次请求全部返回 200，每次均新增一行、调用一次模型桩。歧义响应未写入错误编号，单标记保留 222，两种状态下 Excel 和 ZIP 导出均成功。
+- 临时副本执行全量后端测试 70/70 通过。前端 `node --test tests/*.test.mjs` 9/9 通过，TypeScript、ESLint 与 `git diff --check` 通过。未调用外部模型，未做浏览器交互实测。
+
+## 2026-12-29：手动框选历史版本切换（上一框选 / 下一框选）
+
+### 改动方案
+
+- **后端历史槽位持久化与旧数据兼容（`web_backend/store.py`）**：
+  - 复用现有 SQLite `crop_revisions` 与 `records` 表，不新增数据库或新表：在 `_initialize` 通过 `PRAGMA table_info` 无损为 `crop_revisions` 追加 `source`（`'model' | 'user'`）、`history_index`（`0 / 1 / 2` 或 `NULL`）、`crop_sha256`、`extraction_status` 四列及索引 `idx_crop_revisions_record_history(record_id, history_index)`，为 `records` 追加 `active_crop_index` 列。所有路径仍存于 `crop_revisions.crop_path`，天然兼容 `rebase_run_paths()` 与删除任务清理。
+  - 新增 `_backfill_crop_history(db)`：对已有 `user_bbox IS NOT NULL` 且尚未建立 `history_index` 的旧记录，按 `[初始 model 截图] + 已有 crop_revisions` 截取最近 3 版回填槽位并设置 `active_crop_index`。
+  - 新增轻量异常 `CropHistoryError(ValueError)`（携带 `status_code` 与 `detail`）。
+  - 改造 `save_user_crop(record_id, bbox, crop_path, crop_sha256=None)`：单事务实现首次手调自动补种原图 A（`source='model', history_index=0`）、在中间版本手调时截断未来分支（置 `history_index=NULL` 保留历史文件）、满 3 版滚出槽位 `0` 并左移槽位、递增 `crop_version`；若上一版仍处于 `queued`/`processing`，重置为 `not_started` 交由紧随其后的优先抽取接管。
+  - 新增 `select_crop_revision(run_id, record_id, target_index, run_dir)`：校验目标索引与磁盘 PNG（防目录越界与缺失文件）、切回 `source='model'` 时将 `user_bbox`/`user_crop_path` 置空以恢复 `user_override=False`、原子递增 `crop_version` 并写入目标 `crop_sha256`；若切换前记录处于 `queued`/`processing`，将其切为目标版本记录过的终态（`completed`/`needs_review`/`failed`）或 `cancelled`（绝不置为 `not_started`，防止 `TaskQueue` 死锁或误重调模型）。
+  - 在 `apply_extraction` / `set_extraction_status` 成功写入终态时同步更新当前激活槽位的 `extraction_status`；在 `_list_records` / `get_record` / `_serialize_record` 批量附带 `crop_history_count` 与 `crop_history_index`（单条 `GROUP BY` 查询，避免 N+1 和额外历史查询接口）。
+- **后端路由、无变更去重与队列取消复用（`web_backend/app.py`）**：
+  - 直接复用 `web_backend/extraction.py` 已有的 `cancel_record_extraction(record_id)`（无需改动 `extraction.py`）。
+  - 在 `update_crop` 中：于 `marker_rect` 夹紧后增加与当前 `effective_bbox` 的终态去重（未变化且文件存在时直接返回原记录）；将人工截图命名改为时间戳 + 随机短后缀防止文件撞名；保存前/后取消同记录残留排队抽取再入队新抽取。
+  - 新增 `CropHistorySelect(BaseModel)` 与 `POST /api/runs/{run_id}/records/{record_id}/crop/history` 接口，调用 `STORE.select_crop_revision`，若中断了排队抽取则调用 `cancel_record_extraction(record_id)`，返回最新 `public_record`。
+- **前端控件、黄框同步与轮询防护（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`、`web_frontend/app/scan/ui-errors.ts`）**：
+  - `ui-errors.ts` 追加 3 条新增后端报错的繁体中文映射。
+  - `scan/page.tsx`：扩展 `InspectionRecord`（`crop_version`、`crop_history_count`、`crop_history_index`）；新增纯展示组件 `CropHistoryControls` 并接入审核模式（整页/部件 `.audit-right-controls`）与一般阅读模式（整页/部件 `.drawing-right-controls`）。
+  - 加固 `InteractiveDrawing`：`endDrag` 过滤零位移点击、补充 `onPointerCancel` 清理、补齐一般阅读模式（整页/部件）与审核模式整页图的 `syncSelection`，并在左侧 `3× 局部放大` 切到超出当前视野的版本时自动扩展视野。
+  - 新增 `switchCropHistory`（连点禁用、递增 `mutationSeqRef`、同步更新 `run.records` 并通过函数式 `setAuditDraft` 更新审核草稿以兼容 React Compiler 规则），并在 `refreshRun` 中增加按 `crop_version` 合并保护防止在途轮询闪回；表格缩略图与 `CropPreview` 图片参数统一携带 `crop_version` 破缓存。
+  - `globals.css` 增加 `.drawing-right-controls`、`.crop-history-controls`、按钮悬停橙色/禁用态与 `.audit-right-controls` `flex-wrap` 窄屏适配样式。
+- **自动化测试（`tests/test_crop_history.py`、`web_frontend/tests/ui-errors.test.mjs`）**：
+  - 新建 `tests/test_crop_history.py`（6 项用例）覆盖三版滚动、分支截断、切回原图 A、无变更去重、抽取排队/运行中切版本防写回与防调度器死锁、旧库历史回填、`rebase_run_paths` 兼容、导出 Excel/ZIP 一致性及非法索引/缺文件报错。
+  - 更新 `web_frontend/tests/ui-errors.test.mjs` 补充新增错误文案的繁体映射验证。
+
+### 验证计划与实际结论
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| 隔离默认库路径执行 `tests/test_crop_history.py` | 6/6 通过（覆盖 3 版滚动淘汰、切回原图 A、记录隔离、中间/起点分支截断、`marker_rect` 夹紧后无变更去重、排队与在途抽取取消/防写回/防调度器死锁且不重调模型、Excel/ZIP 导出同步、旧库回填与 `rebase_run_paths` 及缺文件 404 防护） |
+| 隔离默认库路径执行全量后端回归测试（全部 12 个 `tests/test_*.py`） | 60/60 通过，无后端回归 |
+| 在 `web_frontend/` 执行 `node --test tests/ui-errors.test.mjs` | 5/5 通过（含新增 3 条框选历史报错的繁体映射） |
+| 在 `web_frontend/` 执行 `./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| 在 `web_frontend/` 执行 `npm run lint` | 通过（0 错误 / 0 警告） |
+| 浏览器界面实测 | 未实测；需在 `/scan` 实际验证审核模式（整页/部件含圆形 FAI 选择器）与一般阅读模式下点击「上一框選 / 下一框選」的视觉联动、3× 局部放大视野自适应及窄屏折行表现 |
+
+## 2026-12-28：检验表 No. 列右键菜单与一键删除该行
+
+### 改动方案
+
+- **后端持久化与墓碑防复活（`web_backend/store.py`、`web_backend/orchestrator.py`）**：
+  - 在 SQLite 新增 `deleted_candidates(run_id, page_index, candidate_key, deleted_at, PRIMARY KEY(run_id, page_index, candidate_key))` 表，并在 `_delete_run_rows` 中同步级联清理。
+  - 新增 `ScanStore.delete_record(run_id, record_id)`：在 `BEGIN IMMEDIATE` 事务内原子删除 `crop_revisions`、`records`、`active_refinements`、`inspection_points` 对应记录，并将 `(run_id, page_index, candidate_key)` 写入 `deleted_candidates`。
+  - `page_candidate_keys(run_id, page_index)` 合并返回现有 `records` 与 `deleted_candidates` 的 `candidate_key`，确保「繼續處理」复用已完成页或传 `--skip-candidates-file` 时跳过已删除自动项、不复活已删行。
+  - `prepare_inspection(run_id, candidates)` 在重建全图检验点计划时排除 `deleted_candidates`，避免续跑把已删项重新计入总数。
+  - `upsert_refined_record(run_id, event)` 检查 `deleted_candidates`，若遇迟到事件返回空字符串 `""`（与任务取消返回的 `None` 区分）；`orchestrator.consume_new_events` 遇空字符串跳过不入队且不误判 `RunCancelled`。
+  - `upsert_refined_record` 与 `create_manual_record` 的 `sequence` 改为 `COALESCE(MAX(sequence), 0) + 1`，避免删行后序号重复；`create_manual_record` 不受 `deleted_candidates` 阻塞并清理同键墓碑（便于误删后手工补框）。
+- **后端抽取队列与删除接口（`web_backend/extraction.py`、`web_backend/app.py`）**：
+  - 将 `extraction._FUTURES` 值由 `run_id` 扩展为 `(run_id, record_id)`，新增 `cancel_record_extraction(record_id)` 取消队列中尚未执行的抽取 Future（在途模型返回后由 `apply_extraction` / `set_extraction_status` 查无记录自然丢弃）。
+  - 新增 `DELETE /api/runs/{run_id}/records/{record_id}`：记录不存在返回 `404`（`"检验记录不存在"`），存在则调用 `STORE.delete_record`、取消排队抽取并记录结构化日志，返回 `{"status": "deleted", "record_id": record_id}`。磁盘截图 PNG 留待整任务删除时统一清理，避免与在途读取竞态。
+- **前端 `No.` 右键菜单、整行高亮与状态同步（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+  - 在 `web_frontend/app/scan/page.tsx` 内新增紧凑的 `RowContextMenu` 组件（`createPortal(..., document.body)`、`position: fixed`、视口边界防溢出、支持数组式可扩展动作项、`Escape`/外部点击/左表及窗口滚动/缩放自动关闭，忽略右侧 `.drawing-scroll` 滚动避免切页误关）。
+  - 仅在数据行 `No.` 单元格绑定 `onContextMenu`：调用 `selectRecord(record, 'page', true)` 立即高亮选中整行（复用 `.is-selected`）并同步右侧图纸定位，同时以 `{ x, y, recordId }` 记录菜单目标，渲染时动态从最新 `run.records` 读取记录与行号。
+  - 新增 `deleteRecord(record)`：使用 `deletingRecordId` 防连点，维护 `mutationSeqRef` 丢弃删除前的在途轮询旧快照防止闪回；成功后立即更新 `run.records`、清理关联 `selectedId` / `previewRecordId` / `lockedAuditId` / `hoveredAuditId` / `auditDraft` 并刷新快照同步全图进度；失败在 `editError` 展示繁体错误（复用 `ui-errors.ts` 现有 `404` 映射）。顺带补齐 `documentRecord` 对顶层 `run` 元数据的兜底，避免删空行后顶部「圖紙資料」变空。
+  - 在 `web_frontend/app/globals.css` 增加 `.row-no-cell` 悬停/激活样式及 `.row-context-menu` 菜单卡片与危险项样式。
+- **自动化测试（`tests/test_delete_record.py`）**：
+  - 新增后端回归测试，覆盖接口删行与 404、关联表清理、排队抽取取消与在途写回拦截、续跑跳过不复活与进度扣减、Excel/ZIP 导出剔除与顺延编号、手工记录删后再增无冲突。
+
+### 验证计划与实际结论
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| 隔离默认库路径执行 `tests/test_delete_record.py` | 5/5 通过（覆盖删除接口与 404、关联表与整任务级联清理、排队抽取取消与在途写回阻断、续跑跳过不复活与进度扣减、Excel/ZIP 导出剔除与重排、手工记录删后再建无冲突） |
+| 隔离默认库路径执行全量后端回归测试（全部 11 个 `tests/test_*.py`） | 54/54 通过，无后端回归 |
+| 在 `web_frontend/` 执行 `node --test tests/ui-errors.test.mjs` | 5/5 通过 |
+| 在 `web_frontend/` 执行 `./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| 在 `web_frontend/` 执行 `npm run lint` | 通过（0 错误/警告） |
+| 在 `web_frontend/` 执行 `npm run build`（`vinext build`） | 沙箱内受 macOS 原生扩展签名策略拦截（`rolldown-binding.darwin-arm64.node` 无法 `dlopen`），类型与 ESLint 已独立验证通过 |
+| 浏览器界面实测 | 未实测；需在 `/scan` 实际测试右键 `No.` 整行高亮、底部行菜单防溢出翻折、点击「一鍵刪除該行」及刷新页面后的持久化表现 |
+
+## 2026-12-28：全图有效检验点统计与分组时间估算
+
+### 改动方案与实际实现
+
+- **全图候选预统计（`web_backend/orchestrator.py`）**：
+  - 新增 `inspection_candidates(pages, markers, *, check_active=None)`，仅通过 `Image.open(path).size` 读取页面尺寸（不解码整图像素），逐页复用 `spire_fai_markers.load_page_markers`、`generate_seed_candidates` 及 `qwen_fai_cluster_detector.safe_name` 生成与 Stage 2 / `--skip-candidates-file` 完全一致的 `(page_index, candidate_key)` 自动候选清单。
+  - 页间支持取消检查；跳过 `no_text`/`error` 页但不掩盖其他可读页（原流水线仍按既定逻辑上报页面错误）；严格区分 `[]`（0 个有效点）与 `None`（无法统计或存在重复键/异常）。
+  - 在 `process_pdf_run` 完成渲染与 PyMuPDF 全文标记提取或缓存复用后、进入逐页循环前调用 `store.prepare_inspection(run_id, candidates)`。`spire_fai_markers.py` 保持零改动。
+- **进度持久化、计时采样与一致快照（`web_backend/store.py`）**：
+  - 新增 `INSPECTION_SAMPLE_SIZE = 10` 及 SQLite 表 `inspection_points(run_id, page_index, candidate_key, state, started_tick)`、`inspection_timing(run_id, completed_in_attempt, sample_tick, seconds_per_point)`，并在 `_delete_run_rows` 中同步级联清理。
+  - 新增 `prepare_inspection`：在 `BEGIN IMMEDIATE` 事务中仅对 `processing` 状态写入去重后的全图候选清单，兼容合并 `inspection_points` 与历史 `records`（`extraction_status IN ('completed', 'needs_review')`）中的已完成点，并重置本轮 `inspection_timing`。
+  - 计时与状态流转：`_start_inspection_point` 在 `update_refinement`（`refinement_started`）或续跑复用已有截图进入 `prepare_extraction` 时首次写入 `time.monotonic()`；`_finish_inspection_point` 在 `apply_extraction` 同事务中仅于 `status IN ('completed', 'needs_review')` 且 `run_status IN ('processing', 'extracting')` 时对计划内首次完成的点计数，并在本轮第 `1、11、21…` 个完成点更新 `sample_tick` 与 `seconds_per_point`（首行用 `tick - started_tick`，后续每 10 行用 `(tick - sample_tick) / 10`），人工新增、重截或过期写回不重复计数。
+  - 失败与续跑处理：`update_refinement`（`refinement_finished` 且 `status == 'error'`）、`set_extraction_status`（`failed`）以及 `update_run`（进入 `extracting` 时无对应 `records` 的残留 `pending`）将失败点标为 `failed` 并扣减剩余待处理数；`resume_run` 删除 `inspection_timing` 以清空跨暂停单调时钟样本，保留已完成点。
+  - 新增 `_inspection_progress` 并接入 `_get_progress` 返回 `progress.inspection`（`total / completed / failed / estimated_seconds / sample_size`），仅在 `processing`/`extracting` 且有剩余点与有效均速样本时输出 `estimated_seconds`（最小 1 秒）。新增 `get_run_snapshot(run_id)` 在单事务内读取 `runs`、`records` 与 `progress`，避免接口返回记录表与进度不同步。
+- **任务接口（`web_backend/app.py`）**：
+  - `GET /api/runs/{run_id}` 改为调用 `STORE.get_run_snapshot(run_id)`，复用现有接口结构返回 `progress.inspection` 并保留全部既有进度字段。
+- **顶部进度与估时 UI（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+  - 扩展 `ScanProgress` 类型，新增 `formatRemainingTime` 与 `InspectionProgress` 组件，复用现有约 900ms 轮询在顶部文件名右侧（竖分隔线后）展示「檢驗點 已完成/總數」、可选「失敗 N」及带橙色时钟图标的「估算中…」「初估剩餘 …」「預計剩餘 …」；排队、无计划、0 点、停止或全部结束时自动隐藏估时。
+  - 补齐 `.status-extracting` 脉冲指示点样式，调整 `.scan-header` 网格列宽（`minmax(max-content, 1fr) auto minmax(max-content, 1fr)`）与 `tabular-nums`，并补充 `≤1050px`、`≤900px`、`≤540px` 响应式折行规则，优先保留状态与右侧操作按钮。
+- **新增自动化测试**：
+  - `tests/test_inspection_plan.py`（4 项）：覆盖去重/缺号/冲突/SPC 过滤、不解码页面像素、异常页不掩盖可读页、`0` 与 `None` 区分及取消中断。
+  - `tests/test_inspection_progress.py`（5 项）：覆盖无计划/空计划/历史记录兼容、首行与第 11/21 行分段采样、人工记录/重截/过期结果隔离、失败扣减与续跑重采样、取消隐藏估时与阻断迟到写回。
+
+### 验证计划与实际结论
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| 执行 `python3 -m unittest discover -s tests -p 'test_inspection_*.py' -v` | 9/9 通过（`test_inspection_plan.py` 4 项 + `test_inspection_progress.py` 5 项） |
+| 离线全量后端回归测试（全部 10 个 `tests/test_*.py`，隔离重定向 `web_backend.app` 导入时的默认库路径，避免触碰运行中的 Docker SQLite WAL 文件） | 49/49 通过，无后端回归 |
+| 只读校验本地 14 页图纸缓存（`web_data/runs/c32530d55cca4a179075c1fb995f0039`，`613-32672.pdf`）调用 `orchestrator.inspection_candidates` | 通过（14 页统计出 118 个有效自动检验点，与预期一致） |
+| 在 `web_frontend/` 执行 `./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| 在 `web_frontend/` 执行 `npm run lint` | 通过（0 错误/警告） |
+| 在 `web_frontend/` 执行 `node --test tests/ui-errors.test.mjs` | 5/5 通过 |
+| 浏览器界面实测 | 未实测；需在 `/scan` 实际检查任务运行/切换/取消/续跑、长文件名及窄屏（≤1050px / ≤900px / ≤540px）下的顶栏展示效果 |
+
+## 2026-12-28：移除首页背景 C L A W 字母底纹
+
+### 改动方案
+
+- **首页组件（`web_frontend/app/page.tsx`）**：
+  - 删除生成 54 个循环 `C / L / A / W` 字母的 `pattern` 常量。
+  - 删除 Hero 浅色主背景中的 `<div className="letter-field" aria-hidden="true">...</div>`。
+  - 删除可拖拽黑色图形 `.blob-world` 内部的 `<div className="letter-field letter-field-inverse">...</div>`，保留 `.hero-copy`、`.hero-copy-inverse` 及黑色图形拖拽与反色切换交互。
+- **全局样式（`web_frontend/app/globals.css`）**：
+  - 删除不再使用的 `.letter-field`、`.letter-field-inverse` 以及 `@media (max-width: 760px)` 下的 `.letter-field` 样式规则，避免残留无用样式。
+
+### 验证计划与实际结论
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| 在 `web_frontend/` 执行 `./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| 在 `web_frontend/` 执行 `npm run lint` | 通过（0 错误/警告） |
+| 在 `web_frontend/` 执行 `node --test tests/ui-errors.test.mjs` | 5/5 通过 |
+| 检索 `web_frontend/` 确认无 `letter-field` 残留 | 通过（0 处残留） |
+| 后端回归测试 | 未在宿主机重复执行（本次仅改动首页前端组件与样式，不涉及后端逻辑） |
+| 浏览器界面实测 | 未实测；刷新首页 `/` 并拖拽黑色图形即可确认浅色背景与黑块内部均已无 `C L A W` 字母残留 |
+
+## 2026-12-28：顶部图纸资料栏空值同步留白
+
+### 改动方案
+
+- **统一 `EditableCell` 空值留白（`web_frontend/app/scan/page.tsx`）**：
+  - 移除顶部「圖紙資料」栏（`PROJECT`、`REVISION`、`AUTHOR`、`DATE`）传入的 `emptyPlaceholder="—"`，并精简 `EditableCell` 不再需要的 `emptyPlaceholder` 参数与占位符节点，使全部可编辑单元格在空值时统一留白。
+  - 保留 `title={error || '點選以編輯'}`、`aria-label` 无障碍提示、点击/回车/失焦/`Escape` 编辑交互及无变更失焦不发送冗余 `PATCH` 请求的保护逻辑。
+- **清理冗余占位样式（`web_frontend/app/globals.css`）**：
+  - 移除不再使用的 `.editable-placeholder` 样式规则；保留 `.editable-cell-value` 的 `min-height: 20px` 与 `:hover` / `:focus-visible` 橙框样式，确保顶部四个字段留白时高度不塌陷且可正常悬停与点击编辑。
+
+### 验证计划与实际结论
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| 在 `web_frontend/` 执行 `node --test tests/ui-errors.test.mjs` | 5/5 通过 |
+| 在 `web_frontend/` 执行 `./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| 在 `web_frontend/` 执行 `npm run lint` | 通过（0 错误/警告） |
+| 后端回归测试 | 未在宿主机重复执行（本次仅改动前端组件与样式，且避免宿主机测试导入 `web_backend.app` 访问正在运行的 Docker SQLite WAL 文件） |
+| 浏览器界面实测 | 未实测；刷新 `/scan` 可直接确认顶部四栏留白及悬停「點選以編輯」提示 |
+
+## 2026-12-28：检验表与审核模式空值留白显示
+
+### 改动方案
+
+- **可编辑单元格组件（`web_frontend/app/scan/page.tsx`）**：
+  - 为 `EditableCell` 增加可选参数 `emptyPlaceholder?: string`（默认为空字符串 `''`），统一通过 `value == null ? '' : String(value)` 计算显示文本（移除不再使用的 `emptyCell` 辅助函数，同时避免数字 `0` 被误判为空）。
+  - 「檢驗資訊」表格（`.inspection-table`）与「審核模式」字段区（`AuditPanel`）使用默认留白渲染，不再展示 `—`；顶部「圖紙資料」栏（`PROJECT / REVISION / AUTHOR / DATE`）显式传入 `emptyPlaceholder="—"` 保留原占位符。
+  - 保留按钮的 `title={error || '點選以編輯'}` 悬停提示与点击编辑逻辑，仅在空值无占位符时补充 `aria-label` 以保障无障碍可读性。
+  - 在进入编辑态时记录初始草稿值（`initialDraftRef`）并重置 `skipBlurSave`，若失焦时内容相对初始值未变更则直接退出编辑态，不触发无意义的 `PATCH` 请求，防止误触空白格后污染 `user_edited_fields` 锁定后端自动回填。
+- **空白单元格点击热区样式（`web_frontend/app/globals.css`）**：
+  - 为 `.editable-cell-value` 增加 `min-height: 20px`，避免「審核模式」等单行区域留白后按钮高度塌陷，同时保持 `display: block` 以兼容单行 `text-overflow: ellipsis`。
+  - 为 `.inspection-table .editable-cell-value` 增加 `display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; min-height: 32px;`，在 44px 高表格行中提供充足的悬停与点击热区，并确保单行/多行内容垂直居中与长词正常换行，保留现有 `:hover` / `:focus-visible` 橙框反馈。
+
+### 验证计划与实际结论
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| 在 `web_frontend/` 执行 `node --test tests/ui-errors.test.mjs` | 5/5 通过 |
+| 在 `web_frontend/` 执行 `./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| 在 `web_frontend/` 执行 `npm run lint` | 通过（0 错误/警告） |
+| 在仓库根目录执行 `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 40/40 通过，无后端回归 |
+| 浏览器界面实测 | 未实测；建议在 `/scan` 实际查看检验表与审核模式留白效果、悬停「點選以編輯」提示、顶部「圖紙資料」栏 `—` 占位及点击填写/失焦行为 |
+
+## 2026-12-28：检验表滚动区与繁体中文界面
+
+### 改动方案与实际实现
+
+- **滚动与分栏**（`web_frontend/app/globals.css`）移除 `.inspection-table-scroll` 的默认隐藏样式，保留原生 `overflow-y: auto` 和 `overflow-x: hidden`。分隔线悬停和窄屏下的 7px 规则只作用于右侧 `.drawing-scroll`。分隔线的透明拖动区只向右延伸 5px，避免覆盖左表滑块。
+- **滚动条样式** 支持 `::-webkit-scrollbar` 的浏览器使用 16px 轨道和最小高度 40px 的滑块。滑块悬停时加深，按下时使用项目强调色。其他浏览器通过 `scrollbar-color` 设置配色，沿用原生尺寸。本次仅使用 CSS，未增加 React 自绘滚动条，系统或浏览器的自动隐藏设置仍可能影响实际可见性。
+- **界面文案** 在 `web_frontend/app/layout.tsx` 声明 `zh-Hant`，更新同目录下 `page.tsx`、`compare/page.tsx` 和 `scan/page.tsx` 的中文文案、任务状态、预览、控件提示及无障碍标签。保留英文标识、文件名、工程数据及 Excel/ZIP 输出。
+- **错误处理** 在 `web_frontend/app/scan/ui-errors.ts` 集中处理上传、取消、续跑、编辑、重截、手动框选和导出等操作的错误。`requireOk` 保留 HTTP 状态码供任务恢复逻辑判断，成功响应原样交由调用方读取。已知的 `detail`、纯文本及含 FAI 数量的提示映射为繁体，未知失败使用当前操作的繁体提示。后端响应格式不变。
+
+### 验证计划与实际结论
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| 在 `web_frontend/` 执行 `node --test tests/ui-errors.test.mjs` | 5/5 通过，覆盖已知及未知错误、无效响应、网络异常提示、成功响应数据与 404/410 状态保留 |
+| 在 `web_frontend/` 执行 `./node_modules/.bin/tsc --noEmit --incremental false` 和 `npm run lint` | 类型检查和 ESLint 均通过 |
+| 在仓库根目录执行 `python3 -m unittest discover -s tests -p 'test_*.py' -q` | 40/40 通过，包含 Excel 与 ZIP 导出回归测试 |
+| 浏览器交互与布局 | 未实测。需检查 macOS 下长短表的滚动条可见性、滑块与分隔线拖动、左右独立滚动、窄屏布局及审核与导出提示 |
+
 ## 2026-12-28：导出全部图片包与统一 SPC 截图命名
 
 ### 改动方案

@@ -3,10 +3,6 @@
 import Link from 'next/link';
 import { PointerEvent, useEffect, useRef, useState } from 'react';
 
-const pattern = Array.from({ length: 54 }, (_, index) =>
-  ['C', 'L', 'A', 'W'][index % 4],
-);
-
 type Position = { x: number; y: number };
 
 export default function Home() {
@@ -71,14 +67,10 @@ export default function Home() {
       </header>
 
       <section ref={heroRef} className="hero" aria-labelledby="hero-title">
-        <div className="letter-field" aria-hidden="true">
-          {pattern.map((letter, index) => <span key={index}>{letter}</span>)}
-        </div>
-
         <div className="hero-copy">
           <p className="eyebrow">ENGINEERING DRAWING INTELLIGENCE</p>
           <h1 id="hero-title">HELLO, I&apos;M CLAW VIEW</h1>
-          <p className="drag-hint">拖动黑色图形，探索 Claw View</p>
+          <p className="drag-hint">拖曳黑色圖形，探索 Claw View</p>
         </div>
 
         <div
@@ -100,7 +92,7 @@ export default function Home() {
           }}
           onPointerCancel={() => setDragging(false)}
           role="img"
-          aria-label="可拖拽的黑色动态图形"
+          aria-label="可拖曳的黑色動態圖形"
         >
           <div
             className="blob-world"
@@ -111,9 +103,6 @@ export default function Home() {
             }}
             aria-hidden="true"
           >
-            <div className="letter-field letter-field-inverse">
-              {pattern.map((letter, index) => <span key={index}>{letter}</span>)}
-            </div>
             <div className="hero-copy hero-copy-inverse">
               <p className="eyebrow">ENGINEERING DRAWING INTELLIGENCE</p>
               <h2>你好，我是 CLAW VIEW</h2>
@@ -128,16 +117,16 @@ export default function Home() {
         <a className="entry-card entry-card-scan" href="/scan">
           <span className="entry-index">01</span>
           <span className="entry-text">
-            <strong>开始智能扫描图纸</strong>
-            <small>识别模块、FAI 标识与完整部件</small>
+            <strong>開始智慧掃描圖紙</strong>
+            <small>辨識模組、FAI 標記與完整部件</small>
           </span>
           <span className="entry-arrow" aria-hidden="true">↗</span>
         </a>
         <Link className="entry-card entry-card-compare" href="/compare">
           <span className="entry-index">02</span>
           <span className="entry-text">
-            <strong>对比不同版本图纸</strong>
-            <small>发现版本之间的结构与标注变化</small>
+            <strong>比較不同版本圖紙</strong>
+            <small>找出版本之間的結構與標註差異</small>
           </span>
           <span className="entry-arrow" aria-hidden="true">↗</span>
         </Link>

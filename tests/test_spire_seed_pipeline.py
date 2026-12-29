@@ -120,7 +120,7 @@ class SeedPipelineTests(unittest.TestCase):
         self.assertEqual(summary['stage3']['submitted_crop_count'], 0)
         self.assertEqual(json.loads(self.events.read_text())['type'], 'stage1_complete')
 
-    def test_manual_selection_uses_spire_and_rejects_ambiguous_regions(self):
+    def test_manual_selection_uses_optional_marker_and_keeps_unmarked_crops_clean(self):
         from fastapi.testclient import TestClient
         import web_backend.app as app_module
         self.write_markers(extra=[{'id': 'p001_003', 'kind': 'FAI', 'value': '11',
@@ -133,17 +133,35 @@ class SeedPipelineTests(unittest.TestCase):
         store.create_run('r', 'a.pdf', self.root / 'a.pdf', self.root)
         with patch.object(app_module, 'STORE', store), \
              patch.object(app_module, 'BACKEND_INSTANCE_ID', 'test'), \
-             patch.object(app_module, '_queue_extraction_safely', return_value=False), \
+             patch.object(app_module, '_queue_extraction_safely', return_value=True) as queue, \
              patch.object(pipeline, 'create_openai_client', side_effect=AssertionError('Stage 2 model')):
             client = TestClient(app_module.app)
-            response = client.post('/api/runs/r/pages/1/audit/detect', json={'bbox': [450, 350, 550, 450]})
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()['fai'], '10')
-            self.assertIsNone(response.json()['spc'])
-            for box in ([10, 10, 100, 100], [400, 300, 800, 500]):
-                response = client.post('/api/runs/r/pages/1/audit/detect', json={'bbox': box})
-                self.assertEqual(response.status_code, 422)
-            self.assertEqual(len(store.list_records('r')), 1)
+            url = '/api/runs/r/pages/1/audit/detect'
+            for box, fai, marker in (
+                ([450, 350, 550, 450], '10', [490, 390, 510, 410]),
+                ([10, 10, 100, 100], None, None),
+                ([400, 300, 800, 500], None, None),
+            ):
+                with self.subTest(box=box):
+                    response = client.post(url, json={'bbox': box})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    record = response.json()
+                    self.assertTrue(record['is_manual'])
+                    self.assertEqual(record['fai'], fai)
+                    self.assertIsNone(record['spc'])
+                    self.assertEqual(record['marker_bbox'], marker)
+                    self.assertEqual(record['effective_bbox'], box)
+                    queue.assert_called_with('r', record['id'], priority=True)
+                    saved = store.get_record('r', record['id'])
+                    with Image.open(saved['effective_crop_path']) as crop:
+                        # The source page is white. Only a unique FAI gets a red frame.
+                        if marker:
+                            self.assertIn((220, 0, 0), {color for _, color in crop.getcolors()})
+                        else:
+                            self.assertEqual(crop.getextrema(), ((255, 255),) * 3)
+            self.assertEqual(client.post(url, json={'bbox': [0, 0, 11, 30]}).status_code, 422)
+            self.assertEqual(queue.call_count, 3)
+            self.assertEqual(len(store.list_records('r')), 3)
 
     def test_scheduler_preserves_page_warning_after_extraction(self):
         from web_backend import task_queue

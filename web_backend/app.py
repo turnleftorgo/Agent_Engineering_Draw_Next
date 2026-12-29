@@ -30,11 +30,11 @@ from openpyxl.drawing.picture import PictureFrame
 from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils.cell import coordinate_to_tuple
-from openpyxl.utils.units import pixels_to_EMU
+from openpyxl.utils.units import pixels_to_EMU, points_to_pixels
 
 from .orchestrator import run_log, stage1_pending
-from .extraction import cancel_queued_extractions, queue_record_extraction
-from .store import ScanStore
+from .extraction import cancel_queued_extractions, cancel_record_extraction, queue_record_extraction
+from .store import CropHistoryError, ScanStore
 from .logging_config import logger, request_id_context
 from .metrics import HTTP_DURATION, HTTP_REQUESTS
 from .task_queue import TaskQueue
@@ -112,6 +112,10 @@ app.add_middleware(
 
 class CropUpdate(BaseModel):
     bbox: list[int]
+
+
+class CropHistorySelect(BaseModel):
+    index: int
 
 
 class ManualAuditDetectRequest(BaseModel):
@@ -213,15 +217,15 @@ def resume_run(run_id: str) -> dict[str, str]:
 
 @app.get("/api/runs/{run_id}")
 def get_run(run_id: str) -> dict[str, Any]:
-    run = STORE.get_run(run_id)
+    run = STORE.get_run_snapshot(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
     run["queue_position"] = STORE.queue_ahead(run_id) if run["status"] == "queued" else None
     run.pop("pdf_path", None)
     run.pop("run_dir", None)
     run.pop("browser_id", None)  # Existing databases may retain the retired column.
-    run["records"] = [public_record(item) for item in STORE.list_records(run_id)]
-    progress = STORE.get_progress(run_id)
+    run["records"] = [public_record(item) for item in run["records"]]
+    progress = run["progress"]
     progress["stage1_pending"] = stage1_pending(run_id)
     for page in progress["pages"]:
         page_index = page["page_index"]
@@ -237,7 +241,6 @@ def get_run(run_id: str) -> dict[str, Any]:
                 f"{module['module_index']}"
             )
             module.pop("visualization_path", None)
-    run["progress"] = progress
     return run
 
 
@@ -279,6 +282,20 @@ def update_record(run_id: str, record_id: str, request: RecordFieldUpdate) -> di
     return public_record(record) if record else {}
 
 
+@app.delete("/api/runs/{run_id}/records/{record_id}")
+def delete_record(run_id: str, record_id: str) -> dict[str, str]:
+    deleted = STORE.delete_record(run_id, record_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="检验记录不存在")
+    cancelled = cancel_record_extraction(record_id)
+    run_log(
+        run_id,
+        f"frontend deleted record: record={record_id}, fai={deleted.get('fai') or '—'}, cancelled_queued={cancelled}",
+        component="API",
+    )
+    return {"status": "deleted", "record_id": record_id}
+
+
 @app.post("/api/runs/{run_id}/pages/{page_index}/audit/detect")
 def detect_manual_audit_record(
     run_id: str, page_index: int, request: ManualAuditDetectRequest
@@ -286,6 +303,8 @@ def detect_manual_audit_record(
     run = STORE.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
+    if run["status"] in {"cancelling", "cancelled"}:
+        raise HTTPException(status_code=409, detail="任务已取消，无法识别截图")
     if len(request.bbox) != 4:
         raise HTTPException(status_code=422, detail="bbox 必须有四个整数")
     pages = sorted(
@@ -304,18 +323,19 @@ def detect_manual_audit_record(
     if x2 - x1 < 12 or y2 - y1 < 12:
         raise HTTPException(status_code=422, detail="手动画框区域过小")
 
-    # Manual association uses the same PDF markers and never calls a Stage 2 model.
+    # A unique PDF marker is a targeting hint, not a prerequisite for saving a manual row.
+    bbox = [x1, y1, x2, y2]
     hints = load_page_markers(Path(run["run_dir"]) / "spire_markers.json", page_index, page.size)
-    plan = generate_seed_candidates(hints, page.size)
-    if not plan["candidates"]:
-        raise HTTPException(status_code=422, detail=plan["message"] or "本页没有可读取编号的 FAI 标记。")
     try:
-        seed = select_seed_in_region(plan["candidates"], [x1, y1, x2, y2])
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    marker_bbox = [round(v) for v in seed["marker_bbox_full_image"]]
-    bbox = [min(x1, marker_bbox[0]), min(y1, marker_bbox[1]),
-            max(x2, marker_bbox[2]), max(y2, marker_bbox[3])]
+        plan = generate_seed_candidates(hints, page.size)
+        seed = select_seed_in_region(plan["candidates"], bbox)
+    except (ValueError, KeyError):
+        seed = None
+    marker_bbox = None
+    if seed:
+        marker_bbox = [round(v) for v in seed["marker_bbox_full_image"]]
+        bbox = [min(x1, marker_bbox[0]), min(y1, marker_bbox[1]),
+                max(x2, marker_bbox[2]), max(y2, marker_bbox[3])]
 
     progress = STORE.get_progress(run_id)
     page_progress = next((item for item in progress["pages"] if item["page_index"] == page_index), None)
@@ -334,8 +354,10 @@ def detect_manual_audit_record(
                 best_overlap, module_index = overlap, index
 
     candidate_key = request.candidate_key or f"manual_{uuid.uuid4().hex}"
-    candidate_key = re.sub(r"[^A-Za-z0-9_-]+", "_", candidate_key)[:100] or f"manual_{uuid.uuid4().hex}"
-    crop_path = Path(run["run_dir"]) / "manual_crops" / f"{candidate_key}.png"
+    if not re.fullmatch(r"manual[-_][A-Za-z0-9_-]{1,93}", candidate_key):
+        candidate_key = "manual_" + hashlib.sha256(candidate_key.encode()).hexdigest()
+    # Concurrent submissions may share an idempotency key. Never overwrite the winner's PNG.
+    crop_path = Path(run["run_dir"]) / "manual_crops" / f"p{page_index}-{uuid.uuid4().hex}.png"
     crop_path.parent.mkdir(parents=True, exist_ok=True)
     crop = page.crop(tuple(bbox))
     if marker_bbox:
@@ -356,15 +378,43 @@ def detect_manual_audit_record(
         "page_height": height,
         "bbox": bbox,
         "marker_bbox": marker_bbox,
-        "fai": seed["fai_number"],
+        "fai": seed["fai_number"] if seed else None,
         "spc": None,
         "description": None,
         "crop_path": str(crop_path.resolve()),
         "source_page_path": str(page_path.resolve()),
     })
-    _queue_extraction_safely(run_id, record_id, priority=True)
     record = STORE.get_record(run_id, record_id)
-    return public_record(record) if record else {}
+    if not record or record["model_crop_path"] != str(crop_path.resolve()):
+        crop_path.unlink(missing_ok=True)
+        if not record:
+            raise HTTPException(status_code=404, detail="检验记录不存在")
+        if record["model_bbox"] != bbox:
+            raise HTTPException(status_code=409, detail="手动选框编号已用于其他区域，请重新框选")
+        if record["extraction_status"] != "not_started":
+            return public_record(record)
+    _queue_extraction_safely(run_id, record_id, priority=True)
+    return _current_public_record(run_id, record_id)
+
+
+def _current_public_record(run_id: str, record_id: str) -> dict[str, Any]:
+    record = STORE.get_record(run_id, record_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="检验记录不存在")
+    return public_record(record)
+
+
+@app.post("/api/runs/{run_id}/records/{record_id}/extraction/retry")
+def retry_manual_extraction(run_id: str, record_id: str) -> dict[str, Any]:
+    record = _current_public_record(run_id, record_id)
+    if STORE.cancellation_requested(run_id):
+        raise HTTPException(status_code=409, detail="任务已取消，无法识别截图")
+    if record["is_manual"] and record["extraction_status"] in {"queued", "processing"}:
+        return record
+    if not record["is_manual"] or record["extraction_status"] not in {"failed", "needs_review"}:
+        raise HTTPException(status_code=409, detail="当前记录无法重新识别")
+    _queue_extraction_safely(run_id, record_id, priority=True, retry_version=record["crop_version"])
+    return _current_public_record(run_id, record_id)
 
 
 @app.patch("/api/runs/{run_id}/metadata")
@@ -490,6 +540,9 @@ def _build_named_excel_image(
     media_name: str,
     max_width: float = 250,
     max_height: float = 48,
+    *,
+    cell_width_px: float,
+    cell_height_px: float,
 ) -> tuple[NamedExcelImage, OneCellAnchor]:
     image = NamedExcelImage(image_path, media_name)
     if image.width and image.height:
@@ -498,8 +551,18 @@ def _build_named_excel_image(
         image.height *= scale
     row_idx, col_idx = coordinate_to_tuple(cell_ref.upper())
     anchor = OneCellAnchor()
+
+    # 计算图片水平和垂直居中的偏移量
+    offset_x = max(0, (cell_width_px - image.width) / 2)
+    offset_y = max(0, (cell_height_px - image.height) / 2)
+
+    # 将像素偏移量转换为 Excel 使用的 EMU 单位
+    anchor._from.colOff = pixels_to_EMU(offset_x)
+    anchor._from.rowOff = pixels_to_EMU(offset_y)
+
     anchor._from.row = row_idx - 1
     anchor._from.col = col_idx - 1
+
     anchor.ext.width = pixels_to_EMU(image.width)
     anchor.ext.height = pixels_to_EMU(image.height)
     pic = PictureFrame()
@@ -562,6 +625,8 @@ def export_run_xlsx(run_id: str) -> StreamingResponse:
                 pic_id,
                 image_item["export_name"],
                 image_item["media_name"],
+                cell_width_px=round(sheet.column_dimensions["Q"].width * 7),
+                cell_height_px=points_to_pixels(sheet.row_dimensions[row].height),
             )
             sheet.add_image(image, anchor)
     sheet.freeze_panes = "A2"
@@ -737,14 +802,18 @@ def update_crop(run_id: str, record_id: str, request: CropUpdate) -> dict[str, A
             x2 = min(width, max(x2, mx2 + marker_pad))
             y2 = min(height, max(y2, my2 + marker_pad))
 
+    final_bbox = [x1, y1, x2, y2]
+    current_effective_path = Path(record["effective_crop_path"])
+    if record.get("effective_bbox") == final_bbox and current_effective_path.is_file():
+        return public_record(record)
+
     source_path = Path(record["source_page_path"])
     run = STORE.get_run(run_id)
     if not run or not source_path.is_file():
         raise HTTPException(status_code=404, detail="原始 PDF 页面不存在")
     revision_dir = Path(run["run_dir"]) / "user_crops"
     revision_dir.mkdir(parents=True, exist_ok=True)
-    existing = len(list(revision_dir.glob(f"{record_id}-*.png")))
-    crop_path = revision_dir / f"{record_id}-{existing + 1:03d}.png"
+    crop_path = revision_dir / f"{record_id}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}.png"
     with Image.open(source_path) as image:
         crop = image.convert("RGB").crop((x1, y1, x2, y2))
         if marker_rect is not None:
@@ -760,12 +829,14 @@ def update_crop(run_id: str, record_id: str, request: CropUpdate) -> dict[str, A
                     (left, top, right, bottom), outline=(220, 0, 0), width=stroke
                 )
         crop.save(crop_path)
-    STORE.save_user_crop(record_id, [x1, y1, x2, y2], crop_path)
+    crop_sha256 = hashlib.sha256(crop_path.read_bytes()).hexdigest()
+    STORE.save_user_crop(record_id, final_bbox, crop_path, crop_sha256=crop_sha256)
+    cancel_record_extraction(record_id)
     queued = _queue_extraction_safely(run_id, record_id, priority=True)
     updated = STORE.get_record(run_id, record_id)
     run_log(
         run_id,
-        f"frontend saved crop override: record={record_id}, bbox={[x1, y1, x2, y2]}",
+        f"frontend saved crop override: record={record_id}, bbox={final_bbox}",
         component="API",
     )
     if queued:
@@ -773,9 +844,33 @@ def update_crop(run_id: str, record_id: str, request: CropUpdate) -> dict[str, A
     return public_record(updated) if updated else {}
 
 
-def _queue_extraction_safely(run_id: str, record_id: str, *, priority: bool = False) -> bool:
+@app.post("/api/runs/{run_id}/records/{record_id}/crop/history")
+def select_crop_history(
+    run_id: str, record_id: str, request: CropHistorySelect
+) -> dict[str, Any]:
+    run = STORE.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="扫描任务不存在")
     try:
-        return queue_record_extraction(STORE, run_id, record_id, priority=priority)
+        updated, interrupted_active = STORE.select_crop_revision(
+            run_id, record_id, request.index, Path(run["run_dir"])
+        )
+    except CropHistoryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    cancelled = cancel_record_extraction(record_id) if interrupted_active else 0
+    run_log(
+        run_id,
+        f"frontend switched crop history: record={record_id}, index={request.index}, cancelled_queued={cancelled}",
+        component="API",
+    )
+    return public_record(updated)
+
+
+def _queue_extraction_safely(
+    run_id: str, record_id: str, *, priority: bool = False, retry_version: int | None = None,
+) -> bool:
+    try:
+        return queue_record_extraction(STORE, run_id, record_id, priority=priority, retry_version=retry_version)
     except Exception as exc:
         record = STORE.get_record(run_id, record_id)
         if record:

@@ -12,8 +12,8 @@ export default function ComparePage() {
       <section className="placeholder-main">
         <div className="placeholder-content">
           <span className="placeholder-number">MODULE 02 · COMING NEXT</span>
-          <h1>对比不同版本图纸</h1>
-          <p>这个入口已经就位。下一阶段将在这里加入双图上传、版本差异定位和变更结果浏览。</p>
+          <h1>比較不同版本圖紙</h1>
+          <p>版本比較功能即將推出。屆時您可以上傳兩份圖紙，找出差異位置並查看變更內容。</p>
           <Link className="back-link" href="/">← 返回 Claw View</Link>
         </div>
       </section>

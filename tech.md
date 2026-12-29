@@ -1,3 +1,25 @@
+
+
+
+
+web_frontend/app/scan/page.tsx —— 页面组件（结构 + 逻辑）
+这个文件有 1564 行，同时负责三件事：
+
+结构（JSX 标记）：渲染上传区、图纸查看器、审核面板、进度面板等 DOM，其中有 83 处 className，只有 3 处 style={{}} 内联样式。
+状态与交互逻辑：useState、useEffect、useRef、useCallback，处理拖拽、缩放、框选、字段编辑、任务轮询与取消等。
+数据契约：文件开头定义了 InspectionRecord、Stage1Module、Stage2Module 等类型，与后端 API 的数据结构一一对应。
+所以它不是“纯交互逻辑”，而是页面本身的全部行为，包括渲染什么、长什么样（结构上）、怎么动（交互上）。
+
+web_frontend/app/globals.css —— 全局样式表（不止 scan 页）
+这个文件有 1018 行，由 app/layout.tsx 第 2 行统一 import './globals.css'，因此对整个应用生效，并不专属于 scan 页：
+
+:root 变量、html/body、.site-shell、.hero、.entry-card（首页）
+.placeholder-page、.back-link（占位页、compare 页共用）
+第 386 行起 /* Smart scan workspace */：.scan-page、.viewer、.audit-*、.progress-* 等 scan 工作台专属样式
+第 1017 行起：扫描任务取消控制相关样式
+
+
+
 # Claw View 技术架构说明（tech.md）
 
 > **适用版本**：代码基线 `ddaa241`（2026-12-23）之后，含 PyMuPDF 迁移  
