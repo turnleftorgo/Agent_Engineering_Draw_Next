@@ -18,15 +18,19 @@ import { requireOk, UiError, uiErrorMessage } from './ui-errors';
 import { MANUAL_STATUS_LABELS, mergeRecordUpdate, MIN_MANUAL_EDGE, newManualKey, validManualBox } from './manual-audit';
 import {
   computeContainedFitSize,
-  computeTopLeftAnchorScroll,
+  computePointAnchorScroll,
+  computeViewportCenterAnchorScroll,
   isCleanZoomClick,
   isMaxZoomIndex,
+  isMinZoomIndex,
   nextZoomIndex,
+  stepZoomIn,
+  stepZoomOut,
+  ZOOM_STEPS,
   zoomScaleAt,
 } from './zoom-utils';
 
 type Box = [number, number, number, number];
-type ViewMode = 'page' | 'overview' | 'module';
 type EditableField = 'project' | 'revision' | 'author' | 'drawing_date' | 'module' | 'fai' | 'spc' | 'description' | 'nominal' | 'usl' | 'lsl' | 'hundred_percent' | 'dc' | 'points';
 
 type InspectionRecord = {
@@ -68,38 +72,17 @@ type InspectionRecord = {
   user_edited_fields?: string[];
 };
 
-type Stage1Module = {
-  bbox_pixels: Box;
-  description?: string;
-  crop_url?: string;
-};
-
-type Stage2Cluster = {
-  recovery_key: string;
-  fai_number: string | null;
-  bbox_pixels: Box;
-};
-
-type Stage2Module = {
-  status?: string;
-  tile_failures?: { tile: number; status: string; error?: string }[];
-  tile_conflicts?: { reason: string }[];
-  module_index: number;
-  module_bbox_full_image: Box;
-  module_width: number;
-  module_height: number;
-  valid_cluster_count: number;
-  valid_clusters: Stage2Cluster[];
-  visualization_url: string;
+type PageSummary = {
+  fai_total: number;
+  refined_count: number;
+  failed_count: number;
+  page_completed: boolean;
 };
 
 type ProgressPage = {
   page_index: number;
   page_width: number;
   page_height: number;
-  has_overview: boolean;
-  overview_url: string;
-  stage1_modules: Stage1Module[];
   stage2_modules: Record<string, Stage2Module>;
   active_refinements: { candidate_key: string; module_index: number; fai_number: string | null; round_number: number; bbox: Box }[];
 };
@@ -113,11 +96,13 @@ type ScanProgress = {
     sample_size: 0 | 1 | 10;
   } | null;
   stage1_pending?: number;
+  metadata_extracting_fields?: ('project' | 'revision' | 'author' | 'drawing_date')[];
   stage1_module_count: number;
   candidate_count: number;
   refined_count: number;
   percent: number;
   pages: ProgressPage[];
+  page_summaries?: Record<string, PageSummary>;
 };
 
 type ScanRun = {
@@ -145,17 +130,27 @@ type RowContextMenuItem = {
   onSelect: () => void | Promise<void>;
 };
 
+type Stage2Module = {
+  status?: string;
+  valid_cluster_count: number;
+};
+
 type Overlay = {
   key: string;
   box: Box;
   label: string;
-  point?: [number, number];
-  kind?: 'box' | 'circle';
+  point: [number, number];
   selected?: boolean;
   onClick: () => void;
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;
-  hitboxOnly?: boolean;
+};
+
+type ZoomClickAnchor = {
+  clientX: number;
+  clientY: number;
+  pointX: number;
+  pointY: number;
 };
 
 type RefiningFrame = {
@@ -373,16 +368,16 @@ function CropPreview({ record, anchor, onClose }: {
     pendingScrollRef.current = null;
   }, [zoomIndex]);
 
-  const stepZoom = () => {
+  const stepZoom = (clientX: number, clientY: number) => {
     const viewport = viewportRef.current;
     const image = imageRef.current;
     if (!viewport || !image) return;
+    const viewportRect = viewport.getBoundingClientRect();
+    const imageRect = image.getBoundingClientRect();
+    if (viewportRect.width <= 0 || viewportRect.height <= 0 || imageRect.width <= 0 || imageRect.height <= 0) return;
     const nextIndex = nextZoomIndex(zoomIndex);
     const nextZoom = zoomScaleAt(nextIndex);
     if (zoomIndex === 0 && nextZoom > 1) {
-      const viewportRect = viewport.getBoundingClientRect();
-      const imageRect = image.getBoundingClientRect();
-      if (viewportRect.width <= 0 || viewportRect.height <= 0 || imageRect.width <= 0 || imageRect.height <= 0) return;
       setLockedBase({
         viewportWidth: viewportRect.width,
         viewportHeight: viewportRect.height,
@@ -392,9 +387,11 @@ function CropPreview({ record, anchor, onClose }: {
     } else if (nextZoom <= 1) {
       setLockedBase(null);
     }
-    pendingScrollRef.current = computeTopLeftAnchorScroll({
-      scrollLeft: viewport.scrollLeft,
-      scrollTop: viewport.scrollTop,
+    pendingScrollRef.current = computePointAnchorScroll({
+      pointX: clientX - imageRect.left,
+      pointY: clientY - imageRect.top,
+      pointerX: clientX - viewportRect.left,
+      pointerY: clientY - viewportRect.top,
       prevZoom: zoom,
       nextZoom,
     });
@@ -438,7 +435,9 @@ function CropPreview({ record, anchor, onClose }: {
             const start = clickStartRef.current;
             if (!start || start.pointerId !== event.pointerId) return;
             clickStartRef.current = null;
-            if (isCleanZoomClick(start.x, start.y, event.clientX, event.clientY)) stepZoom();
+            if (isCleanZoomClick(start.x, start.y, event.clientX, event.clientY)) {
+              stepZoom(event.clientX, event.clientY);
+            }
           }}
           onPointerCancel={() => { clickStartRef.current = null; }}
         />
@@ -575,6 +574,7 @@ function InteractiveDrawing({
   zoomIndex = 0,
   baseWidth = 0,
   onZoomStep,
+  onImageLoad,
 }: {
   imageUrl: string;
   alt: string;
@@ -593,7 +593,8 @@ function InteractiveDrawing({
   zoomable?: boolean;
   zoomIndex?: number;
   baseWidth?: number;
-  onZoomStep?: () => void;
+  onZoomStep?: (anchor: ZoomClickAnchor) => void;
+  onImageLoad?: (width: number, height: number) => void;
 }) {
   const layerRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef<Box | null>(selection);
@@ -751,7 +752,15 @@ function InteractiveDrawing({
       !isInteractiveDrawingTarget(event.target) &&
       isCleanZoomClick(start.x, start.y, event.clientX, event.clientY)
     ) {
-      onZoomStep();
+      const rect = layerRef.current?.getBoundingClientRect();
+      if (rect) {
+        onZoomStep({
+          clientX: event.clientX,
+          clientY: event.clientY,
+          pointX: event.clientX - rect.left,
+          pointY: event.clientY - rect.top,
+        });
+      }
     }
   };
 
@@ -770,7 +779,17 @@ function InteractiveDrawing({
       }}
     >
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img className="drawing-source-image" src={imageUrl} alt={alt} draggable={false} onDragStart={(event) => event.preventDefault()} />
+      <img
+        className="drawing-source-image"
+        src={imageUrl}
+        alt={alt}
+        draggable={false}
+        onDragStart={(event) => event.preventDefault()}
+        onLoad={(event) => {
+          const { naturalWidth, naturalHeight } = event.currentTarget;
+          if (naturalWidth > 0 && naturalHeight > 0) onImageLoad?.(naturalWidth, naturalHeight);
+        }}
+      />
       {refiningFrames?.map((frame) => {
         const badgeText = frame.faiNumber
           ? `FAI ${frame.faiNumber}${frame.roundNumber ? ` · R${frame.roundNumber}` : ''}`
@@ -789,35 +808,23 @@ function InteractiveDrawing({
         );
       })}
       {overlays?.map((overlay) => (
-        overlay.kind === 'circle' && overlay.point ? (
-          <div key={overlay.key} className="audit-marker-position" style={pointStyle(overlay.point)}>
-            <button
-              type="button"
-              className={`audit-marker ${overlay.selected ? 'is-selected' : ''}`}
-              aria-label={`審核 FAI ${overlay.label}`}
-              aria-pressed={overlay.selected}
-              onPointerDown={(event) => event.stopPropagation()}
-              onMouseEnter={overlay.onMouseEnter}
-              onMouseLeave={overlay.onMouseLeave}
-              onFocus={overlay.onMouseEnter}
-              onBlur={overlay.onMouseLeave}
-              onClick={(event) => {
-                event.stopPropagation();
-                overlay.onClick();
-              }}
-            >{overlay.label}</button>
-          </div>
-        ) : (
-          <div
-            key={overlay.key}
-            className={`progress-overlay ${overlay.hitboxOnly ? 'overview-module-hitbox' : ''}`}
-            style={percentStyle(overlay.box)}
-          >
-            <button type="button" className={`progress-click-box ${overlay.hitboxOnly ? 'overview-hitbox' : ''}`} aria-label={overlay.hitboxOnly ? `開啟 ${overlay.label}` : `選擇 ${overlay.label}`} title={overlay.hitboxOnly ? `開啟 ${overlay.label}` : undefined} onClick={overlay.onClick}>
-              <span>{overlay.label}</span>
-            </button>
-          </div>
-        )
+        <div key={overlay.key} className="audit-marker-position" style={pointStyle(overlay.point)}>
+          <button
+            type="button"
+            className={`audit-marker ${overlay.selected ? 'is-selected' : ''}`}
+            aria-label={`審核 FAI ${overlay.label}`}
+            aria-pressed={overlay.selected}
+            onPointerDown={(event) => event.stopPropagation()}
+            onMouseEnter={overlay.onMouseEnter}
+            onMouseLeave={overlay.onMouseLeave}
+            onFocus={overlay.onMouseEnter}
+            onBlur={overlay.onMouseLeave}
+            onClick={(event) => {
+              event.stopPropagation();
+              overlay.onClick();
+            }}
+          >{overlay.label}</button>
+        </div>
       ))}
       {drawBox && <div className="audit-new-box" style={percentStyle(drawBox)} aria-label="手動框選預覽" />}
       {draft && !drawMode && (
@@ -933,20 +940,23 @@ function AuditCropCanvas({ imageUrl, bbox, markerBox, pageWidth, pageHeight, lab
   );
   const isZoomed = zoom > 1 && fitSize.width > 0 && fitSize.height > 0;
 
-  const stepZoom = () => {
+  const stepZoom = (clientX: number, clientY: number) => {
     const wrap = wrapRef.current;
-    if (!wrap) return;
+    const canvas = canvasRef.current;
+    if (!wrap || !canvas) return;
+    const wrapRect = wrap.getBoundingClientRect();
+    const canvasRect = canvas.getBoundingClientRect();
+    if (wrapRect.width <= 0 || wrapRect.height <= 0 || canvasRect.width <= 0 || canvasRect.height <= 0) return;
     if (wrapSize.width <= 0 || wrapSize.height <= 0) {
-      const rect = wrap.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setWrapSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
-      }
+      setWrapSize({ width: Math.round(wrapRect.width), height: Math.round(wrapRect.height) });
     }
     const nextIndex = nextZoomIndex(zoomIndex);
     const nextZoom = zoomScaleAt(nextIndex);
-    pendingScrollRef.current = computeTopLeftAnchorScroll({
-      scrollLeft: wrap.scrollLeft,
-      scrollTop: wrap.scrollTop,
+    pendingScrollRef.current = computePointAnchorScroll({
+      pointX: clientX - canvasRect.left,
+      pointY: clientY - canvasRect.top,
+      pointerX: clientX - wrapRect.left,
+      pointerY: clientY - wrapRect.top,
       prevZoom: zoom,
       nextZoom,
     });
@@ -973,7 +983,9 @@ function AuditCropCanvas({ imageUrl, bbox, markerBox, pageWidth, pageHeight, lab
           const start = clickStartRef.current;
           if (!start || start.pointerId !== event.pointerId) return;
           clickStartRef.current = null;
-          if (isCleanZoomClick(start.x, start.y, event.clientX, event.clientY)) stepZoom();
+          if (isCleanZoomClick(start.x, start.y, event.clientX, event.clientY)) {
+            stepZoom(event.clientX, event.clientY);
+          }
         }}
         onPointerCancel={() => { clickStartRef.current = null; }}
       />
@@ -1059,20 +1071,69 @@ function AuditPanel({
   );
 }
 
-function AuditFaiSelector({ records, selectedId, onSelect }: {
-  records: InspectionRecord[];
-  selectedId: string;
-  onSelect: (record: InspectionRecord) => void;
+function DrawingZoomControls({
+  zoomIndex,
+  disabled,
+  onZoomOut,
+  onZoomIn,
+  onReset,
+}: {
+  zoomIndex: number;
+  disabled: boolean;
+  onZoomOut: () => void;
+  onZoomIn: () => void;
+  onReset: () => void;
 }) {
-  return <div className="audit-fai-selector" aria-label="切換審核 FAI">
-    {records.map((record) => <button
-      key={record.id}
-      type="button"
-      className={record.id === selectedId ? 'is-selected' : ''}
-      aria-pressed={record.id === selectedId}
-      onClick={() => onSelect(record)}
-    >{record.fai ?? '—'}</button>)}
-  </div>;
+  const percent = Math.round(zoomScaleAt(zoomIndex) * 100);
+  const atMin = isMinZoomIndex(zoomIndex);
+  const atMax = isMaxZoomIndex(zoomIndex);
+  return (
+    <div className="drawing-zoom-controls" role="group" aria-label="圖紙縮放控制">
+      <button
+        type="button"
+        className="drawing-zoom-button"
+        aria-label={`縮小圖紙（目前 ${percent}%）`}
+        title={`縮小（目前 ${percent}%）`}
+        disabled={disabled || atMin}
+        onClick={onZoomOut}
+      >
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="8.75" cy="8.75" r="5.5" />
+          <path d="M13 13l4.25 4.25" />
+          <path d="M6.25 8.75h5" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        className="drawing-zoom-button"
+        aria-label={`放大圖紙（目前 ${percent}%）`}
+        title={`放大（目前 ${percent}%）`}
+        disabled={disabled || atMax}
+        onClick={onZoomIn}
+      >
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="8.75" cy="8.75" r="5.5" />
+          <path d="M13 13l4.25 4.25" />
+          <path d="M8.75 6.25v5M6.25 8.75h5" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        className="drawing-zoom-button drawing-zoom-reset"
+        aria-label={`還原 1:1（目前 ${percent}%）`}
+        title={`還原 1:1（目前 ${percent}%）`}
+        disabled={disabled || atMin}
+        onClick={onReset}
+      >
+        <svg viewBox="0 0 22 20" width="18" height="16" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="2" y="3" width="18" height="14" rx="1.6" />
+          <path d="M6.75 7.25v5.5M15.25 7.25v5.5" />
+          <circle cx="11" cy="8.6" r="0.7" fill="currentColor" stroke="none" />
+          <circle cx="11" cy="11.4" r="0.7" fill="currentColor" stroke="none" />
+        </svg>
+      </button>
+    </div>
+  );
 }
 
 function CropHistoryControls({
@@ -1122,7 +1183,7 @@ export default function ScanPage() {
   const lockedAuditIdRef = useRef<string | null>(null);
   const [auditDraft, setAuditDraft] = useState<{ recordId: string; bbox: Box } | null>(null);
   const [manualPendingRecords, setManualPendingRecords] = useState<InspectionRecord[]>([]);
-  const [manualDrawMode, setManualDrawMode] = useState<'page' | 'module' | null>(null);
+  const [manualDrawMode, setManualDrawMode] = useState(false);
   const [manualDrawError, setManualDrawError] = useState('');
   const manualEditsRef = useRef<Record<string, Partial<Record<EditableField, string | null>>>>({});
   const [retryingId, setRetryingId] = useState<string | null>(null);
@@ -1141,9 +1202,8 @@ export default function ScanPage() {
     scroll: { left: number; top: number } | null;
   }>({ index: 0, scroll: null });
   const [drawingBaseWidth, setDrawingBaseWidth] = useState(0);
-  const [viewMode, setViewMode] = useState<ViewMode>('page');
+  const [loadedPageSize, setLoadedPageSize] = useState<{ key: string; width: number; height: number } | null>(null);
   const [viewPage, setViewPage] = useState(0);
-  const [viewModule, setViewModule] = useState<number | null>(null);
   const [uploading, setUploading] = useState(false);
   const [draggingFile, setDraggingFile] = useState(false);
   const [error, setError] = useState('');
@@ -1163,28 +1223,55 @@ export default function ScanPage() {
   const resetDrawingZoom = useCallback(() => {
     setDrawingZoom({ index: 0, scroll: { left: 0, top: 0 } });
   }, []);
-  const handleDrawingZoomStep = useCallback(() => {
+  const applyDrawingZoom = useCallback((nextIndex: number, anchor?: ZoomClickAnchor) => {
     const viewport = drawingViewportRef.current;
     if (!viewport) return;
+    const clampedNext = Math.max(0, Math.min(ZOOM_STEPS.length - 1, Math.floor(nextIndex)));
+    if (clampedNext === drawingZoom.index) return;
     if (drawingBaseWidth <= 0) {
       const measured = Math.max(160, Math.round(viewport.clientWidth - 56));
       if (measured > 0) setDrawingBaseWidth(measured);
     }
     const prevZoom = zoomScaleAt(drawingZoom.index);
-    const nextIndex = nextZoomIndex(drawingZoom.index);
-    const nextZoom = zoomScaleAt(nextIndex);
+    const nextZoom = zoomScaleAt(clampedNext);
+    const viewportRect = anchor ? viewport.getBoundingClientRect() : null;
     setDrawingZoom({
-      index: nextIndex,
-      scroll: computeTopLeftAnchorScroll({
-        scrollLeft: viewport.scrollLeft,
-        scrollTop: viewport.scrollTop,
-        prevZoom,
-        nextZoom,
-        paddingLeft: 28,
-        paddingTop: 72,
-      }),
+      index: clampedNext,
+      scroll: anchor && viewportRect
+        ? computePointAnchorScroll({
+            pointX: anchor.pointX,
+            pointY: anchor.pointY,
+            pointerX: anchor.clientX - viewportRect.left,
+            pointerY: anchor.clientY - viewportRect.top,
+            prevZoom,
+            nextZoom,
+            paddingLeft: 28,
+            paddingTop: 72,
+          })
+        : computeViewportCenterAnchorScroll({
+            scrollLeft: viewport.scrollLeft,
+            scrollTop: viewport.scrollTop,
+            viewportWidth: viewport.clientWidth,
+            viewportHeight: viewport.clientHeight,
+            prevZoom,
+            nextZoom,
+            paddingLeft: 28,
+            paddingTop: 72,
+          }),
     });
   }, [drawingBaseWidth, drawingZoom.index]);
+  const handleDrawingZoomStep = useCallback((anchor: ZoomClickAnchor) => {
+    applyDrawingZoom(nextZoomIndex(drawingZoom.index), anchor);
+  }, [applyDrawingZoom, drawingZoom.index]);
+  const handleDrawingZoomIn = useCallback(() => {
+    applyDrawingZoom(stepZoomIn(drawingZoom.index));
+  }, [applyDrawingZoom, drawingZoom.index]);
+  const handleDrawingZoomOut = useCallback(() => {
+    applyDrawingZoom(stepZoomOut(drawingZoom.index));
+  }, [applyDrawingZoom, drawingZoom.index]);
+  const handleDrawingZoomReset = useCallback(() => {
+    applyDrawingZoom(0);
+  }, [applyDrawingZoom]);
   useEffect(() => {
     if (!showDrawingViewport) return;
     const viewport = drawingViewportRef.current;
@@ -1310,7 +1397,8 @@ export default function ScanPage() {
     if (isRestoring || !run || run.status === 'interrupted' || run.status === 'cancelled') return;
     const extractionActive = run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing');
     const refinementActive = run.progress.pages.some((page) => page.active_refinements?.length);
-    if ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && !extractionActive && !refinementActive && !run.progress.stage1_pending) return;
+    const metadataActive = Boolean(run.progress.metadata_extracting_fields?.length);
+    if ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && !extractionActive && !refinementActive && !run.progress.stage1_pending && !metadataActive) return;
     let cancelled = false;
     let timer = 0;
     let delay = 900;
@@ -1355,7 +1443,6 @@ export default function ScanPage() {
     setSelectedId(null);
     setPageFrameRequested(false);
     resetDrawingZoom();
-    setViewMode('page');
     try {
       const body = new FormData();
       body.append('pdf', file);
@@ -1368,7 +1455,7 @@ export default function ScanPage() {
         manualEditsRef.current = {};
         setRetryingId(null);
       }
-      setManualDrawMode(null);
+      setManualDrawMode(false);
       activeRunIdRef.current = created.run_id;
       window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify(pointer));
       setViewPage(1);
@@ -1592,11 +1679,17 @@ export default function ScanPage() {
     ];
   }, [deleteRecord, deletingRecordId, rowContextEntry]);
 
-  const progressPage = run?.progress.pages.find((page) => page.page_index === viewPage) ?? null;
   const currentPage = viewPage || run?.current_page || 1;
-  const activeStage1Module = viewModule && progressPage
-    ? progressPage.stage1_modules[viewModule - 1] ?? null
-    : null;
+  const progressPage = run?.progress.pages.find((page) => page.page_index === currentPage) ?? null;
+  const pageImageKey = run ? `${run.id}-${currentPage}` : '';
+  const pageCoordWidth = progressPage?.page_width
+    ?? (loadedPageSize?.key === pageImageKey ? loadedPageSize.width : null)
+    ?? activeRecord?.page_width
+    ?? 1;
+  const pageCoordHeight = progressPage?.page_height
+    ?? (loadedPageSize?.key === pageImageKey ? loadedPageSize.height : null)
+    ?? activeRecord?.page_height
+    ?? 1;
 
   const saveRecord = useCallback(async (record: InspectionRecord, bbox: Box): Promise<InspectionRecord | null> => {
     if (!run) return null;
@@ -1659,19 +1752,19 @@ export default function ScanPage() {
     }
   }, [auditMode, run, switchingCrop]);
 
-  const selectRecord = (record: InspectionRecord, mode: ViewMode = 'page', fromTable = false) => {
+  const selectRecord = (record: InspectionRecord, fromTable = false) => {
     closePreview();
     setSelectedId(record.id);
     setPageFrameRequested(fromTable);
-    resetDrawingZoom();
+    if (record.page_index !== currentPage) {
+      resetDrawingZoom();
+    }
     setViewPage(record.page_index);
-    setViewModule(record.module_index || null);
-    setViewMode(mode);
   };
 
   const changePage = (requested: number) => {
     if (!run || !Number.isFinite(requested)) return;
-    setManualDrawMode(null);
+    setManualDrawMode(false);
     const next = Math.max(1, Math.min(run.total_pages || 1, Math.round(requested)));
     closePreview();
     closeRowContextMenu();
@@ -1683,77 +1776,21 @@ export default function ScanPage() {
     setSelectedId(null);
     setPageFrameRequested(false);
     resetDrawingZoom();
-    setViewModule(null);
     setViewPage(next);
-    setViewMode('page');
   };
 
-  const moduleOrigin = activeStage1Module?.bbox_pixels ?? null;
-  const moduleWidth = moduleOrigin ? Math.max(1, moduleOrigin[2] - moduleOrigin[0]) : 1;
-  const moduleHeight = moduleOrigin ? Math.max(1, moduleOrigin[3] - moduleOrigin[1]) : 1;
   const pageRefiningFrames: RefiningFrame[] = (progressPage?.active_refinements ?? []).map((item) => ({
     key: item.candidate_key,
     box: item.bbox,
     faiNumber: item.fai_number,
     roundNumber: item.round_number,
   }));
-  const moduleRefiningFrames: RefiningFrame[] = moduleOrigin
-    ? (progressPage?.active_refinements ?? [])
-        .filter((item) => item.module_index === viewModule)
-        .map((item) => ({
-          key: item.candidate_key,
-          box: [
-            item.bbox[0] - moduleOrigin[0], item.bbox[1] - moduleOrigin[1],
-            item.bbox[2] - moduleOrigin[0], item.bbox[3] - moduleOrigin[1],
-          ] as Box,
-          faiNumber: item.fai_number,
-          roundNumber: item.round_number,
-        }))
-    : [];
-  const overviewModuleOverlays: Overlay[] = progressPage?.stage1_modules.map((module, index) => ({
-    key: `overview-module-${index + 1}`,
-    box: module.bbox_pixels,
-    label: `MODULE ${index + 1}`,
-    hitboxOnly: true,
-    onClick: () => {
-      closePreview();
-      setSelectedId(null);
-      setPageFrameRequested(false);
-      resetDrawingZoom();
-      setViewModule(index + 1);
-      setViewMode('module');
-    },
-  })).sort((a, b) =>
-    ((b.box[2] - b.box[0]) * (b.box[3] - b.box[1])) -
-    ((a.box[2] - a.box[0]) * (a.box[3] - a.box[1]))
-  ) ?? [];
-  const moduleRecords = run?.records.filter((record) =>
-    record.page_index === currentPage && record.module_index === viewModule,
-  ) ?? [];
-  const moduleOverlays: Overlay[] = moduleOrigin
-    ? moduleRecords.filter((record) => record.id !== selectedId).map((record) => {
-        const localBox: Box = [
-          record.effective_bbox[0] - moduleOrigin[0], record.effective_bbox[1] - moduleOrigin[1],
-          record.effective_bbox[2] - moduleOrigin[0], record.effective_bbox[3] - moduleOrigin[1],
-        ];
-        return {
-          key: record.id,
-          box: localBox,
-          label: `FAI ${record.fai ?? '—'}`,
-          onClick: () => selectRecord(record, 'module'),
-        };
-      })
-    : [];
   const pageManualPendingRecords = manualPendingRecords.filter((record) => record.page_index === currentPage);
   const auditPageRecords = run?.records.filter((record) => record.page_index === currentPage &&
     !pageManualPendingRecords.some((pending) => pending.candidate_key === record.candidate_key)) ?? [];
   const auditDisplayRecords = [...auditPageRecords, ...pageManualPendingRecords];
   const hoveredAuditRecord = auditDisplayRecords.find((record) => record.id === hoveredAuditId) ?? null;
   const lockedAuditRecord = auditDisplayRecords.find((record) => record.id === lockedAuditId) ?? null;
-  const auditSelectorModuleIndex = lockedAuditRecord?.module_index || viewModule;
-  const auditSelectorRecords = auditSelectorModuleIndex
-    ? auditDisplayRecords.filter((record) => record.module_index === auditSelectorModuleIndex)
-    : [];
   const lockedManualPendingRecord = manualPendingRecords.find((record) => record.id === lockedAuditRecord?.id) ?? null;
   const activeAuditRecord = auditMode ? hoveredAuditRecord ?? lockedAuditRecord : null;
   const activeAuditBox = activeAuditRecord
@@ -1768,7 +1805,6 @@ export default function ScanPage() {
     point: record.marker_bbox
       ? [(record.marker_bbox[0] + record.marker_bbox[2]) / 2, (record.marker_bbox[1] + record.marker_bbox[3]) / 2]
       : [(record.effective_bbox[0] + record.effective_bbox[2]) / 2, (record.effective_bbox[1] + record.effective_bbox[3]) / 2],
-    kind: 'circle',
     label: record.fai ?? '—',
     // Keep the provisional hand-drawn marker black until its record is saved.
     selected: !pageManualPendingRecords.some((pending) => pending.id === record.id) && activeAuditRecord?.id === record.id,
@@ -1786,29 +1822,12 @@ export default function ScanPage() {
       setAuditError('');
     },
   })) : [];
-  const pendingComponentOverlay: Overlay[] = auditMode && moduleOrigin
-    ? pageManualPendingRecords.filter((record) => record.module_index > 0 && record.module_index === viewModule).map((record) => ({
-        key: `audit-${record.id}`,
-        box: [
-          record.effective_bbox[0] - moduleOrigin[0], record.effective_bbox[1] - moduleOrigin[1],
-          record.effective_bbox[2] - moduleOrigin[0], record.effective_bbox[3] - moduleOrigin[1],
-        ] as Box,
-        point: [
-          (record.effective_bbox[0] + record.effective_bbox[2]) / 2 - moduleOrigin[0],
-          (record.effective_bbox[1] + record.effective_bbox[3]) / 2 - moduleOrigin[1],
-        ] as [number, number],
-        kind: 'circle' as const, label: '—', selected: false,
-        onClick: () => { setLockedAuditId(record.id); setHoveredAuditId(null); },
-      }))
-    : [];
   const toggleAuditMode = () => {
     const entering = !auditMode;
-    setManualDrawMode(null);
+    setManualDrawMode(false);
     closePreview();
     closeRowContextMenu();
     resetDrawingZoom();
-    setViewMode('page');
-    setViewModule(null);
     setPageFrameRequested(false);
     setHoveredAuditId(null);
     setAuditError('');
@@ -1854,14 +1873,9 @@ export default function ScanPage() {
     } : current);
   };
 
-  const submitManualAuditBox = async (sourceBox: Box, source: 'page' | 'module', retryId?: string) => {
+  const submitManualAuditBox = async (pageBox: Box, retryId?: string) => {
     if (!run) return;
     const retryRecord = retryId ? manualPendingRecords.find((record) => record.id === retryId) : null;
-    const pageBox: Box = retryRecord
-      ? sourceBox
-      : source === 'module' && moduleOrigin
-      ? [sourceBox[0] + moduleOrigin[0], sourceBox[1] + moduleOrigin[1], sourceBox[2] + moduleOrigin[0], sourceBox[3] + moduleOrigin[1]]
-      : sourceBox;
     const bbox = pageBox.map(Math.round);
     if (!validManualBox(bbox)) {
       const message = `框選範圍太小，寬和高都須至少 ${MIN_MANUAL_EDGE} 像素，請重新框選。`;
@@ -1869,8 +1883,8 @@ export default function ScanPage() {
       else setManualDrawError(message);
       return;
     }
-    const pageWidth = progressPage?.page_width ?? 1;
-    const pageHeight = progressPage?.page_height ?? 1;
+    const pageWidth = pageCoordWidth;
+    const pageHeight = pageCoordHeight;
     const tempId = retryRecord?.id ?? newManualKey();
     const carriedEdits = manualEditsRef.current[tempId] ?? {};
     const pending: InspectionRecord = retryRecord ? {
@@ -1884,8 +1898,8 @@ export default function ScanPage() {
       sequence: Math.max(0, ...run.records.map((record) => record.sequence), ...manualPendingRecords.map((record) => record.sequence)) + 1,
       project: documentRecord?.project ?? null, revision: documentRecord?.revision ?? null,
       author: documentRecord?.author ?? null, drawing_date: documentRecord?.drawing_date ?? null,
-      module: source === 'module' && viewModule ? `MODULE ${viewModule}` : null,
-      module_index: source === 'module' ? viewModule ?? 0 : 0, page_index: currentPage,
+      module: null,
+      module_index: 0, page_index: currentPage,
       fai: null, spc: null, description: null, nominal: null, usl: null, lsl: null,
       hundred_percent: null, dc: null, points: null, page_width: pageWidth, page_height: pageHeight,
       model_bbox: pageBox, marker_bbox: null, effective_bbox: pageBox, user_override: false,
@@ -1904,13 +1918,13 @@ export default function ScanPage() {
     setHoveredAuditId(null);
     setAuditDraft({ recordId: tempId, bbox: pageBox });
     setAuditError('');
-    setManualDrawMode(null);
+    setManualDrawMode(false);
     mutationSeqRef.current += 1;
     let saved = false;
     try {
       const response = await fetch(apiUrl(`/api/runs/${run.id}/pages/${currentPage}/audit/detect`), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bbox, module_index: pending.module_index || null, candidate_key: pending.candidate_key }),
+        body: JSON.stringify({ bbox, module_index: null, candidate_key: pending.candidate_key }),
       });
       await requireOk(response);
       const record = await response.json() as InspectionRecord;
@@ -1942,8 +1956,6 @@ export default function ScanPage() {
         lockedAuditIdRef.current = record.id;
         setLockedAuditId(record.id);
         setSelectedId(record.id);
-        if (record.module_index > 0) setViewModule(record.module_index);
-        else { setViewModule(null); setViewMode('page'); }
         setAuditError('');
       }
     } catch (detectError) {
@@ -1981,70 +1993,63 @@ export default function ScanPage() {
   const retryLockedRecord = lockedAuditRecord?.is_manual && activeAuditRecord?.id === lockedAuditRecord.id &&
     ['failed', 'needs_review'].includes(lockedAuditRecord.extraction_status)
     ? () => lockedManualPendingRecord
-      ? void submitManualAuditBox(lockedManualPendingRecord.effective_bbox, 'page', lockedManualPendingRecord.id)
+      ? void submitManualAuditBox(lockedManualPendingRecord.effective_bbox, lockedManualPendingRecord.id)
       : void retryManualExtraction(lockedAuditRecord)
     : undefined;
-  const manualDrawControl = (scope: 'page' | 'module') => <>
+  const manualDrawControl = <>
     <button
       type="button"
-      className={`audit-draw-toggle ${manualDrawMode === scope ? 'is-active' : ''}`}
-      aria-pressed={manualDrawMode === scope}
+      className={`audit-draw-toggle ${manualDrawMode ? 'is-active' : ''}`}
+      aria-pressed={manualDrawMode}
       onClick={() => {
         setManualDrawError('');
-        setManualDrawMode((mode) => mode === scope ? null : scope);
+        setManualDrawMode((active) => !active);
       }}
-    >⌖ 在{scope === 'page' ? '整頁' : '部件'}圖上框選 FAI</button>
-    {manualDrawMode === scope && manualDrawError &&
+    >⌖ 在整頁圖上框選 FAI</button>
+    {manualDrawMode && manualDrawError &&
       <span className="audit-save-state has-error" role="alert">{manualDrawError}</span>}
   </>;
-  const selectedModuleRecord = selectedRecord && selectedRecord.page_index === currentPage && selectedRecord.module_index === viewModule
-    ? selectedRecord
-    : null;
   const auditHistoryRecord = auditMode && lockedAuditRecord && !lockedManualPendingRecord
     ? lockedAuditRecord
     : null;
-  const normalHistoryRecord = !auditMode
-    ? viewMode === 'module'
-      ? selectedModuleRecord
-      : viewMode === 'page' && pageFrameRequested && selectedRecord?.page_index === currentPage
-        ? selectedRecord
-        : null
-    : null;
-  const moduleSelection = selectedModuleRecord && moduleOrigin
-    ? clampBox([
-        selectedModuleRecord.effective_bbox[0] - moduleOrigin[0],
-        selectedModuleRecord.effective_bbox[1] - moduleOrigin[1],
-        selectedModuleRecord.effective_bbox[2] - moduleOrigin[0],
-        selectedModuleRecord.effective_bbox[3] - moduleOrigin[1],
-      ], moduleWidth, moduleHeight)
+  const normalHistoryRecord = !auditMode && pageFrameRequested && selectedRecord?.page_index === currentPage
+    ? selectedRecord
     : null;
 
-  const currentPageModuleCount = progressPage?.stage1_modules.length ?? 0;
-  const currentPageCandidateCount = progressPage
+  const currentPageSummary = run?.progress.page_summaries?.[String(currentPage)] ?? null;
+  const fallbackPageAutoRecords = run?.records.filter(
+    (record) => record.page_index === currentPage && !record.is_manual,
+  ) ?? [];
+  const fallbackStage2Count = progressPage
     ? Object.values(progressPage.stage2_modules).reduce(
         (sum, module) => sum + module.valid_cluster_count,
         0,
       )
     : 0;
-  const currentPageFailedModuleCount = progressPage
-    ? Object.values(progressPage.stage2_modules).filter((module) => module.status && module.status !== 'ok').length
-    : 0;
-  const currentPageRefinedCount = run?.records.filter(
-    (record) => record.page_index === currentPage && !record.is_manual,
-  ).length ?? 0;
-  const currentPagePercent = currentPageCandidateCount
+  const currentPageCandidateCount = currentPageSummary
+    ? currentPageSummary.fai_total
+    : Math.max(fallbackStage2Count, fallbackPageAutoRecords.length);
+  const currentPageRefinedCount = currentPageSummary
+    ? currentPageSummary.refined_count
+    : fallbackPageAutoRecords.filter(
+        (record) => record.extraction_status === 'completed' || record.extraction_status === 'needs_review',
+      ).length;
+  const currentPagePercent = currentPageCandidateCount > 0
     ? Math.min(100, Math.round((currentPageRefinedCount / currentPageCandidateCount) * 100))
-    : 0;
-  const isAuditComponentView = Boolean(
-    auditMode &&
-    viewMode === 'module' &&
-    lockedAuditRecord &&
-    activeAuditBox &&
-    activeStage1Module?.crop_url &&
-    moduleOrigin,
-  );
-  const isOverviewView = Boolean(!isAuditComponentView && viewMode === 'overview' && progressPage?.has_overview);
-  const isDrawingZoomed = !isOverviewView && zoomScaleAt(drawingZoom.index) > 1 && drawingBaseWidth > 0;
+    : currentPageSummary?.page_completed
+      ? 100
+      : 0;
+  const isDrawingZoomed = zoomScaleAt(drawingZoom.index) > 1 && drawingBaseWidth > 0;
+  const metadataExtractingFields = run?.progress.metadata_extracting_fields ?? [];
+  const metadataAiFilling = (
+    field: 'project' | 'revision' | 'author' | 'drawing_date',
+    value: string | null | undefined,
+  ) => metadataExtractingFields.includes(field) && !value;
+  const isMetadataAiFilling =
+    metadataAiFilling('project', documentRecord?.project) ||
+    metadataAiFilling('revision', documentRecord?.revision) ||
+    metadataAiFilling('author', documentRecord?.author) ||
+    metadataAiFilling('drawing_date', documentRecord?.drawing_date);
 
   return (
     <main className="scan-page">
@@ -2084,11 +2089,11 @@ export default function ScanPage() {
         style={{ gridTemplateColumns: `calc(${leftWidth}% - 4px) 8px minmax(0, 1fr)` }}
       >
         <aside className={`inspection-panel ${auditMode ? 'is-audit-mode' : ''}`}>
-          <div className="inspection-metadata" aria-label="圖紙資料">
-            <div><span>PROJECT</span><EditableCell value={documentRecord?.project} onSave={(value) => updateMetadata('project', value)} /></div>
-            <div><span>REVISION</span><EditableCell value={documentRecord?.revision} onSave={(value) => updateMetadata('revision', value)} /></div>
-            <div><span>AUTHOR</span><EditableCell value={documentRecord?.author} onSave={(value) => updateMetadata('author', value)} /></div>
-            <div><span>DATE</span><EditableCell value={documentRecord?.drawing_date} onSave={(value) => updateMetadata('drawing_date', value)} /></div>
+          <div className={`inspection-metadata ${isMetadataAiFilling ? 'is-ai-filling' : ''}`} aria-label="圖紙資料">
+            <div><span>PROJECT</span><EditableCell value={documentRecord?.project} aiFilling={metadataAiFilling('project', documentRecord?.project)} onSave={(value) => updateMetadata('project', value)} /></div>
+            <div><span>REVISION</span><EditableCell value={documentRecord?.revision} aiFilling={metadataAiFilling('revision', documentRecord?.revision)} onSave={(value) => updateMetadata('revision', value)} /></div>
+            <div><span>AUTHOR</span><EditableCell value={documentRecord?.author} aiFilling={metadataAiFilling('author', documentRecord?.author)} onSave={(value) => updateMetadata('author', value)} /></div>
+            <div><span>DATE</span><EditableCell value={documentRecord?.drawing_date} aiFilling={metadataAiFilling('drawing_date', documentRecord?.drawing_date)} onSave={(value) => updateMetadata('drawing_date', value)} /></div>
           </div>
           {auditMode ? (
             activeAuditRecord && activeAuditBox && run ? (
@@ -2114,14 +2119,14 @@ export default function ScanPage() {
                 const fieldAiFilling = (field: EditableField, value: string | null) =>
                   isAiFilling && !value && !record.user_edited_fields?.includes(field);
                 return (
-                <tr key={record.id} className={`${selectedId === record.id ? 'is-selected ' : ''}${isAiFilling ? 'is-ai-filling' : ''}`} onClick={() => selectRecord(record, 'page', true)}>
+                <tr key={record.id} className={`${selectedId === record.id ? 'is-selected ' : ''}${isAiFilling ? 'is-ai-filling' : ''}`} onClick={() => selectRecord(record, true)}>
                   <td
                     className={`row-no-cell ${rowContextEntry?.record.id === record.id ? 'is-context-open' : ''}`}
                     title="右鍵點擊可開啟操作選單"
                     onContextMenu={(event: ReactMouseEvent<HTMLTableCellElement>) => {
                       event.preventDefault();
                       event.stopPropagation();
-                      selectRecord(record, 'page', true);
+                      selectRecord(record, true);
                       setRowContextMenu({ x: event.clientX, y: event.clientY, recordId: record.id });
                     }}
                   >{index + 1}</td>
@@ -2140,7 +2145,7 @@ export default function ScanPage() {
                       aria-label={`查看 FAI ${record.fai ?? '—'} 目前的完整截圖`}
                       onClick={(event) => {
                         event.stopPropagation();
-                        selectRecord(record, 'page', true);
+                        selectRecord(record, true);
                         setPreviewRecordId(record.id);
                         setPreviewAnchor(event.currentTarget);
                       }}
@@ -2191,7 +2196,7 @@ export default function ScanPage() {
         <section className={`drawing-panel ${draggingFile ? 'is-file-dragging' : ''}`} onDragOver={(event: DragEvent<HTMLElement>) => { event.preventDefault(); setDraggingFile(true); }} onDragLeave={() => setDraggingFile(false)} onDrop={(event: DragEvent<HTMLElement>) => { event.preventDefault(); setDraggingFile(false); void uploadPdf(event.dataTransfer.files?.[0]); }}>
           <div className="drawing-toolbar">
             <div className="page-navigation">
-              <span>{viewMode === 'overview' ? 'MODULE OVERVIEW' : viewMode === 'module' ? `MODULE ${viewModule}` : 'PDF PAGE'}</span>
+              <span>PDF PAGE</span>
               <button type="button" aria-label="上一頁" disabled={!run || currentPage <= 1} onClick={() => changePage(currentPage - 1)}>▲</button>
               <input
                 aria-label="跳至頁碼"
@@ -2206,14 +2211,16 @@ export default function ScanPage() {
               <button type="button" aria-label="下一頁" disabled={!run || currentPage >= (run.total_pages || 1)} onClick={() => changePage(currentPage + 1)}>▼</button>
             </div>
             {run && <div className="progress-summary">
-              <span>模組 <b>{currentPageModuleCount}</b></span>
               <span>FAI <b>{currentPageCandidateCount}</b></span>
-              {currentPageFailedModuleCount > 0 && <span>辨識異常的模組 <b>{currentPageFailedModuleCount}</b>，請檢查記錄</span>}
               <span>REFINED <b>{currentPageRefinedCount}</b></span>
-              <span>處理中的模組 <b>{run.current_module ? `${run.current_module}/${currentPageModuleCount || '—'}` : `—/${currentPageModuleCount || '—'}`}</b></span>
               <span className="progress-percent"><i style={{ width: `${currentPagePercent}%` }} /><b>{currentPagePercent}%</b></span>
-              {!auditMode && <button type="button" onClick={() => { resetDrawingZoom(); setSelectedId(null); setPageFrameRequested(false); setViewModule(null); setViewMode('overview'); }}>查看部件全覽</button>}
-              {viewMode !== 'page' && <button type="button" onClick={() => { resetDrawingZoom(); setViewMode('page'); }}>返回原圖</button>}
+              <DrawingZoomControls
+                zoomIndex={drawingZoom.index}
+                disabled={!showDrawingViewport}
+                onZoomOut={handleDrawingZoomOut}
+                onZoomIn={handleDrawingZoomIn}
+                onReset={handleDrawingZoomReset}
+              />
             </div>}
           </div>
 
@@ -2227,120 +2234,41 @@ export default function ScanPage() {
             <div className="viewer-message"><span className="loader-ring" /><strong>正在準備 PDF 頁面</strong><span>頁面產生後會自動顯示</span></div>
           ) : (
               <div className="drawing-body">
-                <div ref={drawingViewportRef} className={`drawing-viewport ${isOverviewView ? 'is-overview' : 'zoom-scroll-viewport'}`}>
+                <div ref={drawingViewportRef} className="drawing-viewport zoom-scroll-viewport">
                   <div className={`drawing-stage ${isDrawingZoomed ? 'is-zoomed' : ''}`}>
-                    {isAuditComponentView && lockedAuditRecord && activeAuditBox && activeStage1Module?.crop_url && moduleOrigin ? (
-                      <InteractiveDrawing
-                        key={`audit-component-${currentPage}-${viewModule}`}
-                        imageUrl={apiUrl(activeStage1Module.crop_url)}
-                        alt={`FAI ${lockedAuditRecord.fai ?? '—'} 所屬部件`}
-                        coordinateWidth={moduleWidth}
-                        coordinateHeight={moduleHeight}
-                        selection={[
-                          activeAuditBox[0] - moduleOrigin[0], activeAuditBox[1] - moduleOrigin[1],
-                          activeAuditBox[2] - moduleOrigin[0], activeAuditBox[3] - moduleOrigin[1],
-                        ]}
-                        selectionLabel={`FAI ${lockedAuditRecord.fai ?? '—'}`}
-                        syncSelection
-                        overlays={pendingComponentOverlay}
-                        onDraftChange={(local) => setAuditDraft({
-                          recordId: lockedAuditRecord.id,
-                          bbox: [
-                            local[0] + moduleOrigin[0], local[1] + moduleOrigin[1],
-                            local[2] + moduleOrigin[0], local[3] + moduleOrigin[1],
-                          ],
-                        })}
-                        onSaveError={handleCropSaveError}
-                        onSave={async (local) => { await saveAuditCrop([
-                          local[0] + moduleOrigin[0], local[1] + moduleOrigin[1],
-                          local[2] + moduleOrigin[0], local[3] + moduleOrigin[1],
-                        ]); }}
-                        drawMode={manualDrawMode === 'module'}
-                        onDrawComplete={(box) => void submitManualAuditBox(box, 'module')}
-                        zoomable
-                        zoomIndex={drawingZoom.index}
-                        baseWidth={drawingBaseWidth}
-                        onZoomStep={handleDrawingZoomStep}
-                      />
-                    ) : isOverviewView && progressPage ? (
-                      <InteractiveDrawing
-                        key={`overview-${currentPage}`}
-                        imageUrl={apiUrl(progressPage.overview_url)}
-                        alt={`第 ${currentPage} 頁部件全覽`}
-                        coordinateWidth={progressPage.page_width}
-                        coordinateHeight={progressPage.page_height}
-                        selection={null}
-                        overlays={overviewModuleOverlays}
-                        zoomable={false}
-                      />
-                    ) : viewMode === 'module' && activeStage1Module?.crop_url && moduleOrigin ? (
-                      <InteractiveDrawing
-                        key={`module-${viewPage}-${viewModule}-${selectedId ?? 'none'}`}
-                        imageUrl={apiUrl(activeStage1Module.crop_url)}
-                        alt={`模組 ${viewModule} 原始圖`}
-                        coordinateWidth={moduleWidth}
-                        coordinateHeight={moduleHeight}
-                        selection={moduleSelection}
-                        selectionLabel={selectedModuleRecord ? `FAI ${selectedModuleRecord.fai ?? '—'}` : undefined}
-                        syncSelection
-                        overlays={moduleOverlays}
-                        refiningFrames={moduleRefiningFrames}
-                        onSaveError={handleCropSaveError}
-                        onSave={selectedModuleRecord && moduleSelection ? async (local) => { await saveRecord(selectedModuleRecord, [local[0] + moduleOrigin[0], local[1] + moduleOrigin[1], local[2] + moduleOrigin[0], local[3] + moduleOrigin[1]]); } : undefined}
-                        zoomable
-                        zoomIndex={drawingZoom.index}
-                        baseWidth={drawingBaseWidth}
-                        onZoomStep={handleDrawingZoomStep}
-                      />
-                    ) : (
-                      <InteractiveDrawing
-                        key={auditMode ? `audit-page-${currentPage}` : `page-${currentPage}-${viewMode}-${selectedId ?? 'none'}-${pageFrameRequested ? 'selected' : 'clean'}`}
-                        imageUrl={apiUrl(`/api/runs/${run.id}/pages/${currentPage}`)}
-                        alt={`PDF 第 ${currentPage} 頁`}
-                        coordinateWidth={progressPage?.page_width ?? activeRecord?.page_width ?? 1}
-                        coordinateHeight={progressPage?.page_height ?? activeRecord?.page_height ?? 1}
-                        selection={auditMode && lockedAuditRecord ? lockedAuditBox : pageFrameRequested && selectedRecord?.page_index === currentPage ? selectedRecord.effective_bbox : null}
-                        selectionLabel={auditMode && lockedAuditRecord ? `FAI ${lockedAuditRecord.fai ?? '—'}` : pageFrameRequested && selectedRecord?.page_index === currentPage ? `FAI ${selectedRecord.fai ?? '—'}` : undefined}
-                        syncSelection
-                        overlays={auditMode ? auditOverlays : []}
-                        refiningFrames={auditMode ? [] : pageRefiningFrames}
-                        onDraftChange={auditMode && lockedAuditRecord ? (box) => setAuditDraft({ recordId: lockedAuditRecord.id, bbox: box }) : undefined}
-                        onSaveError={handleCropSaveError}
-                        onSave={auditMode && lockedAuditRecord ? saveAuditCrop : pageFrameRequested && selectedRecord?.page_index === currentPage ? async (box) => { await saveRecord(selectedRecord, box); } : undefined}
-                        drawMode={auditMode && manualDrawMode === 'page'}
-                        onDrawComplete={auditMode ? (box) => void submitManualAuditBox(box, 'page') : undefined}
-                        zoomable
-                        zoomIndex={drawingZoom.index}
-                        baseWidth={drawingBaseWidth}
-                        onZoomStep={handleDrawingZoomStep}
-                      />
-                    )}
+                    <InteractiveDrawing
+                      key={`page-${run.id}-${currentPage}`}
+                      imageUrl={apiUrl(`/api/runs/${run.id}/pages/${currentPage}`)}
+                      alt={`PDF 第 ${currentPage} 頁`}
+                      coordinateWidth={pageCoordWidth}
+                      coordinateHeight={pageCoordHeight}
+                      selection={auditMode && lockedAuditRecord ? lockedAuditBox : pageFrameRequested && selectedRecord?.page_index === currentPage ? selectedRecord.effective_bbox : null}
+                      selectionLabel={auditMode && lockedAuditRecord ? `FAI ${lockedAuditRecord.fai ?? '—'}` : pageFrameRequested && selectedRecord?.page_index === currentPage ? `FAI ${selectedRecord.fai ?? '—'}` : undefined}
+                      syncSelection
+                      overlays={auditMode ? auditOverlays : []}
+                      refiningFrames={auditMode ? [] : pageRefiningFrames}
+                      onDraftChange={auditMode && lockedAuditRecord ? (box) => setAuditDraft({ recordId: lockedAuditRecord.id, bbox: box }) : undefined}
+                      onSaveError={handleCropSaveError}
+                      onSave={auditMode && lockedAuditRecord ? saveAuditCrop : pageFrameRequested && selectedRecord?.page_index === currentPage ? async (box) => { await saveRecord(selectedRecord, box); } : undefined}
+                      drawMode={auditMode && manualDrawMode}
+                      onDrawComplete={auditMode ? (box) => void submitManualAuditBox(box) : undefined}
+                      zoomable
+                      zoomIndex={drawingZoom.index}
+                      baseWidth={drawingBaseWidth}
+                      onZoomStep={handleDrawingZoomStep}
+                      onImageLoad={(width, height) => {
+                        setLoadedPageSize((current) =>
+                          current?.key === pageImageKey && current.width === width && current.height === height
+                            ? current
+                            : { key: pageImageKey, width, height },
+                        );
+                      }}
+                    />
                   </div>
                 </div>
-                {isAuditComponentView && lockedAuditRecord && (
+                {auditMode && (
                   <div className="audit-right-controls">
-                    <AuditFaiSelector records={auditSelectorRecords} selectedId={lockedAuditRecord.id} onSelect={(record) => {
-                      setLockedAuditId(record.id); setHoveredAuditId(null); setSelectedId(record.id);
-                      setAuditDraft({ recordId: record.id, bbox: record.effective_bbox });
-                      resetDrawingZoom();
-                      if (record.module_index > 0) setViewModule(record.module_index);
-                      else { setViewModule(null); setViewMode('page'); }
-                    }} />
-                    {manualDrawControl('module')}
-                    {auditHistoryRecord && (
-                      <CropHistoryControls
-                        count={auditHistoryRecord.crop_history_count}
-                        index={auditHistoryRecord.crop_history_index}
-                        busy={switchingCrop}
-                        isModelSource={!auditHistoryRecord.user_override}
-                        onSelect={(idx) => void switchCropHistory(auditHistoryRecord, idx)}
-                      />
-                    )}
-                  </div>
-                )}
-                {auditMode && !isAuditComponentView && (
-                  <div className="audit-right-controls">
-                    {manualDrawControl('page')}
+                    {manualDrawControl}
                     {auditHistoryRecord && (
                       <CropHistoryControls
                         count={auditHistoryRecord.crop_history_count}

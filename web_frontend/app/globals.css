@@ -765,10 +765,50 @@ a {
 }
 
 .inspection-metadata {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   border-bottom: 1px solid var(--ink);
   background: #f5f2ec;
+}
+
+.inspection-metadata.is-ai-filling {
+  background: rgba(232, 241, 250, 0.72);
+  box-shadow: 3px 0 0 #1d64b8 inset;
+  animation: ai-row-breathe 2.2s ease-in-out infinite;
+}
+
+.inspection-metadata.is-ai-filling::before,
+.inspection-metadata.is-ai-filling::after {
+  content: '';
+  position: absolute;
+  z-index: 3;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(29, 100, 184, 0.14) 0%,
+    rgba(29, 100, 184, 0.14) 24%,
+    rgba(29, 100, 184, 0.95) 50%,
+    rgba(29, 100, 184, 0.14) 76%,
+    rgba(29, 100, 184, 0.14) 100%
+  );
+  background-size: 200% 100%;
+  animation: ai-blueprint-sweep 1.85s linear infinite;
+}
+
+.inspection-metadata.is-ai-filling::before {
+  top: 0;
+}
+
+.inspection-metadata.is-ai-filling::after {
+  bottom: 0;
+}
+
+.inspection-metadata .editable-cell-skeleton {
+  max-width: 110px;
 }
 
 .inspection-metadata>div {
@@ -1407,8 +1447,10 @@ a {
   left: 14px;
   right: 22px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   pointer-events: none;
 }
 
@@ -1427,14 +1469,15 @@ a {
 }
 
 .drawing-toolbar .progress-summary {
-  gap: 12px;
-  padding: 5px 7px 5px 12px;
+  gap: 11px;
+  padding: 4px 8px 4px 12px;
 }
 
 .progress-summary span {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
 }
 
 .progress-summary span b {
@@ -1444,7 +1487,7 @@ a {
 
 .progress-summary .progress-percent {
   position: relative;
-  width: 74px;
+  width: 68px;
   height: 22px;
   justify-content: center;
   overflow: hidden;
@@ -1464,12 +1507,47 @@ a {
   z-index: 1;
 }
 
-.drawing-toolbar .progress-summary button {
-  padding: 6px 9px;
-  border: 0;
-  color: var(--paper);
-  background: var(--ink);
+.drawing-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 1px;
+  padding-left: 9px;
+  border-left: 1px solid rgba(21, 13, 9, 0.16);
+}
+
+.drawing-toolbar .progress-summary .drawing-zoom-button {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  color: var(--ink);
+  background: transparent;
   box-shadow: none;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.drawing-toolbar .progress-summary .drawing-zoom-button:hover:not(:disabled) {
+  border-color: rgba(21, 13, 9, 0.16);
+  background: rgba(21, 13, 9, 0.08);
+}
+
+.drawing-toolbar .progress-summary .drawing-zoom-button:active:not(:disabled) {
+  border-color: rgba(255, 90, 0, 0.4);
+  color: var(--accent);
+  background: rgba(255, 90, 0, 0.12);
+}
+
+.drawing-toolbar .progress-summary .drawing-zoom-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.drawing-toolbar .progress-summary .drawing-zoom-button:disabled {
+  opacity: 0.28;
+  cursor: default;
 }
 
 .drawing-toolbar .page-navigation {
@@ -1587,11 +1665,7 @@ a {
   flex: 1;
   min-height: 0;
   width: 100%;
-}
-
-.drawing-viewport.is-overview {
-  overflow-y: auto;
-  overflow-x: hidden;
+  scrollbar-gutter: stable;
 }
 
 .drawing-stage {
@@ -1718,11 +1792,6 @@ a {
   100% {
     transform: translateX(310%);
   }
-}
-
-.progress-overlay {
-  position: absolute;
-  z-index: 3;
 }
 
 .audit-marker-position {
@@ -2058,35 +2127,6 @@ a {
   user-select: none;
 }
 
-.audit-fai-selector {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  align-items: center;
-  gap: 8px;
-  overflow-x: auto;
-  padding: 3px;
-}
-
-.audit-fai-selector button {
-  flex: 0 0 auto;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border: 1px solid #77716a;
-  border-radius: 50%;
-  color: #fff;
-  background: #282624;
-  font: 750 9px var(--font-geist-mono), monospace;
-  cursor: pointer;
-}
-
-.audit-fai-selector button.is-selected {
-  border-color: #fff;
-  outline: 2px solid var(--accent);
-  background: var(--accent);
-}
-
 .audit-draw-toggle {
   flex: 0 0 auto;
   padding: 8px 11px;
@@ -2102,52 +2142,6 @@ a {
   color: #fff;
   border-color: #ed6500;
   background: #ed6500;
-}
-
-.progress-click-box {
-  position: absolute;
-  z-index: 2;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  border: 1px solid transparent;
-  background: transparent;
-  cursor: pointer;
-  transition: border-color 160ms ease, background 160ms ease;
-}
-
-.progress-overlay .progress-click-box {
-  border-color: rgba(255, 90, 0, .88);
-}
-
-.progress-click-box.overview-hitbox {
-  border-color: transparent;
-  background: transparent;
-  cursor: pointer;
-}
-
-.progress-click-box.overview-hitbox:hover,
-.progress-click-box.overview-hitbox:focus-visible {
-  border-color: rgba(255, 90, 0, .9);
-  background: rgba(255, 90, 0, .08);
-}
-
-.progress-click-box:hover,
-.progress-click-box:focus-visible {
-  outline: none;
-  border-color: var(--accent);
-  background: rgba(255, 90, 0, .12);
-}
-
-.progress-click-box span {
-  position: absolute;
-  left: -1px;
-  top: -22px;
-  padding: 4px 7px;
-  color: var(--paper);
-  background: var(--ink);
-  font: 700 8px/1 var(--font-geist-mono), monospace;
-  white-space: nowrap;
 }
 
 .inline-crop-box {

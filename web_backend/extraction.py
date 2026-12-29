@@ -13,10 +13,11 @@ import urllib.error
 import urllib.request
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .store import ScanStore
 from .model_settings import get_enabled_proxy_url
+from .page1_layout import crop_page1_metadata
 from .logging_config import logger
 from .metrics import (
     EXTRACTION_ACTIVE, EXTRACTION_DURATION, EXTRACTION_QUEUED,
@@ -32,8 +33,24 @@ FIELDS = {
 }
 PROMPT_VERSION = "inspection-crop-v8-spc-letters"
 MANUAL_PROMPT_VERSION = "inspection-manual-unmarked-v2-spc-letters"
+PAGE1_METADATA_PROMPT_VERSION = "page1-metadata-v2-revision-rows"
 SPC_CODE_RE = re.compile(r"^[A-Za-z]{1,3}$")
 _RESERVED_SPC_TOKENS = {"FAI", "SPC"}
+_REVISION_MODULE_KEYWORDS = ("修订", "修訂", "revision")
+_TITLE_BLOCK_MODULE_KEYWORDS = ("标题栏", "標題欄", "title block", "apple")
+
+PAGE1_METADATA_SYSTEM_PROMPT = """从机械工程图纸第 1 页的局部截图（修订记录表、图纸标题栏）中提取 4 个字段，只输出一个 JSON 对象，不要 Markdown 或多余文字：
+{"project": null, "revision": null, "author": null, "date": null}
+
+规则：
+- project：取标题栏 TITLE 栏位的完整图纸标题原文（多行用空格合并，不含 "TITLE" 标签和图号 DRAWING NUMBER）。
+- revision：优先取标题栏 REV. 的当前版本号，保留原样和前导零（如 "B"、"01"）。缺少标题栏时，仅在修订表可明确判断当前版本时填写。
+- 先在修订记录表的 REV 列匹配当前版本，再沿该记录的上下分隔线核对整行。一个单元格可跨多行文字，即使没有 AUTHOR、DATE 独立表头，署名和日期也可能在 DESCRIPTION OF REVISION 单元格内说明文字的右下方。不得按日期大小选版本，禁止跨记录取值。无法匹配时 author、date 均填 null。
+- author：仅取该记录内的修订人完整署名，保留下划线、空格等原文；不要填标题栏的 DRAFTER/DESIGNER。
+- date：仅取该记录内的修订日期，严格保留原文格式（如 "05/19/25"）；不要填标题栏的制图日期。
+- 任意字段找不到、缺少对应截图或无法确定时填 null，严禁猜测或跨行拼接。"""
+
+PAGE1_METADATA_USER_PROMPT = "请结合以下截图提取 project、revision、author、date。"
 
 _INTRO = """你是机械工程图纸检验记录的视觉字段抽取器。只根据用户提供的这张检验截图识别字段，不推测图片中没有明确显示的内容。
 
@@ -406,3 +423,208 @@ def queue_record_extraction(
     if store.cancellation_requested(run_id):
         future.cancel()
     return True
+
+
+def select_page1_metadata_crops(
+    modules: list[dict[str, Any]], output_dir: Path,
+) -> tuple[Path | None, Path | None]:
+    """Pick the revision table and title block crops from Page 1 Stage 1 modules."""
+    revision_path: Path | None = None
+    title_path: Path | None = None
+    revision_idx: int | None = None
+    for idx, module in enumerate(modules):
+        raw_path = module.get("crop_path")
+        if not raw_path or Path(str(raw_path)).name == "fallback.png":
+            continue
+        crop_path = Path(str(raw_path))
+        if not crop_path.is_absolute():
+            crop_path = output_dir / crop_path
+        if not crop_path.is_file():
+            continue
+        desc = str(module.get("description") or "").casefold()
+        if revision_path is None and any(kw in desc for kw in _REVISION_MODULE_KEYWORDS):
+            revision_path = crop_path
+            revision_idx = idx
+            continue
+        if title_path is None and idx != revision_idx and any(kw in desc for kw in _TITLE_BLOCK_MODULE_KEYWORDS):
+            title_path = crop_path
+    return revision_path, title_path
+
+
+def _parse_page1_metadata_response(
+    content: str, *, has_revision: bool, has_title: bool,
+) -> dict[str, str]:
+    text = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("模型没有返回 JSON 对象")
+        payload = json.loads(text[start : end + 1])
+    if not isinstance(payload, dict):
+        raise ValueError("模型返回不是 JSON 对象")
+    source = payload.get("fields") if isinstance(payload.get("fields"), dict) else payload
+    cleaned: dict[str, str] = {}
+    for key in ("project", "revision", "author", "date"):
+        if key == "project" and not has_title:
+            continue
+        if key in {"author", "date"} and not has_revision:
+            continue
+        raw = source.get(key)
+        if isinstance(raw, dict):
+            if raw.get("status") != "found":
+                continue
+            raw = raw.get("value")
+        if not isinstance(raw, str):
+            continue
+        value = " ".join(raw.split()) if key == "project" else raw.strip()
+        if value:
+            cleaned[key] = value
+    return cleaned
+
+
+_METADATA_EXTRACTING: dict[str, list[str]] = {}
+_METADATA_EXTRACTING_LOCK = threading.Lock()
+
+
+def page1_metadata_extracting_fields(run_id: str) -> list[str]:
+    with _METADATA_EXTRACTING_LOCK:
+        return list(_METADATA_EXTRACTING.get(run_id, ()))
+
+
+def _call_page1_metadata_model(
+    revision_path: Path | None,
+    title_path: Path | None,
+    endpoint: str,
+    model: str,
+    api_key: str,
+    proxy_url: str | None = None,
+    on_request_ready: Callable[[], None] | None = None,
+) -> str:
+    user_content: list[dict[str, Any]] = [
+        {"type": "text", "text": PAGE1_METADATA_USER_PROMPT},
+    ]
+    for label, path in (("修订记录表：", revision_path), ("图纸标题栏：", title_path)):
+        if path is None:
+            continue
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        user_content.append({"type": "text", "text": label})
+        user_content.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{encoded}"},
+        })
+    request_body = json.dumps(
+        {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": PAGE1_METADATA_SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.1,
+            "max_tokens": 4096,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        f"{endpoint}/chat/completions",
+        data=request_body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    timeout = float(os.environ.get("CLAW_VIEW_EXTRACTION_TIMEOUT", "180"))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        if proxy_url else urllib.request.ProxyHandler({})
+    )
+    if on_request_ready is not None:
+        on_request_ready()
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(1000).decode("utf-8", errors="replace")
+        raise RuntimeError(f"Qwen 服务 HTTP {exc.code}: {detail}") from exc
+    choices = result.get("choices") or []
+    if not choices:
+        raise RuntimeError("Qwen 服务未返回 choices")
+    content = choices[0].get("message", {}).get("content")
+    if isinstance(content, list):
+        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Qwen 服务返回了空识别结果")
+    return content
+
+
+def extract_page1_metadata(
+    store: ScanStore, run_id: str, modules: list[dict[str, Any]], output_dir: Path,
+    *, pdf_path: Path | None = None, page_path: Path | None = None,
+) -> list[str]:
+    """Use the best available source for each region, in a single request."""
+    pending_fields = store.pending_page1_metadata_fields(run_id)
+    if not pending_fields:
+        return []
+    visual_revision, visual_title = select_page1_metadata_crops(modules, output_dir)
+    pdf_revision = pdf_title = None
+    context = {"run_id": run_id, "stage": "page1_metadata", "page_index": 1}
+    if pdf_path and page_path:
+        try:
+            pdf_revision, pdf_title = crop_page1_metadata(pdf_path, page_path, output_dir)
+        except Exception as exc:
+            logger.warning("Page 1 PDF crop failed (%s), using Stage 1", type(exc).__name__, extra=context)
+    revision_path = pdf_revision or visual_revision
+    title_path = pdf_title or visual_title
+    logger.info(
+        "Page 1 metadata sources: revision=%s, title=%s",
+        "pymupdf" if pdf_revision else "stage1" if visual_revision else "no matching table",
+        "pymupdf" if pdf_title else "stage1" if visual_title else "no matching block",
+        extra=context,
+    )
+    if revision_path is None and title_path is None:
+        return []
+    allowed_by_crops: set[str] = set()
+    if title_path is not None:
+        allowed_by_crops.update(("project", "revision"))
+    if revision_path is not None:
+        allowed_by_crops.update(("revision", "author", "drawing_date"))
+    target_fields = [field for field in pending_fields if field in allowed_by_crops]
+    if not target_fields or store.cancellation_requested(run_id):
+        return []
+    endpoint, model, api_key = _model_config()
+    if not endpoint or not model:
+        return []
+    proxy_url = get_enabled_proxy_url()
+
+    def mark_request_sent() -> None:
+        with _METADATA_EXTRACTING_LOCK:
+            _METADATA_EXTRACTING[run_id] = list(target_fields)
+
+    started = time.perf_counter()
+    MODEL_ACTIVE.labels("page1_metadata").inc()
+    try:
+        try:
+            content = _call_page1_metadata_model(
+                revision_path, title_path, endpoint, model, api_key, proxy_url,
+                on_request_ready=mark_request_sent,
+            )
+            MODEL_REQUESTS.labels("page1_metadata", "success").inc()
+        except Exception:
+            MODEL_REQUESTS.labels("page1_metadata", "error").inc()
+            raise
+        finally:
+            MODEL_ACTIVE.labels("page1_metadata").dec()
+            MODEL_DURATION.labels("page1_metadata").observe(time.perf_counter() - started)
+        fields = _parse_page1_metadata_response(
+            content, has_revision=revision_path is not None, has_title=title_path is not None,
+        )
+        missing = [key for key in target_fields if ("date" if key == "drawing_date" else key) not in fields]
+        if missing:
+            logger.info("Page 1 metadata response omitted or invalid: %s", ", ".join(missing), extra=context)
+        return store.fill_page1_metadata(run_id, fields)
+    finally:
+        with _METADATA_EXTRACTING_LOCK:
+            _METADATA_EXTRACTING.pop(run_id, None)

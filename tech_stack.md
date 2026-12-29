@@ -11,11 +11,11 @@
 ## 图纸识别
 
 1. Poppler `pdftoppm -cropbox` 将 PDF 转为页面 PNG；**PyMuPDF (`fitz`)** 通过 `spire_fai_markers.py`（保留历史文件名）从原始 PDF 的文字层提取 FAI/SPC 位置（`schema_version=2`），每份 PDF 提取一次，处理页面旋转与 CropBox 并映射到实际 PNG。标记就绪后、逐页识别开始前，编排层复用同一去重与有效性规则一次性预统计全图有效检验点总数，写入 SQLite 用于进度与分段剩余时间估算。
-2. Stage 1 调用视觉模型划分模块。Stage 2 固定使用 `spire_fai_markers.py` 的规则生成初始框，不调用模型，也没有模式切换或分块模型重试。没有有效 FAI 的页面直接跳过 Stage 1/3；无文字层或提取失败时明确报错。
+2. Stage 1 保留调用视觉模型划分模块的能力，但 Web 编排层仅对第 1 页（`page_index == 1`）执行一次，同一后台线程在首次分区后或续跑复用旧模块时，由 `web_backend/page1_layout.py` 单独读取原 PDF 首页，利用 PyMuPDF 组合表头、矢量表格边界与连续版本及日期位置，映射至 Poppler 页面 PNG 裁出 `metadata_revision.png` 和 `metadata_title.png`。各自缺失时回退 Stage 1 对应切片，排除整页兜底图。随后独立开启 `enable_thinking: True` 发起单次多图抽取以自动填充 `Project / Revision / Author / Date`（第 2 页及以后不再调用 Stage 1；全部页面宽高在渲染后预登记至 `page_progress`）。Stage 2 固定使用 `spire_fai_markers.py` 的规则生成初始框，不调用模型，也没有模式切换或分块模型重试。没有有效 FAI 的页面直接跳过 Stage 3；无文字层或提取失败时明确报错。
 3. 初始框以 FAI 标记中心为中心，边长为 `max(10 × D, 页面短边 × 0.12)`，`D` 为文字层标记包围框的较长边。只按页面边界裁切，允许超出 module。按位置去重，同编号不同位置保留；缺编号或重叠编号冲突时留待人工核查。重叠模块只选择面积最小的一个归属，模块外的 FAI 使用整页兜底模块。
 4. Stage 3 继续由模型判断尺寸、引线、物理目标是否完整。请求明确关闭 thinking，默认温度 0.1、输出上限 2048，与历史 Qwen 27B 直接判断设置一致。观察图取当前框四边各扩 50%，最长边限制 2400 像素，按模型指定方向每次扩 25%，最多 6 轮。未确认完整的截图保留并标为待审核。邻近 SPC 只作为诊断候选，最终字段仍从截图提取。
 5. 流水线通过 JSONL 发布事件，后端消费事件并创建记录。Pillow 用于图片、截图和人工重截。手动新增通过 `POST .../audit/detect` 先保存截图与记录，再优先提交字段抽取，不调用 Stage 2 模型。唯一有效 FAI 沿用 PyMuPDF 的编号与红框。其余选区使用原图及 `inspection-manual-unmarked-v1` 提示词，由同一视觉模型判断目标是否明确，歧义时保留待审核行。
-6. 字段抽取优先队列对截图调用视觉模型，使用 JSON mode、截图 SHA-256/版本和人工编辑标记保护结果；自动检验点首次有效写回时在同事务内推进完成数并按首行与每 10 个完成点校准单点均速。Project / Revision / Author / Date 改为人工填写。
+6. 字段抽取优先队列对截图调用视觉模型，使用 JSON mode、截图 SHA-256/版本和人工编辑标记保护结果；自动检验点首次有效写回时在同事务内推进完成数并按首行与每 10 个完成点校准单点均速。`Project / Revision / Author / Date` 由首页修订表与标题栏切片开启 `thinking` 单次多图自动抽取回填（`page1-metadata-v2-revision-rows`，支持同一记录内换行署名及日期），记录切片来源与缺失字段，仍支持人工随时编辑并通过 `*_user_set` 锁保护不被覆盖。
 7. 模型由外部 OpenAI-compatible Chat Completions 服务提供；模型权重和服务本身不包含在本仓库。
 
 人工记录的 `is_manual` 由初始截图所在的 `manual_crops/` 目录判定，重截与历史切换不改变来源。`POST /api/runs/{run_id}/records/{record_id}/extraction/retry` 复用优先队列对失败或待审核的人工记录重新识别，在 SQLite 事务中校验截图版本和状态，不重启 PDF 流水线。沿用现有表结构、模型服务和环境变量。

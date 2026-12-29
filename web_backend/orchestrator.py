@@ -18,6 +18,7 @@ from PIL import Image
 from qwen_fai_cluster_detector import safe_name
 from spire_fai_markers import generate_seed_candidates, load_page_markers
 
+from .extraction import extract_page1_metadata
 from .store import ScanStore
 from .model_settings import get_enabled_proxy_url
 from .logging_config import logger
@@ -43,11 +44,12 @@ def stage1_pending(run_id: str) -> int:
 
 
 def submit_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path,
-                  page_index: int, page_total: int, spire_markers: Path | None) -> None:
+                  page_index: int, page_total: int, spire_markers: Path | None,
+                  *, pdf_path: Path | None = None) -> None:
     with _STAGE1_LOCK:
         _STAGE1_PENDING[run_id] = _STAGE1_PENDING.get(run_id, 0) + 1
     future = _STAGE1_EXECUTOR.submit(_run_stage1, store, run_id, page_path, output_dir,
-                                     page_index, page_total, spire_markers)
+                                     page_index, page_total, spire_markers, pdf_path=pdf_path)
     def finished(done):
         with _STAGE1_LOCK:
             remaining = _STAGE1_PENDING.get(run_id, 1) - 1
@@ -64,8 +66,54 @@ def submit_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Pa
     future.add_done_callback(finished)
 
 
+def submit_page1_metadata(
+    store: ScanStore, run_id: str, modules: list[dict], output_dir: Path,
+    *, pdf_path: Path | None = None, page_path: Path | None = None,
+) -> None:
+    with _STAGE1_LOCK:
+        _STAGE1_PENDING[run_id] = _STAGE1_PENDING.get(run_id, 0) + 1
+    future = _STAGE1_EXECUTOR.submit(
+        _extract_page1_metadata_safely, store, run_id, modules, output_dir,
+        pdf_path=pdf_path, page_path=page_path,
+    )
+
+    def finished(done):
+        with _STAGE1_LOCK:
+            remaining = _STAGE1_PENDING.get(run_id, 1) - 1
+            if remaining:
+                _STAGE1_PENDING[run_id] = remaining
+            else:
+                _STAGE1_PENDING.pop(run_id, None)
+        try:
+            done.result()
+        except RunCancelled:
+            pass
+        except Exception:
+            logger.exception("Page 1 metadata background task failed", extra={"run_id": run_id})
+
+    future.add_done_callback(finished)
+
+
+def _extract_page1_metadata_safely(
+    store: ScanStore, run_id: str, modules: list[dict], output_dir: Path,
+    *, pdf_path: Path | None = None, page_path: Path | None = None,
+) -> None:
+    ensure_active(store, run_id)
+    try:
+        filled = extract_page1_metadata(
+            store, run_id, modules, output_dir, pdf_path=pdf_path, page_path=page_path,
+        )
+        if filled:
+            run_log(run_id, f"page 1 metadata filled: {', '.join(filled)}")
+    except RunCancelled:
+        raise
+    except Exception as exc:
+        run_log(run_id, f"page 1 metadata extraction failed: {type(exc).__name__}: {exc}")
+
+
 def _run_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path,
-                page_index: int, page_total: int, spire_markers: Path | None) -> None:
+                page_index: int, page_total: int, spire_markers: Path | None,
+                *, pdf_path: Path | None = None) -> None:
     ensure_active(store, run_id)
     stage_dir = output_dir / "stage1_parallel"
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -100,6 +148,10 @@ def _run_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path
     ensure_active(store, run_id)
     store.save_stage1_progress(run_id, event)
     run_log(run_id, f"page {page_index}: Stage 1 modules ready")
+    if page_index == 1:
+        _extract_page1_metadata_safely(
+            store, run_id, event.get("modules", []), output_dir, pdf_path=pdf_path, page_path=page_path,
+        )
 
 
 def executable(name: str) -> str:
@@ -410,6 +462,15 @@ def process_pdf_run(
             f"PDF rendered: {len(pages)} page(s) in {time.perf_counter() - render_started:.1f}s",
         )
         store.update_run(run_id, status="processing", total_pages=len(pages))
+        page_sizes: list[tuple[int, int, int]] = []
+        for idx, page_path in enumerate(pages, start=1):
+            try:
+                with Image.open(page_path) as loaded_page:
+                    width, height = loaded_page.size
+                page_sizes.append((idx, width, height))
+            except (OSError, ValueError):
+                continue
+        store.ensure_page_dimensions(run_id, page_sizes)
         hint_started = time.perf_counter()
         run_log(run_id, "reading PDF text-layer FAI/SPC markers with PyMuPDF")
         saved_markers = run_dir / "spire_markers.json"
@@ -444,11 +505,17 @@ def process_pdf_run(
                     previous_summary = json.loads((output_dir / "pipeline_results.json").read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     pass
-            with store.connect() as db:
-                progress = db.execute("SELECT stage1_modules FROM page_progress WHERE run_id = ? AND page_index = ?",
-                                      (run_id, page_index)).fetchone()
-            if not progress or not json.loads(progress[0] or '[]'):
-                submit_stage1(store, run_id, page_path, output_dir, page_index, len(pages), spire_markers)
+            if page_index == 1:
+                with store.connect() as db:
+                    progress = db.execute("SELECT stage1_modules FROM page_progress WHERE run_id = ? AND page_index = ?",
+                                          (run_id, page_index)).fetchone()
+                existing_modules = json.loads(progress[0] or '[]') if progress else []
+                if not existing_modules:
+                    submit_stage1(store, run_id, page_path, output_dir, page_index, len(pages),
+                                  spire_markers, pdf_path=pdf_path)
+                elif store.needs_page1_metadata(run_id):
+                    submit_page1_metadata(store, run_id, existing_modules, output_dir,
+                                          pdf_path=pdf_path, page_path=page_path)
             saved_keys = store.page_candidate_keys(run_id, page_index) if run.get("resume_requested") else []
             submitted_count = previous_summary.get("stage3", {}).get("submitted_crop_count", 0)
             results = previous_summary.get("stage3", {}).get("results", [])

@@ -1,5 +1,154 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-29：截图与图纸放大倍率上限延展至 8.75×
+
+### 改动方案
+
+由于各视图与工具栏缩放均单一依赖 `ZOOM_STEPS`，本次仅改动 `web_frontend/app/scan/zoom-utils.ts` 与 `web_frontend/tests/zoom-utils.test.mjs`，不改动后端或布局样式：
+
+- **延展倍率阶梯（`web_frontend/app/scan/zoom-utils.ts`）**：将 `ZOOM_STEPS` 由 `[1, 1.75, 2.5, 3.5]` 调整为 `[1, 1.75, 2.5, 3.5, 5.25, 7, 8.75]`（保留前 4 档手感，后 3 档按 `+1.75` 等差延展至 `8.75×`，每级视觉倍率增幅平滑在 `1.25×–1.5×`）。`CropPreview`、`AuditCropCanvas`、`InteractiveDrawing` 与 `DrawingZoomControls` 自动继承 7 档倍率与 `isMaxZoomIndex` / `stepZoomIn` / `stepZoomOut` 边界判断。
+- **单测同步更新（`web_frontend/tests/zoom-utils.test.mjs`）**：更新循环档位、工具栏步进边界（最大索引 `6`）及满档 `8.75× → 1×` 还原断言。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | **15/15 通过**（覆盖 7 档循环 `1×→…→8.75×→1×`、工具栏边界夹紧及 `8.75×→1×` 还原） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/scan` 编译通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-29：截图与图纸图内点击放大锚点改为以鼠标点击点为中心
+
+### 改动方案
+
+本次为纯前端缩放锚点计算改动，涉及 `web_frontend/app/scan/zoom-utils.ts`、`web_frontend/app/scan/page.tsx` 与 `web_frontend/tests/zoom-utils.test.mjs`，不改动后端接口、样式结构或外部依赖：
+
+- **点击点中心滚动换算（`web_frontend/app/scan/zoom-utils.ts`）**：
+  - 新增 `computePointAnchorScroll({ pointX, pointY, pointerX, pointerY, prevZoom, nextZoom, paddingLeft, paddingTop })`：将点击点相对当前图像左上角的像素坐标 `(pointX, pointY)` 按倍率比 `nextZoom / prevZoom` 映射到目标倍率下的内容坐标，再扣除指针相对视口左上角的偏移 `(pointerX, pointerY)` 得到目标 `(scrollLeft, scrollTop)`，使被点击的像素在缩放前后稳定停留在指针下方；循环回 `1×` 时横向归零、纵向按同公式保留对应位置（由浏览器自动夹紧至合法区间）。
+  - 保留 `stepZoomIn`、`stepZoomOut`、`isMinZoomIndex` 与 `computeViewportCenterAnchorScroll` 供右侧工具栏三枚线性缩放按钮（`縮小` / `放大` / `1:1`）继续使用；移除不再被引用的 `computeTopLeftAnchorScroll`。
+- **三类视口统一接入（`web_frontend/app/scan/page.tsx`）**：
+  - `CropPreview`：在 `onPointerUp` 将 `(clientX, clientY)` 传入 `stepZoom`，结合 `viewportRef` 与 `imageRef` 的 `getBoundingClientRect()` 调用 `computePointAnchorScroll`（零内边距）在 `useLayoutEffect` 同步写入滚动位置。
+  - `AuditCropCanvas`：在 `onPointerUp` 将 `(clientX, clientY)` 传入 `stepZoom`，基于 `wrapRef` 与 `canvasRef` 的 `getBoundingClientRect()` 调用 `computePointAnchorScroll`（零内边距）。
+  - `InteractiveDrawing` 与 `ScanPage`：扩展 `onZoomStep` 透传 `{ clientX, clientY, pointX, pointY }`（相对 `layerRef.getBoundingClientRect()`）；`applyDrawingZoom(nextIndex, anchor?)` 在传入 `anchor`（图内点击）时使用 `computePointAnchorScroll`（内边距 `28, 72`），未传 `anchor`（右侧工具栏三键）时继续使用 `computeViewportCenterAnchorScroll`。
+- **单元测试更新（`web_frontend/tests/zoom-utils.test.mjs`）**：保留工具栏步进与视口中心锚点往返无漂移测试，新增并覆盖 `computePointAnchorScroll` 的 `1× → 1.75×`、`1.75× → 2.5×` 连续定点缩放、边缘夹紧及 `3.5× → 1×` 还原用例。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | **15/15 通过**（含 `computePointAnchorScroll` 定点居中/连续缩放/边界夹紧/还原与工具栏 `computeViewportCenterAnchorScroll` 往返无漂移测试） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/scan` 编译通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-29：首页修订表与标题栏双来源定位及续跑补切
+
+### 改动方案
+
+- 复用 `spire_fai_markers.py` 的 PyMuPDF 显示坐标转换，在首页检查 REV、ECO#、DESCRIPTION OF REVISION 与 TITLE、DRAWING NUMBER、REV. 组合及边界，按高清页面实际尺寸映射并留出边距。保持 FAI/SPC 标记格式与检验点处理不变。
+- `stage1_module_detector.py` 明确要求逐项检查两处小表。`web_backend/extraction.py` 按区域分别优先使用可靠文字层切片、回退已有视觉切片，记录来源与缺失原因，增强同一修订记录多行署名和日期的提示，沿用一次 thinking 请求和既有字段保护。
+- `web_backend/orchestrator.py` 让新扫描和已有模块的续跑共用原 PDF 补切入口，避免复用旧的漏切结果后直接跳过作者和日期。
+
+### 验证计划
+
+增加定位、边界、来源组合、请求与续跑回归测试。用两份本地 PDF 核对单行及多行修订表、标题栏和实际送图，检查无匹配、人工锁、取消与失败降级，运行完整后端测试和差异检查。
+
+### 实施结果与验证
+
+- 新增 `web_backend/page1_layout.py` 处理首页版面。复用 `spire_fai_markers.extract_page_words` 的旋转和 CropBox 映射，合并矢量分隔线，再用连续的版本与日期位置核对缺线区域，保留跨行署名和日期。标题区域覆盖完整 TITLE 单元格和版本值。切片取自页面 PNG，PDF 文本只用于定位，不直接填值。
+- `web_backend/orchestrator.py` 在新扫描与复用旧模块时传入原 PDF 和首页 PNG。`web_backend/extraction.py` 按角色独立选图、记录来源和缺失项，使用 `page1-metadata-v2-revision-rows` 进行一次多图抽取。定位异常回退原 Stage 1 路径，保留发送时的蓝光反馈和写入保护。
+- 隔离副本运行 `python3 -B -m unittest discover -s tests -p "test_*.py" -v`，**91/91 通过**。新增 `test_page1_layout.py` 并扩展 `test_extraction_request.py`、`test_parallel_pipeline.py`，覆盖旋转、非零 CropBox、断线表格、单侧回退、无定位时不请求与缓存续跑。差异空白检查通过。
+- 本地核对 6 份真实 PDF 的首页裁切，两份目标样图的 01 行与 B 行均完整入图。含 12 条文字层记录的样图暴露了边框不连续问题，已扩展到最后一条可定位记录，原图空白位置不推断填值。以上为切片和离线测试，真实模型返回及 Docker 界面由用户实测。
+
+## 2026-12-29：顶部图纸资料栏 AI 抽取蓝光特效
+
+### 改动方案
+
+采用零数据库变更的轻量内存态信号方案，涉及 `web_backend/store.py`、`web_backend/extraction.py`、`web_backend/app.py`、`web_frontend/app/scan/page.tsx` 与 `web_frontend/app/globals.css`：
+
+- **后端精准请求态上报（`web_backend/store.py`、`web_backend/extraction.py`、`web_backend/app.py`）**：
+  - `store.py` 新增 `pending_page1_metadata_fields(run_id)` 返回当前空白且未被人工锁定（`*_user_set = 0`）的元数据字段列表，`needs_page1_metadata()` 直接复用。
+  - `extraction.py` 新增进程内状态 `_METADATA_EXTRACTING: dict[str, list[str]]` 及读取接口 `page1_metadata_extracting_fields(run_id)`；在 `_call_page1_metadata_model()` 完成图片 base64 编码与请求 JSON 拼接后、发起 `opener.open()` 前通过 `on_request_ready` 回调置位本次请求可填充的待填字段，在 `extract_page1_metadata()` 的 `finally` 中（`store.fill_page1_metadata()` 落盘之后）清除，避免提前误亮、落盘空窗闪灭或异常残留。
+  - `app.py` 的 `GET /api/runs/{run_id}` 在 `progress` 中附带 `metadata_extracting_fields`（若任务处于 `cancelling` / `cancelled` 直接返回 `[]`）。
+- **前端顶部「圖紙資料」栏复用工程蓝图动效（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+  - `ScanPage` 读取 `run.progress.metadata_extracting_fields`（并纳入轮询续活条件），仅在存在待填空白字段时为 `.inspection-metadata` 附加 `.is-ai-filling`，并向对应空白 `<EditableCell>` 传入既有的 `aiFilling` 骨架微光属性。
+  - `globals.css` 为 `.inspection-metadata.is-ai-filling` 复用既有 `ai-row-breathe`（淡蓝呼吸底色）、左侧 `3px` `#1d64b8` 蓝条与 `::before` / `::after` 顶部/底部 `2px` 连续工程蓝扫光轨（`ai-blueprint-sweep`），全局 `prefers-reduced-motion` 自动生效。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `python3 -m unittest discover -s tests -p "test_*.py" -v` | **82/82 通过**（含新增 `test_page1_metadata_active_state_starts_on_send_and_clears_after_fill_or_error`，覆盖发请求瞬间置位、单图角色过滤、落盘/异常清理与取消态接口归零） |
+| `cd web_frontend && node --test tests/*.test.mjs` | **15/15 通过** |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/scan` 编译通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+| 浏览器界面实测 | 待重启服务并上传 PDF 观察首页元数据发送请求期间顶部「圖紙資料」栏蓝光扫光与骨架微光表现 |
+
+## 2026-12-29：首页 Stage 1 切片自动抽取图纸资料（PROJECT / REVISION / AUTHOR / DATE）
+
+### 改动方案
+
+保持实现简洁内聚，仅修改后端 3 个既有文件与 1 个单测文件，不新增环境变量或前端改动：
+
+- **切片筛选与 `thinking` 多图抽取（`web_backend/extraction.py`）**：
+  - 新增精简提示词 `PAGE1_METADATA_SYSTEM_PROMPT` / `PAGE1_METADATA_USER_PROMPT`（版本 `page1-metadata-v1-thinking`），输出最简扁平 JSON `{"project": null, "revision": null, "author": null, "date": null}`，约束 `project` 取标题栏完整 `TITLE`、`date` 保留原格式、`author`/`date` 仅来自修订记录表对应行、缺失即 `null`。
+  - 新增 `select_page1_metadata_crops(modules, output_dir)`：过滤 `fallback.png` 与缺失文件，按 `description` 关键词（修订表：`修订`/`修訂`/`revision`；标题栏：`标题栏`/`標題欄`/`title block`/`apple`）各选首张且互斥。
+  - 新增 `extract_page1_metadata(store, run_id, modules, output_dir)`：复用现有 `_model_config()` 与代理配置，合并 1～2 张切片为单次多图请求，独立传入 `chat_template_kwargs: {"enable_thinking": True}` 与 `max_tokens: 4096`（不传 `response_format=json_object`），并上报 `page1_metadata` 模型指标。
+  - 新增 `_parse_page1_metadata_response()`：剥离 `<think>...</think>` 与代码围栏提取 JSON，压缩 `project` 多行空白为单空格、保留 `date` 原文，并按实际传入切片角色做防泄漏过滤（未传修订表忽略 `author`/`date`，未传标题栏忽略 `project`）。
+- **原子回填与人工锁保护（`web_backend/store.py`）**：
+  - 新增 `needs_page1_metadata(run_id)` 判断是否仍有空白且未人工锁定的图纸资料字段。
+  - 新增 `fill_page1_metadata(run_id, fields)`：在 `BEGIN IMMEDIATE` 事务内校验任务未取消，仅更新 `*_user_set = 0` 且为空的 `runs` 字段，并同步回填同任务已有 `records` 中为空且不在 `user_edited_fields` 内的对应字段（不置位 `*_user_set`）。
+- **首页 Stage 1 后台衔接（`web_backend/orchestrator.py`）**：
+  - 在 `_run_stage1()` 第 1 页 `save_stage1_progress()` 后直接调用 `extract_page1_metadata()`（捕获非取消异常仅写日志，不阻断主流程）；续跑且第 1 页已有 `stage1_modules` 但仍需抽取元数据时，复用 `_STAGE1_EXECUTOR` 补跑一次元数据抽取而不再重跑 Stage 1。前端既有 `stage1_pending` 轮询会自动拉取更新。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `python3 -m unittest discover -s tests -p "test_*.py" -v` | **81/81 通过**（含新增 4 项首页选图、`enable_thinking: True` 多图请求体、`<think>` 剥离与跨图防泄漏解析、人工锁与取消防护单测） |
+| 本地 4 份真实 PDF 切片回放（`select_page1_metadata_crops`） | **4/4 精准命中**：`613-32672-B`（`module_003` + `module_004`）、`debug_point_6.pdf`（`module_003` + `module_005`）、`source (3).pdf`（`module_008` + `module_007`）、`debugging_point2.pdf`（`module_005` + `module_006`）；`c32530d5`（`fallback.png`）准确跳过返回 `(None, None)` |
+| `git diff --check` | 通过，无空白或格式问题 |
+| 真实 VLM 端到端实测 | 待实际上传 PDF 扫描第 1 页后核对线上模型在 `enable_thinking: True` 下对 `PROJECT / REVISION / AUTHOR / DATE` 的回填准确率 |
+
+## 2026-12-29：右侧工具栏精简重做、本页检验点精准计数、联动缩放控件与 Stage 1 收敛至首页
+
+### 改动方案
+
+本次改动覆盖后端调度/统计层（`web_backend/orchestrator.py`、`web_backend/store.py`）与前端扫描工作台（`web_frontend/app/scan/zoom-utils.ts`、`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`），保持 `qwen_module_fai_pipeline.py` 与 `stage1_module_detector.py` 零改动，不新增外部依赖：
+
+- **Stage 1 收敛至第 1 页与页面尺寸预登记（`web_backend/orchestrator.py`、`web_backend/store.py`）**：
+  - 保留 `stage1_module_detector.py`、`--stage1-only`、`submit_stage1` 与 `stage1_pending`，仅在 `process_pdf_run()` 的 `page_index == 1` 分支检查并提交异步 Stage 1 任务，第 2 页及以后不再提交 Stage 1。
+  - 为避免第 2 页及以后的 0-FAI 页面因不跑 Stage 1 而缺失 `page_progress` 尺寸记录，在 PDF 渲染后通过 `store.ensure_page_dimensions()` 仅读图头尺寸预登记全部页面宽高（容错不可识别占位图以兼容离线取消单测），并在前端 `InteractiveDrawing` 补充 `onImageLoad` 自然尺寸兜底，确保所有页（含老任务未扫页）均可精准框选与叠加。
+- **单事务按页检验点汇总与续跑保护（`web_backend/store.py`）**：
+  - 在 `ScanStore._get_progress()` 中同一 SQLite 事务内聚合各页的 `page_summaries`（键为字符串页码 `"1".."N"`），返回 `fai_total`、`refined_count`、`failed_count`、`page_completed`：
+    - 当任务存在 `inspection_timing`（即具备全图有效检验点计划）时，`fai_total` 取本页 `inspection_points` 总行数、`refined_count` 取 `state = 'completed'` 行数、`failed_count` 取 `state = 'failed'` 行数；`page_completed` 在无 `pending` 点、无本页 `active_refinements` 且（本页已有完成/失败点，或为 0-FAI 页且运行已过该页/处于终态/处于 `extracting`）时为 `true`。
+    - 当历史老任务无 `inspection_timing` 时，降级取 `fai_total = max(stage2_valid_cluster_count, 本页自动记录数)`、`refined_count = 本页非手工且 extraction_status ∈ {'completed', 'needs_review'} 的记录数`，并按运行状态与待处理项推算 `page_completed`。
+  - 在 `save_stage2_progress()` 中对同一页同一模块键合并 `valid_clusters` 去重并保留历史最大值 `valid_cluster_count`，防止续跑 `--skip-candidates-file` 将旧字段 `stage2_modules` 覆写变小。
+- **视口中心锚点与步进缩放纯函数（`web_frontend/app/scan/zoom-utils.ts`）**：
+  - 保留既有 `ZOOM_STEPS = [1, 1.75, 2.5, 3.5]`、`nextZoomIndex`、`computeTopLeftAnchorScroll` 等纯函数（左侧截图浮窗与审核「FAI 截圖」继续沿用），新增 `stepZoomIn`、`stepZoomOut`（边界夹紧不循环）、`isMinZoomIndex` 与 `computeViewportCenterAnchorScroll`（未滚动 `(0, 0)` 时保持从左上角展开；已滚动浏览时以视口中心 `(scrollLeft + viewportWidth / 2, scrollTop + viewportHeight / 2)` 对应的图像坐标按倍率比等比换算，归位 `1×` 时横向归零、纵向按中心比例平滑缩回）。
+- **右侧工具栏重做与移除前端部件 UI（`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+  - 移除前端所有 Stage 1 部件视图相关状态与组件（`ViewMode` / `viewMode` / `viewModule` / `AuditFaiSelector` / `overviewModuleOverlays` / `moduleOverlays` / `moduleRefiningFrames` / `pendingComponentOverlay` / `isAuditComponentView` / `isOverviewView` / `manualDrawControl('module')` 等）及 `globals.css` 对应死样式；保留表格、审核面板与导出中的 `Module` 手填列。
+  - 右侧 `.progress-summary` 统一展示本页 `FAI`、`REFINED`、百分比胶囊及三枚 SVG 线性图标按钮（`縮小`、`放大`、`還原 1:1`），常规模式与审核模式一致显示；窄屏下隐藏文字标签但保留百分比与缩放三键。
+  - `ScanPage` 用单一状态 `drawingZoom` 与统一入口 `applyDrawingZoom(nextIndex)` 同时驱动主图左键点击与工具栏三键；在 `useLayoutEffect` 同步写回滚动位置，`.drawing-viewport` 增加 `scrollbar-gutter: stable` 消除垂直滚动条出现/消失引起的 12px `baseWidth` 抖动；主图 `InteractiveDrawing` 以 `key={\`page-${run.id}-${currentPage}\`}` 避免同页选行或切换审核模式时重挂载大图闪白。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `python3 -m unittest discover -s tests -p "test_*.py" -v` | **77/77 通过**（含新增仅第 1 页触发 Stage 1 + 全页尺寸预登记测试，及 `page_summaries` 续跑/删行/手工隔离/0-FAI/部分失败/老库降级测试） |
+| `cd web_frontend && node --test tests/*.test.mjs` | **15/15 通过**（含新增 `stepZoomIn` / `stepZoomOut` / `computeViewportCenterAnchorScroll` 往返无漂移单测） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（全部 5 个静态页面含 `/scan` 编译通过） |
+| 本地真实 SQLite 快照核验（`web_data/claw_view.sqlite3`） | 通过：`3ff10117` 第 2 页 `18/18`、第 3 页 `24/24`（修正原 `FAI 7 / REFINED 24`）、第 5 页 `10/14`，各页求和精确等于全局 `62/118`；`c32530d5` 与旧库 `fbaa480a` 均正确 |
+| `git diff --check` 与视觉脚本零改动检查 | 通过，`qwen_module_fai_pipeline.py` 与 `stage1_module_detector.py` 保持未改动 |
+| 浏览器界面实测 | 未实测；待在真实浏览器中核对右侧工具栏 `🔍− / 🔍+ / 1:1` 图标外观、主图点击与三键交替缩放的视口中心锚点手感及窄屏响应 |
+
 ## 2026-12-29：工作台 50/50 分栏、无外圈放大镜光标与审核模式定点锁定不缩放
 
 ### 改动方案

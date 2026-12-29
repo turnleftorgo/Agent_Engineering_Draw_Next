@@ -33,7 +33,12 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.utils.units import pixels_to_EMU, points_to_pixels
 
 from .orchestrator import run_log, stage1_pending
-from .extraction import cancel_queued_extractions, cancel_record_extraction, queue_record_extraction
+from .extraction import (
+    cancel_queued_extractions,
+    cancel_record_extraction,
+    page1_metadata_extracting_fields,
+    queue_record_extraction,
+)
 from .store import CropHistoryError, ScanStore
 from .logging_config import logger, request_id_context
 from .metrics import HTTP_DURATION, HTTP_REQUESTS
@@ -227,6 +232,11 @@ def get_run(run_id: str) -> dict[str, Any]:
     run["records"] = [public_record(item) for item in run["records"]]
     progress = run["progress"]
     progress["stage1_pending"] = stage1_pending(run_id)
+    progress["metadata_extracting_fields"] = (
+        []
+        if run["status"] in {"cancelling", "cancelled"}
+        else page1_metadata_extracting_fields(run_id)
+    )
     for page in progress["pages"]:
         page_index = page["page_index"]
         page["overview_url"] = f"/api/runs/{run_id}/progress/{page_index}/overview"

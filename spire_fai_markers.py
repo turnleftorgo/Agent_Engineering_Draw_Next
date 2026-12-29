@@ -21,7 +21,7 @@ def _center(box: list[float]) -> tuple[float, float]:
     return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
 
 
-def _extract_page_words(page: Any, fitz: Any) -> list[dict[str, Any]]:
+def extract_page_words(page: Any, fitz: Any) -> list[dict[str, Any]]:
     """Extract page words in displayed CropBox top-left coordinates (points)."""
     page_rect = page.rect
     rotation_matrix = page.rotation_matrix
@@ -89,7 +89,7 @@ def extract_pdf_markers(pdf_path: Path, output: Path) -> dict:
                 size = float(page.rect.width), float(page.rect.height)
                 item["rotation"] = rotation
                 item["size_points"] = [size[0], size[1]]
-                words = _extract_page_words(page, fitz)
+                words = extract_page_words(page, fitz)
                 item["text_fragments"] = len(words)
                 for word in words:
                     kind = word["text"].upper()

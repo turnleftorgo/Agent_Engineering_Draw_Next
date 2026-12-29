@@ -147,6 +147,94 @@ class InspectionProgressTests(unittest.TestCase):
         self.assertEqual(self.progress()['completed'], 1)
         self.assertIsNone(self.progress()['estimated_seconds'])
 
+    def test_page_summaries_track_plan_resume_deletion_manual_and_zero_fai_pages(self):
+        self.store.update_run('run', total_pages=4, current_page=2, status='processing')
+        self.store.prepare_inspection('run', [(2, 'A'), (2, 'B'), (2, 'C'), (4, 'D')])
+        # Simulate resumed Stage 2 reporting only 1 remaining candidate on page 2.
+        self.store.save_stage2_progress('run', {
+            'page_index': 2, 'module_index': 0, 'module_total': 1,
+            'module_bbox_full_image': [0, 0, 100, 100], 'module_width': 100, 'module_height': 100,
+            'page_width': 100, 'page_height': 100,
+            'valid_cluster_count': 3,
+            'valid_clusters': [{'recovery_key': 'A'}, {'recovery_key': 'B'}, {'recovery_key': 'C'}],
+        })
+        self.store.save_stage2_progress('run', {
+            'page_index': 2, 'module_index': 0, 'module_total': 1,
+            'module_bbox_full_image': [0, 0, 100, 100], 'module_width': 100, 'module_height': 100,
+            'page_width': 100, 'page_height': 100,
+            'valid_cluster_count': 1,
+            'valid_clusters': [{'recovery_key': 'C'}],
+        })
+        # Crop A and B on page 2: A finishes extraction, B is still processing, plus 1 manual row.
+        rec_a = self.store.upsert_refined_record('run', {
+            'page_index': 2, 'candidate_key': 'A', 'page_width': 100, 'page_height': 100,
+            'final_bbox_full_image': [0, 0, 10, 10], 'status': 'finished',
+            'refined_crop_path_absolute': str(self.root / 'a.png'),
+            'page_image': str(self.root / 'page2.png'),
+        })
+        rec_b = self.store.upsert_refined_record('run', {
+            'page_index': 2, 'candidate_key': 'B', 'page_width': 100, 'page_height': 100,
+            'final_bbox_full_image': [0, 0, 10, 10], 'status': 'finished',
+            'refined_crop_path_absolute': str(self.root / 'b.png'),
+            'page_image': str(self.root / 'page2.png'),
+        })
+        manual_dir = self.root / 'manual_crops'
+        manual_dir.mkdir(exist_ok=True)
+        manual_id = self.store.create_manual_record('run', {
+            'page_index': 2, 'candidate_key': 'manual_1', 'page_width': 100, 'page_height': 100,
+            'bbox': [0, 0, 10, 10], 'crop_path': manual_dir / 'm1.png',
+            'source_page_path': self.root / 'page2.png',
+        })
+        self.finish(self.queue(rec_a), 'completed')
+        self.queue(rec_b)  # processing, not yet written to table
+        self.finish(self.queue(manual_id), 'completed')
+
+        progress = self.store.get_progress('run')
+        # Stage 2 merge guard keeps full count of 3 despite resumed subset of 1.
+        p2_stage2 = next(p for p in progress['pages'] if p['page_index'] == 2)['stage2_modules']['0']
+        self.assertEqual(p2_stage2['valid_cluster_count'], 3)
+
+        summaries = progress['page_summaries']
+        # Page 1: 0-FAI page already passed (current_page=2 > 1).
+        self.assertEqual(summaries['1'], {'fai_total': 0, 'refined_count': 0, 'failed_count': 0, 'page_completed': True})
+        # Page 2: 3 planned, 1 extracted (B still processing, manual row excluded).
+        self.assertEqual(summaries['2'], {'fai_total': 3, 'refined_count': 1, 'failed_count': 0, 'page_completed': False})
+        # Page 3: 0-FAI page not reached yet.
+        self.assertEqual(summaries['3'], {'fai_total': 0, 'refined_count': 0, 'failed_count': 0, 'page_completed': False})
+        # Page 4: unreached page already shows planned fai_total=1.
+        self.assertEqual(summaries['4'], {'fai_total': 1, 'refined_count': 0, 'failed_count': 0, 'page_completed': False})
+
+        # Delete record B and fail C -> page 2 becomes completed with 1/2 refined and 1 failed.
+        self.store.delete_record('run', rec_b)
+        self.store.update_refinement('run', {
+            'type': 'refinement_finished', 'page_index': 2, 'candidate_key': 'C',
+            'bbox': [0, 0, 10, 10], 'status': 'error',
+        })
+        summaries_after = self.store.get_progress('run')['page_summaries']
+        self.assertEqual(summaries_after['2'], {'fai_total': 2, 'refined_count': 1, 'failed_count': 1, 'page_completed': True})
+
+    def test_page_summaries_legacy_fallback_without_inspection_plan(self):
+        self.store.update_run('run', total_pages=2, current_page=2, status='completed')
+        self.store.save_stage2_progress('run', {
+            'page_index': 2, 'module_index': 0, 'module_total': 1,
+            'module_bbox_full_image': [0, 0, 100, 100], 'module_width': 100, 'module_height': 100,
+            'page_width': 100, 'page_height': 100,
+            'valid_cluster_count': 1,
+            'valid_clusters': [{'recovery_key': 'X'}],
+        })
+        for key in ('X', 'Y'):
+            rec_id = self.store.upsert_refined_record('run', {
+                'page_index': 2, 'candidate_key': key, 'page_width': 100, 'page_height': 100,
+                'final_bbox_full_image': [0, 0, 10, 10], 'status': 'finished',
+                'refined_crop_path_absolute': str(self.root / f'{key}.png'),
+                'page_image': str(self.root / 'page2.png'),
+            })
+            self.finish(self.queue(rec_id), 'completed')
+        summaries = self.store.get_progress('run')['page_summaries']
+        self.assertEqual(summaries['1'], {'fai_total': 0, 'refined_count': 0, 'failed_count': 0, 'page_completed': True})
+        # Never reports fai_total < refined_count even if stage2_modules had shrunken count 1.
+        self.assertEqual(summaries['2'], {'fai_total': 2, 'refined_count': 2, 'failed_count': 0, 'page_completed': True})
+
 
 if __name__ == '__main__':
     unittest.main()

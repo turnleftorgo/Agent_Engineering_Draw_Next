@@ -841,6 +841,21 @@ class ScanStore:
                     index = None
                 db.execute("UPDATE records SET module_index = ? WHERE id = ?", (index, row["id"]))
 
+    def ensure_page_dimensions(
+        self, run_id: str, page_sizes: list[tuple[int, int, int]]
+    ) -> None:
+        if not page_sizes:
+            return
+        with self.connect() as db:
+            db.executemany(
+                """INSERT INTO page_progress(run_id, page_index, page_width, page_height)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(run_id, page_index) DO UPDATE SET
+                       page_width = excluded.page_width,
+                       page_height = excluded.page_height""",
+                ((run_id, int(page_index), int(width), int(height)) for page_index, width, height in page_sizes),
+            )
+
     def save_stage2_progress(self, run_id: str, event: dict[str, Any]) -> None:
         page_index = int(event["page_index"])
         module_index = str(int(event["module_index"]))
@@ -850,6 +865,28 @@ class ScanStore:
                 (run_id, page_index),
             ).fetchone()
             modules = json.loads(row[0]) if row else {}
+            existing = modules.get(module_index)
+            incoming_clusters = list(event.get("valid_clusters", []))
+            incoming_count = int(event.get("valid_cluster_count", 0))
+            if isinstance(existing, dict):
+                merged_clusters: list[dict[str, Any]] = []
+                seen_keys: set[str] = set()
+                for cluster in [*existing.get("valid_clusters", []), *incoming_clusters]:
+                    key = cluster.get("recovery_key") if isinstance(cluster, dict) else None
+                    if key and key in seen_keys:
+                        continue
+                    if key:
+                        seen_keys.add(key)
+                    merged_clusters.append(cluster)
+                valid_clusters = merged_clusters
+                valid_cluster_count = max(
+                    int(existing.get("valid_cluster_count", 0)),
+                    len(merged_clusters),
+                    incoming_count,
+                )
+            else:
+                valid_clusters = incoming_clusters
+                valid_cluster_count = incoming_count
             modules[module_index] = {
                 "module_index": int(event["module_index"]),
                 "module_total": int(event.get("module_total") or 0),
@@ -859,8 +896,8 @@ class ScanStore:
                 "status": event.get("status", "ok"),
                 "tile_failures": event.get("tile_failures", []),
                 "tile_conflicts": event.get("tile_conflicts", []),
-                "valid_cluster_count": int(event.get("valid_cluster_count", 0)),
-                "valid_clusters": event.get("valid_clusters", []),
+                "valid_cluster_count": valid_cluster_count,
+                "valid_clusters": valid_clusters,
                 "page_metadata": event.get("page_metadata"),
                 "visualization_path": event.get("visualization_path"),
             }
@@ -889,6 +926,13 @@ class ScanStore:
             return self._get_progress(db, run_id)
 
     def _get_progress(self, db: sqlite3.Connection, run_id: str) -> dict[str, Any]:
+        run_row = db.execute(
+            "SELECT status, total_pages, current_page FROM runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        run_status = str(run_row["status"]) if run_row else ""
+        total_pages = int(run_row["total_pages"] or 0) if run_row else 0
+        current_page = int(run_row["current_page"] or 0) if run_row else 0
         rows = db.execute(
             "SELECT * FROM page_progress WHERE run_id = ? ORDER BY page_index",
             (run_id,),
@@ -906,6 +950,7 @@ class ScanStore:
             active["bbox"] = json.loads(active["bbox"])
             refinements_by_page.setdefault(active["page_index"], []).append(active)
         pages: list[dict[str, Any]] = []
+        stage2_count_by_page: dict[int, int] = {}
         module_count = 0
         candidate_count = 0
         for raw in rows:
@@ -913,10 +958,12 @@ class ScanStore:
             stage1_modules = json.loads(row["stage1_modules"] or "[]")
             stage2_modules = json.loads(row["stage2_modules"] or "{}")
             module_count += len(stage1_modules)
-            candidate_count += sum(
+            page_stage2_count = sum(
                 int(item.get("valid_cluster_count", 0))
                 for item in stage2_modules.values()
             )
+            stage2_count_by_page[int(row["page_index"])] = page_stage2_count
+            candidate_count += page_stage2_count
             pages.append(
                 {
                     "page_index": row["page_index"],
@@ -928,6 +975,107 @@ class ScanStore:
                     "active_refinements": refinements_by_page.get(row["page_index"], []),
                 }
             )
+
+        has_plan = (
+            db.execute(
+                "SELECT 1 FROM inspection_timing WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            is not None
+        )
+        points_by_page: dict[int, dict[str, int]] = {}
+        if has_plan:
+            for pt_row in db.execute(
+                """SELECT page_index,
+                          COUNT(*) AS total,
+                          COALESCE(SUM(state = 'completed'), 0) AS completed,
+                          COALESCE(SUM(state = 'failed'), 0) AS failed,
+                          COALESCE(SUM(state = 'pending'), 0) AS pending
+                   FROM inspection_points
+                   WHERE run_id = ?
+                   GROUP BY page_index""",
+                (run_id,),
+            ).fetchall():
+                points_by_page[int(pt_row["page_index"])] = {
+                    "total": int(pt_row["total"]),
+                    "completed": int(pt_row["completed"]),
+                    "failed": int(pt_row["failed"]),
+                    "pending": int(pt_row["pending"]),
+                }
+
+        auto_records_by_page: dict[int, dict[str, int]] = {}
+        for rec_row in db.execute(
+            "SELECT page_index, model_crop_path, extraction_status FROM records WHERE run_id = ?",
+            (run_id,),
+        ).fetchall():
+            if _is_manual_crop(rec_row["model_crop_path"]):
+                continue
+            p_idx = int(rec_row["page_index"])
+            stats = auto_records_by_page.setdefault(
+                p_idx, {"total": 0, "extracted": 0, "failed": 0, "pending": 0}
+            )
+            stats["total"] += 1
+            st = rec_row["extraction_status"]
+            if st in {"completed", "needs_review"}:
+                stats["extracted"] += 1
+            elif st == "failed":
+                stats["failed"] += 1
+            elif st in {"not_started", "queued", "processing"}:
+                stats["pending"] += 1
+
+        page_indices = (
+            set(range(1, total_pages + 1))
+            | set(stage2_count_by_page)
+            | set(points_by_page)
+            | set(auto_records_by_page)
+            | set(refinements_by_page)
+        )
+        page_summaries: dict[str, dict[str, Any]] = {}
+        for p_idx in sorted(page_indices):
+            has_active = bool(refinements_by_page.get(p_idx))
+            if has_plan:
+                pts = points_by_page.get(p_idx)
+                page_fai_total = pts["total"] if pts else 0
+                page_refined = pts["completed"] if pts else 0
+                page_failed = pts["failed"] if pts else 0
+                page_pending = pts["pending"] if pts else 0
+                if page_fai_total > 0:
+                    page_completed = page_pending == 0 and not has_active
+                else:
+                    page_completed = not has_active and (
+                        run_status in {"extracting", "completed", "partial_failed"}
+                        or current_page > p_idx
+                    )
+            else:
+                rec_stats = auto_records_by_page.get(
+                    p_idx, {"total": 0, "extracted": 0, "failed": 0, "pending": 0}
+                )
+                s2_count = stage2_count_by_page.get(p_idx, 0)
+                page_fai_total = max(s2_count, rec_stats["total"])
+                page_refined = rec_stats["extracted"]
+                page_failed = rec_stats["failed"]
+                if page_fai_total > 0:
+                    has_unarrived = s2_count > rec_stats["total"]
+                    page_completed = (
+                        not has_active
+                        and not has_unarrived
+                        and rec_stats["pending"] == 0
+                        and (
+                            page_refined + page_failed >= page_fai_total
+                            or run_status in {"completed", "partial_failed"}
+                        )
+                    )
+                else:
+                    page_completed = not has_active and (
+                        run_status in {"extracting", "completed", "partial_failed"}
+                        or current_page > p_idx
+                    )
+            page_summaries[str(p_idx)] = {
+                "fai_total": page_fai_total,
+                "refined_count": page_refined,
+                "failed_count": page_failed,
+                "page_completed": page_completed,
+            }
+
         percent = round(refined_count / candidate_count * 100) if candidate_count else 0
         return {
             "inspection": self._inspection_progress(db, run_id),
@@ -936,6 +1084,7 @@ class ScanStore:
             "refined_count": refined_count,
             "percent": min(100, percent),
             "pages": pages,
+            "page_summaries": page_summaries,
         }
 
     def list_records(self, run_id: str) -> list[dict[str, Any]]:
@@ -1106,6 +1255,81 @@ class ScanStore:
                 f"UPDATE records SET {field} = ?, updated_at = ? WHERE run_id = ?",
                 (value, utc_now(), run_id),
             )
+
+    def pending_page1_metadata_fields(self, run_id: str) -> list[str]:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT status, project, revision, author, drawing_date,
+                          project_user_set, revision_user_set, author_user_set, drawing_date_user_set
+                   FROM runs WHERE id = ?""",
+                (run_id,),
+            ).fetchone()
+        if not row or row["status"] in {"cancelling", "cancelled"}:
+            return []
+        return [
+            field
+            for field in ("project", "revision", "author", "drawing_date")
+            if not int(row[f"{field}_user_set"] or 0) and not (row[field] and str(row[field]).strip())
+        ]
+
+    def needs_page1_metadata(self, run_id: str) -> bool:
+        return bool(self.pending_page1_metadata_fields(run_id))
+
+    def fill_page1_metadata(self, run_id: str, fields: dict[str, str]) -> list[str]:
+        """Fill blank, non-user-locked top-level metadata from Page 1 extraction."""
+        mapping = {
+            "project": "project",
+            "revision": "revision",
+            "author": "author",
+            "date": "drawing_date",
+            "drawing_date": "drawing_date",
+        }
+        normalized: dict[str, str] = {}
+        for raw_key, raw_value in fields.items():
+            db_field = mapping.get(raw_key)
+            if db_field and isinstance(raw_value, str) and raw_value.strip():
+                normalized[db_field] = raw_value.strip()
+        if not normalized:
+            return []
+        now = utc_now()
+        filled: list[str] = []
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run = db.execute(
+                """SELECT status, project, revision, author, drawing_date,
+                          project_user_set, revision_user_set, author_user_set, drawing_date_user_set
+                   FROM runs WHERE id = ?""",
+                (run_id,),
+            ).fetchone()
+            if not run or run["status"] in {"cancelling", "cancelled"}:
+                return []
+            for field, value in normalized.items():
+                lock_field = f"{field}_user_set"
+                if int(run[lock_field] or 0) or (run[field] and str(run[field]).strip()):
+                    continue
+                cursor = db.execute(
+                    f"""UPDATE runs SET {field} = ?, updated_at = ?
+                        WHERE id = ? AND {lock_field} = 0
+                          AND ({field} IS NULL OR TRIM({field}) = '')""",
+                    (value, now, run_id),
+                )
+                if not cursor.rowcount:
+                    continue
+                filled.append(field)
+                rows = db.execute(
+                    f"""SELECT id, user_edited_fields FROM records
+                        WHERE run_id = ? AND ({field} IS NULL OR TRIM({field}) = '')""",
+                    (run_id,),
+                ).fetchall()
+                for rec in rows:
+                    edited = set(json.loads(rec["user_edited_fields"] or "[]"))
+                    if field in edited:
+                        continue
+                    db.execute(
+                        f"UPDATE records SET {field} = ?, updated_at = ? WHERE id = ?",
+                        (value, now, rec["id"]),
+                    )
+        return filled
 
     def consolidate_page1_metadata(
         self, run_id: str, module_total: int

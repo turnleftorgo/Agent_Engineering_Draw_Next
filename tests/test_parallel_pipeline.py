@@ -2,6 +2,7 @@ import json
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -143,6 +144,71 @@ class ParallelPipelineTests(unittest.TestCase):
         self.assertEqual(observations[0][0], 'processing')
         self.assertEqual(stage1.call_count, 1)
         self.assertEqual(self.store.get_run('run')['status'], 'extracting')
+
+    def test_stage1_runs_only_for_page_one_while_recording_all_page_dimensions(self):
+        pdf = self.root / 'test.pdf'
+        pdf.write_bytes(b'%PDF-1.4\n')
+        page1 = self.root / 'page-1.png'
+        page2 = self.root / 'page-2.png'
+        page3 = self.root / 'page-3.png'
+        Image.new('RGB', (400, 300), 'white').save(page1)
+        Image.new('RGB', (500, 350), 'white').save(page2)
+        Image.new('RGB', (600, 420), 'white').save(page3)
+
+        def noop_command(page_path, output, events, page_index, page_total, markers):
+            script = (
+                f'from pathlib import Path; '
+                f'Path({str(output / "pipeline_results.json")!r}).write_text(\'{{"status": "ok"}}\')'
+            )
+            return [sys.executable, '-c', script]
+
+        with patch.object(orchestrator, 'render_pdf', return_value=[page1, page2, page3]), \
+             patch.object(orchestrator, 'prepare_spire_markers', return_value=None), \
+             patch.object(orchestrator, 'submit_stage1', wraps=orchestrator.submit_stage1) as stage1, \
+             patch.object(orchestrator, 'build_pipeline_command', side_effect=noop_command), \
+             patch.object(orchestrator, 'extract_page1_metadata', return_value=[]) as extract, \
+             ThreadPoolExecutor(max_workers=1) as executor, \
+             patch.object(orchestrator, '_STAGE1_EXECUTOR', executor):
+            orchestrator.process_pdf_run(self.store, 'run')
+
+        self.assertEqual(stage1.call_count, 1)
+        # submit_stage1(store, run_id, page_path, output_dir, page_index, ...)
+        self.assertEqual(stage1.call_args.args[4], 1)
+        # No visual detections: the metadata worker must still have both originals.
+        extract.assert_called_once()
+        self.assertEqual(extract.call_args.kwargs, {'pdf_path': pdf, 'page_path': page1})
+        self.assertEqual(extract.call_args.args[2][0]['crop_path'], 'stage1_parallel/fallback.png')
+        progress = self.store.get_progress('run')
+        dims = {page['page_index']: (page['page_width'], page['page_height']) for page in progress['pages']}
+        self.assertEqual(dims, {1: (400, 300), 2: (500, 350), 3: (600, 420)})
+
+    def test_resume_passes_originals_to_metadata_when_cached_modules_lack_revision_table(self):
+        pdf = self.root / 'test.pdf'
+        pdf.write_bytes(b'%PDF-1.4\n')
+        page = self.root / 'pages' / 'page-1.png'
+        page.parent.mkdir()
+        Image.new('RGB', (1000, 800), 'white').save(page)
+        output = self.root / 'pipeline' / 'page_0001'
+        output.mkdir(parents=True)
+        (output / 'pipeline_results.json').write_text('{"status":"ok"}')
+        (self.root / 'spire_markers.json').write_text('{"schema_version":2,"pages":[]}')
+        modules = [{'description': '标题栏', 'crop_path': 'stage1_parallel/crop1/title.png'}]
+        self.store.save_stage1_progress('run', {**self.module_event, 'modules': modules})
+        self.store.fill_page1_metadata('run', {'project': 'Window', 'revision': '01'})
+        self.store.update_run('run', status='interrupted', total_pages=1)
+        self.assertTrue(self.store.resume_run('run'))
+
+        with patch.object(orchestrator, 'submit_stage1') as stage1, \
+             patch.object(orchestrator.subprocess, 'Popen', side_effect=AssertionError('unexpected rerun')) as popen, \
+             patch.object(orchestrator, 'extract_page1_metadata', return_value=[]) as extract, \
+             ThreadPoolExecutor(max_workers=1) as executor, \
+             patch.object(orchestrator, '_STAGE1_EXECUTOR', executor):
+            orchestrator.process_pdf_run(self.store, 'run')
+
+        stage1.assert_not_called()
+        popen.assert_not_called()
+        extract.assert_called_once_with(self.store, 'run', modules, output, pdf_path=pdf, page_path=page)
+        self.assertEqual(orchestrator.stage1_pending('run'), 0)
 
 
 if __name__ == '__main__':
