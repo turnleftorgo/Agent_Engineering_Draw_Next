@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -533,7 +534,11 @@ def recover_crop_candidate(
     detail_dir.mkdir(parents=True, exist_ok=True)
     refined_dir.mkdir(parents=True, exist_ok=True)
     current = candidate.initial_box.clamp(full_image.width, full_image.height)
-    full_image.crop(tuple(current.to_list())).save(detail_dir / "initial_crop.png")
+    initial_crop = full_image.crop(tuple(current.to_list()))
+    try:
+        initial_crop.save(detail_dir / "initial_crop.png")
+    finally:
+        initial_crop.close()
     rounds: list[dict[str, Any]] = []
     status = "max_rounds_exhausted"
 
@@ -548,25 +553,28 @@ def recover_crop_candidate(
             max_image_edge,
             candidate.marker_box,
         )
-        observation.save(round_dir / "observation.png")
-        if on_progress and round_number == 1:
-            # Only mark this crop as active when its worker is about to send
-            # it to the recovery model; queued candidates stay invisible.
-            on_progress({
-                "type": "refinement_started",
-                "round": 0,
-                "bbox": current.to_list(),
-            })
-        decision = request_recovery_decision(
-            client,
-            model,
-            observation,
-            round_number=round_number,
-            fai_number=candidate.fai_number,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            step_norm=step_norm,
-        )
+        try:
+            observation.save(round_dir / "observation.png")
+            if on_progress and round_number == 1:
+                # Only mark this crop as active when its worker is about to send
+                # it to the recovery model; queued candidates stay invisible.
+                on_progress({
+                    "type": "refinement_started",
+                    "round": 0,
+                    "bbox": current.to_list(),
+                })
+            decision = request_recovery_decision(
+                client,
+                model,
+                observation,
+                round_number=round_number,
+                fai_number=candidate.fai_number,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                step_norm=step_norm,
+            )
+        finally:
+            observation.close()
         (round_dir / "decision_raw.txt").write_text(
             decision.raw_response, encoding="utf-8"
         )
@@ -633,7 +641,11 @@ def recover_crop_candidate(
             break
 
     refined_path = refined_dir / candidate.source_crop_path.name
-    build_refined_crop(full_image, current, candidate.marker_box).save(refined_path)
+    refined_image = build_refined_crop(full_image, current, candidate.marker_box)
+    try:
+        refined_image.save(refined_path)
+    finally:
+        refined_image.close()
     result = {
         "status": status,
         "valid": status == "finished",
@@ -729,7 +741,14 @@ def call_vision_once(
 
 
 def save_jpeg(image: Image.Image, path: Path) -> None:
-    image.convert("RGB").save(path, format="JPEG", quality=95, subsampling=0)
+    if image.mode == "RGB":
+        image.save(path, format="JPEG", quality=95, subsampling=0)
+        return
+    rgb = image.convert("RGB")
+    try:
+        rgb.save(path, format="JPEG", quality=95, subsampling=0)
+    finally:
+        rgb.close()
 
 
 def stage1_detect_modules(
@@ -799,14 +818,21 @@ def stage1_detect_modules(
     for index, module in enumerate(modules, start=1):
         x1, y1, x2, y2 = module.bbox_pixels
         crop_path = crop1_dir / f"module_{index:03d}.png"
-        image.crop((x1, y1, x2, y2)).save(crop_path)
+        crop_image = image.crop((x1, y1, x2, y2))
+        try:
+            crop_image.save(crop_path)
+        finally:
+            crop_image.close()
         crop_paths.append(crop_path)
         item = asdict(module)
         item["crop_path"] = str(crop_path.relative_to(output_dir))
         serialized.append(item)
 
     overview = module_detector.draw_detections(image, modules)
-    save_jpeg(overview, output_dir / "visualization.jpg")
+    try:
+        save_jpeg(overview, output_dir / "visualization.jpg")
+    finally:
+        overview.close()
     result = {
         "status": "ok" if not invalid else "partial_schema_error",
         "elapsed_seconds": round(elapsed, 3),
@@ -846,6 +872,7 @@ def stage2_generate_module_seeds(
     module_bbox: list[int], module_index: int, page_index: int, output_dir: Path,
     seeds: list[dict], marker_hints: list[dict],
     on_crop: Callable[[RecoveryCandidate], None] | None = None,
+    source_full_image_path: Path | None = None,
 ) -> dict[str, Any]:
     """Save deterministic page-sized seed crops and submit recovery, without a model."""
     started = time.perf_counter()
@@ -856,10 +883,24 @@ def stage2_generate_module_seeds(
     detail_dir.mkdir(parents=True, exist_ok=True)
     crop_dir.mkdir(parents=True, exist_ok=True)
     visualization_path.parent.mkdir(parents=True, exist_ok=True)
-    module_image.save(detail_dir / "module_original.png")
+    original_copy = detail_dir / "module_original.png"
+    if (
+        module_image is full_image
+        and source_full_image_path is not None
+        and source_full_image_path.suffix.lower() == ".png"
+        and source_full_image_path.is_file()
+    ):
+        shutil.copyfile(source_full_image_path, original_copy)
+    else:
+        module_image.save(original_copy)
     marked = draw_marker_hints(module_image, marker_hints)
-    marked.save(detail_dir / "spire_marked.png")
-    save_jpeg(marked, visualization_path)
+    try:
+        marked.save(detail_dir / "spire_marked.png")
+        save_jpeg(marked, visualization_path)
+    finally:
+        # Release the full-page marked copy before Stage 3 allocates observation images.
+        marked.close()
+    del marked
     write_json(detail_dir / "spire_markers.json", {"markers": marker_hints})
     serialized = []
     for index, seed in enumerate(seeds, 1):
@@ -867,7 +908,11 @@ def stage2_generate_module_seeds(
         key = f"page_{page_index:04d}_FAI_{fai.safe_name(seed['fai_number'])}_{marker_id}"
         path = crop_dir / f"{key}.png"
         initial = CropBox(*seed["initial_bbox_full_image"]).clamp(*full_image.size)
-        full_image.crop(tuple(initial.to_list())).save(path)
+        seed_crop = full_image.crop(tuple(initial.to_list()))
+        try:
+            seed_crop.save(path)
+        finally:
+            seed_crop.close()
         marker = CropBox(*(round(v) for v in seed["marker_bbox_full_image"])).clamp(*full_image.size)
         # The seed may extend outside its owner module; full-page coordinates are authoritative.
         local_box = [max(0, initial.x1 - module_bbox[0]), max(0, initial.y1 - module_bbox[1]),
@@ -904,8 +949,15 @@ def run(args: argparse.Namespace) -> int:
     events_lock = threading.Lock()
 
     module_detector = load_module_detector()
-    with Image.open(image_path) as loaded:
-        large_image = loaded.convert("RGB")
+    loaded = Image.open(image_path)
+    if loaded.mode == "RGB":
+        loaded.load()
+        large_image = loaded
+    else:
+        try:
+            large_image = loaded.convert("RGB")
+        finally:
+            loaded.close()
     page_hints = load_page_markers(
         Path(args.spire_markers) if args.spire_markers else None, args.page_index, large_image.size
     )
@@ -963,10 +1015,17 @@ def run(args: argparse.Namespace) -> int:
             fallback = module_detector.Detection(id=index, description="未分区",
                 bbox_normalized=[0, 0, 1000, 1000], bbox_pixels=[0, 0, large_image.width, large_image.height])
             crop_path = output_dir / "crop1" / f"module_{index:03d}.png"
-            large_image.save(crop_path)
+            if image_path.suffix.lower() == ".png":
+                shutil.copyfile(image_path, crop_path)
+            else:
+                large_image.save(crop_path)
             stage1_result["valid_modules"].append({**asdict(fallback), "crop_path": str(crop_path.relative_to(output_dir))})
             modules.append(fallback)
-            save_jpeg(module_detector.draw_detections(large_image, modules), output_dir / "visualization.jpg")
+            overview = module_detector.draw_detections(large_image, modules)
+            try:
+                save_jpeg(overview, output_dir / "visualization.jpg")
+            finally:
+                overview.close()
         append_jsonl(events_file, {"type": "stage1_complete", "page_index": args.page_index,
             "page_total": args.page_total, "output_dir": str(output_dir), "page_image": str(image_path),
             "page_width": large_image.width, "page_height": large_image.height,
@@ -1002,7 +1061,10 @@ def run(args: argparse.Namespace) -> int:
             bbox_normalized=[0, 0, 1000, 1000], bbox_pixels=[0, 0, large_image.width, large_image.height])
         crop_path = output_dir / "crop1" / "page.png"
         crop_path.parent.mkdir(parents=True, exist_ok=True)
-        large_image.save(crop_path)
+        if image_path.suffix.lower() == ".png":
+            shutil.copyfile(image_path, crop_path)
+        else:
+            large_image.save(crop_path)
         modules, module_paths = [module], [crop_path]
         stage1_result = {"status": "ok", "valid_modules": []}
     else:
@@ -1148,15 +1210,34 @@ def run(args: argparse.Namespace) -> int:
                 },
                 lock=events_lock,
             )
-            with Image.open(module_path) as loaded:
-                module_image = loaded.convert("RGB")
-            module_result = stage2_generate_module_seeds(
-                full_image=large_image, module_image=module_image, module_path=module_path,
-                module_bbox=module.bbox_pixels, module_index=index, page_index=args.page_index,
-                output_dir=output_dir, seeds=seed_groups[1] if args.seeds_only else seed_groups[index],
-                marker_hints=markers_in_region(page_hints["markers"], module.bbox_pixels),
-                on_crop=submit_recovery,
-            )
+            if args.seeds_only and module.bbox_pixels == [0, 0, large_image.width, large_image.height]:
+                # Reuse the already-decoded full-page RGB image instead of decoding a second copy.
+                module_image = large_image
+                owns_module_image = False
+            else:
+                loaded_module = Image.open(module_path)
+                if loaded_module.mode == "RGB":
+                    loaded_module.load()
+                    module_image = loaded_module
+                else:
+                    try:
+                        module_image = loaded_module.convert("RGB")
+                    finally:
+                        loaded_module.close()
+                owns_module_image = True
+            try:
+                module_width, module_height = module_image.size
+                module_result = stage2_generate_module_seeds(
+                    full_image=large_image, module_image=module_image, module_path=module_path,
+                    module_bbox=module.bbox_pixels, module_index=index, page_index=args.page_index,
+                    output_dir=output_dir, seeds=seed_groups[1] if args.seeds_only else seed_groups[index],
+                    marker_hints=markers_in_region(page_hints["markers"], module.bbox_pixels),
+                    on_crop=submit_recovery,
+                    source_full_image_path=image_path,
+                )
+            finally:
+                if owns_module_image:
+                    module_image.close()
             stage2_results.append(module_result)
             module_visualization = module_result.get("visualization_path")
             append_jsonl(
@@ -1172,8 +1253,8 @@ def run(args: argparse.Namespace) -> int:
                     "module_index": index,
                     "module_total": total,
                     "module_bbox_full_image": list(module.bbox_pixels),
-                    "module_width": module_image.width,
-                    "module_height": module_image.height,
+                    "module_width": module_width,
+                    "module_height": module_height,
                     "status": module_result.get("status", "error"),
                     "tile_failures": module_result.get("tile_failures", []),
                     "tile_conflicts": module_result.get("tile_conflicts", []),

@@ -32,13 +32,16 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.utils.units import pixels_to_EMU, points_to_pixels
 
-from .orchestrator import run_log, stage1_pending
+from .orchestrator import run_log, stage1_pending, wait_for_stage1
 from .extraction import (
     cancel_queued_extractions,
     cancel_record_extraction,
+    extraction_pending,
     page1_metadata_extracting_fields,
     queue_record_extraction,
+    wait_for_extractions,
 )
+from .model_settings import CONCURRENCY
 from .store import CropHistoryError, ScanStore
 from .logging_config import logger, request_id_context
 from .metrics import HTTP_DURATION, HTTP_REQUESTS
@@ -149,11 +152,48 @@ def public_record(record: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def _configured_capacity() -> int:
+    return int(getattr(TASK_QUEUE, "max_concurrent_runs", CONCURRENCY.max_concurrent_runs))
+
+
+def _notify_queue_new_work() -> None:
+    TASK_QUEUE.wakeup.set()
+    prescan_wakeup = getattr(TASK_QUEUE, "prescan_wakeup", None)
+    if prescan_wakeup is not None:
+        prescan_wakeup.set()
+
+
+def _schedule_orphan_deletion_cleanup(run_id: str, resolved_run_dir: Path) -> None:
+    """Finish deleting a non-slot run once its in-flight extraction/Stage 1 work exits."""
+    def cleanup() -> None:
+        wait_for_stage1(run_id, timeout=60.0)
+        wait_for_extractions(run_id, timeout=60.0)
+        deleted = STORE.finalize_requested_deletion(run_id)
+        if deleted:
+            target = Path(deleted).resolve()
+            if target.parent == RUNS_DIR.resolve():
+                shutil.rmtree(target, ignore_errors=True)
+
+    threading.Thread(target=cleanup, name=f"delete-run-{run_id[:8]}", daemon=True).start()
+
+
 @app.get("/api/health")
-def health() -> dict[str, str]:
+def health() -> dict[str, Any]:
     if not TASK_QUEUE.thread or not TASK_QUEUE.thread.is_alive() or TASK_QUEUE.stopping.is_set():
         raise HTTPException(status_code=503, detail="PDF 调度器不可用")
-    return {"status": "ok", "backend_instance_id": BACKEND_INSTANCE_ID}
+    capacity = _configured_capacity()
+    active_fn = getattr(TASK_QUEUE, "active_run_count", None)
+    active = int(active_fn()) if callable(active_fn) else STORE.active_run_count()
+    queued = STORE.queued_run_count()
+    return {
+        "status": "ok",
+        "backend_instance_id": BACKEND_INSTANCE_ID,
+        "max_concurrent_runs": capacity,
+        "active_runs": active,
+        "available_slots": max(0, capacity - active),
+        "queued_runs": queued,
+        "model_concurrency_limit": capacity * 3,
+    }
 
 
 @app.post("/api/runs")
@@ -192,7 +232,7 @@ def create_run(pdf: UploadFile = File(...)) -> dict[str, Any]:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
     logger.info("PDF accepted", extra={"event": "pdf_accepted", "run_id": run_id})
-    TASK_QUEUE.wakeup.set()
+    _notify_queue_new_work()
     run_log(run_id, f"frontend uploaded PDF: {pdf.filename}", component="API")
     return {
         "run_id": run_id,
@@ -207,7 +247,7 @@ def resume_run(run_id: str) -> dict[str, str]:
     run = STORE.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
-    if stage1_pending(run_id):
+    if stage1_pending(run_id) or extraction_pending(run_id) or STORE.is_attempt_active(run_id):
         raise HTTPException(status_code=409, detail="上一轮页面处理仍在结束，请稍后重试")
     if not Path(run['pdf_path']).is_file():
         raise HTTPException(status_code=404, detail="原 PDF 文件不存在，无法继续")
@@ -216,22 +256,32 @@ def resume_run(run_id: str) -> dict[str, str]:
     cancel_queued_extractions(run_id)
     if not STORE.resume_run(run_id):
         raise HTTPException(status_code=409, detail="当前任务状态无法继续")
-    TASK_QUEUE.wakeup.set()
+    _notify_queue_new_work()
     return {"status": "queued"}
 
 
 @app.get("/api/runs/{run_id}")
 def get_run(run_id: str) -> dict[str, Any]:
-    run = STORE.get_run_snapshot(run_id)
+    capacity = _configured_capacity()
+    run = STORE.get_run_snapshot(run_id, max_concurrent_runs=capacity)
     if not run:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
-    run["queue_position"] = STORE.queue_ahead(run_id) if run["status"] == "queued" else None
+    queue_wait = run.get("queue_wait")
+    if run["status"] == "queued":
+        run["queue_position"] = queue_wait["ahead_total"] if queue_wait is not None else STORE.queue_ahead(run_id)
+    else:
+        run["queue_position"] = None
     run.pop("pdf_path", None)
     run.pop("run_dir", None)
     run.pop("browser_id", None)  # Existing databases may retain the retired column.
     run["records"] = [public_record(item) for item in run["records"]]
     progress = run["progress"]
-    progress["stage1_pending"] = stage1_pending(run_id)
+    pending_auto = int(progress.pop("pending_auto_extractions", 0))
+    pending_stage1 = stage1_pending(run_id)
+    progress["stage1_pending"] = pending_stage1
+    progress["finalizing_metadata"] = bool(
+        run["status"] == "extracting" and pending_stage1 > 0 and pending_auto == 0
+    )
     progress["metadata_extracting_fields"] = (
         []
         if run["status"] in {"cancelling", "cancelled"}
@@ -261,7 +311,7 @@ def cancel_run(run_id: str) -> dict[str, str]:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
     if status in {"cancelling", "cancelled"}:
         cancel_queued_extractions(run_id)
-        TASK_QUEUE.wakeup.set()
+        _notify_queue_new_work()
     return {"status": status}
 
 
@@ -273,10 +323,20 @@ def delete_run(run_id: str) -> dict[str, str]:
     resolved_run_dir = Path(existing_run["run_dir"]).resolve()
     if resolved_run_dir.parent != RUNS_DIR.resolve():
         raise HTTPException(status_code=400, detail="扫描缓存路径无效")
-    run_dir, deferred = STORE.request_run_deletion(run_id)
+    background_busy = bool(
+        stage1_pending(run_id) > 0
+        or extraction_pending(run_id)
+        or STORE.is_attempt_active(run_id)
+    )
+    run_dir, deferred = STORE.request_run_deletion(run_id, defer=background_busy)
     if run_dir is None:
         return {"status": "not_found"}
-    if not deferred:
+    if deferred:
+        cancel_queued_extractions(run_id)
+        _notify_queue_new_work()
+        if not STORE.is_attempt_active(run_id):
+            _schedule_orphan_deletion_cleanup(run_id, resolved_run_dir)
+    else:
         shutil.rmtree(resolved_run_dir, ignore_errors=True)
     return {"status": "scheduled" if deferred else "deleted"}
 
@@ -840,9 +900,9 @@ def update_crop(run_id: str, record_id: str, request: CropUpdate) -> dict[str, A
                 )
         crop.save(crop_path)
     crop_sha256 = hashlib.sha256(crop_path.read_bytes()).hexdigest()
-    STORE.save_user_crop(record_id, final_bbox, crop_path, crop_sha256=crop_sha256)
-    cancel_record_extraction(record_id)
-    queued = _queue_extraction_safely(run_id, record_id, priority=True)
+    new_version = STORE.save_user_crop(record_id, final_bbox, crop_path, crop_sha256=crop_sha256)
+    cancel_record_extraction(record_id, before_version=new_version)
+    queued = _queue_extraction_safely(run_id, record_id, priority=True, expected_version=new_version)
     updated = STORE.get_record(run_id, record_id)
     run_log(
         run_id,
@@ -867,7 +927,11 @@ def select_crop_history(
         )
     except CropHistoryError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    cancelled = cancel_record_extraction(record_id) if interrupted_active else 0
+    cancelled = (
+        cancel_record_extraction(record_id, before_version=int(updated["crop_version"]))
+        if interrupted_active
+        else 0
+    )
     run_log(
         run_id,
         f"frontend switched crop history: record={record_id}, index={request.index}, cancelled_queued={cancelled}",
@@ -877,10 +941,14 @@ def select_crop_history(
 
 
 def _queue_extraction_safely(
-    run_id: str, record_id: str, *, priority: bool = False, retry_version: int | None = None,
+    run_id: str, record_id: str, *, priority: bool = False,
+    retry_version: int | None = None, expected_version: int | None = None,
 ) -> bool:
     try:
-        return queue_record_extraction(STORE, run_id, record_id, priority=priority, retry_version=retry_version)
+        return queue_record_extraction(
+            STORE, run_id, record_id,
+            priority=priority, retry_version=retry_version, expected_version=expected_version,
+        )
     except Exception as exc:
         record = STORE.get_record(run_id, record_id)
         if record:

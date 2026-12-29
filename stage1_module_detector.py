@@ -179,7 +179,7 @@ def validate_detections(
 def draw_detections(image: Image.Image, detections: list[Detection]) -> Image.Image:
     """Draw only validated boxes; never modify or merge their geometry."""
 
-    canvas = image.convert("RGB").copy()
+    canvas = image.copy() if image.mode == "RGB" else image.convert("RGB")
     draw = ImageDraw.Draw(canvas)
     line_width = max(2, round(max(canvas.size) / 700))
     palette = [

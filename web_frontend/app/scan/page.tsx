@@ -17,6 +17,12 @@ import {
 import { requireOk, UiError, uiErrorMessage } from './ui-errors';
 import { MANUAL_STATUS_LABELS, mergeRecordUpdate, MIN_MANUAL_EDGE, newManualKey, validManualBox } from './manual-audit';
 import {
+  formatQueueWaitSummary,
+  formatWaitDuration,
+  getRunStatusLabel,
+  type QueueWaitInfo,
+} from './queue-wait';
+import {
   computeContainedFitSize,
   computePointAnchorScroll,
   computeViewportCenterAnchorScroll,
@@ -96,6 +102,7 @@ type ScanProgress = {
     sample_size: 0 | 1 | 10;
   } | null;
   stage1_pending?: number;
+  finalizing_metadata?: boolean;
   metadata_extracting_fields?: ('project' | 'revision' | 'author' | 'drawing_date')[];
   stage1_module_count: number;
   candidate_count: number;
@@ -110,6 +117,7 @@ type ScanRun = {
   pdf_name: string;
   status: 'queued' | 'rendering' | 'processing' | 'extracting' | 'completed' | 'partial_failed' | 'failed' | 'interrupted' | 'cancelling' | 'cancelled';
   queue_position?: number | null;
+  queue_wait?: QueueWaitInfo | null;
   project?: string | null;
   revision?: string | null;
   author?: string | null;
@@ -180,15 +188,7 @@ const RUN_STATUS_LABELS: Record<ScanRun['status'], string> = {
 };
 
 function formatRemainingTime(seconds: number) {
-  const rounded = Math.max(1, Math.round(seconds));
-  if (rounded >= 3600) {
-    const minutes = Math.round(rounded / 60);
-    const hours = Math.floor(minutes / 60);
-    return minutes % 60 ? `${hours} 小時 ${minutes % 60} 分鐘` : `${hours} 小時`;
-  }
-  if (rounded < 60) return `${rounded} 秒`;
-  const minutes = Math.floor(rounded / 60);
-  return rounded % 60 ? `${minutes} 分鐘 ${rounded % 60} 秒` : `${minutes} 分鐘`;
+  return formatWaitDuration(seconds);
 }
 
 function InspectionProgress({ run }: { run: ScanRun }) {
@@ -1336,12 +1336,33 @@ export default function ScanPage() {
     let cancelled = false;
     const parsePointer = (): ActiveRunPointer | null => {
       try {
-        const value = JSON.parse(window.localStorage.getItem(ACTIVE_RUN_STORAGE_KEY) ?? 'null') as ActiveRunPointer | null;
-        return value?.run_id && value.backend_instance_id ? value : null;
+        const queryRunId = new URLSearchParams(window.location.search).get('run_id')?.trim();
+        if (queryRunId) {
+          return { run_id: queryRunId, backend_instance_id: '' };
+        }
       } catch {
-        window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
-        return null;
+        // Ignore malformed URL search params.
       }
+      for (const storage of [window.sessionStorage, window.localStorage]) {
+        try {
+          const value = JSON.parse(storage.getItem(ACTIVE_RUN_STORAGE_KEY) ?? 'null') as ActiveRunPointer | null;
+          if (value?.run_id) {
+            return { run_id: value.run_id, backend_instance_id: value.backend_instance_id ?? '' };
+          }
+        } catch {
+          storage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+        }
+      }
+      return null;
+    };
+    const persistPointer = (value: ActiveRunPointer) => {
+      const encoded = JSON.stringify(value);
+      window.sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, encoded);
+      window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, encoded);
+    };
+    const clearPointer = () => {
+      window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+      window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
     };
     const pointer = parsePointer();
     activeRunIdRef.current = pointer?.run_id ?? null;
@@ -1359,9 +1380,9 @@ export default function ScanPage() {
             return;
           }
           if (pointer.backend_instance_id !== health.backend_instance_id) {
-            window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify({
+            persistPointer({
               ...pointer, backend_instance_id: health.backend_instance_id,
-            }));
+            });
           }
           try {
             await refreshRun(pointer.run_id);
@@ -1370,7 +1391,7 @@ export default function ScanPage() {
           } catch (restoreError) {
             const status = restoreError instanceof UiError ? restoreError.status : undefined;
             if (status === 404 || status === 410) {
-              window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+              clearPointer();
               activeRunIdRef.current = null;
               setRun(null);
               setSelectedId(null);
@@ -1410,6 +1431,7 @@ export default function ScanPage() {
         if (activeRunIdRef.current !== run.id) return;
         const status = pollError instanceof UiError ? pollError.status : undefined;
         if (status === 404 || status === 410) {
+          window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
           window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
           activeRunIdRef.current = null;
           setRun(null);
@@ -1457,7 +1479,9 @@ export default function ScanPage() {
       }
       setManualDrawMode(false);
       activeRunIdRef.current = created.run_id;
-      window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify(pointer));
+      const encodedPointer = JSON.stringify(pointer);
+      window.sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, encodedPointer);
+      window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, encodedPointer);
       setViewPage(1);
       setRun(null);
       setIsRestoring(false);
@@ -2050,6 +2074,12 @@ export default function ScanPage() {
     metadataAiFilling('revision', documentRecord?.revision) ||
     metadataAiFilling('author', documentRecord?.author) ||
     metadataAiFilling('drawing_date', documentRecord?.drawing_date);
+  const queueSummary = run?.status === 'queued'
+    ? formatQueueWaitSummary(run.queue_wait, run.queue_position)
+    : null;
+  const runStatusLabel = run
+    ? getRunStatusLabel(run.status, RUN_STATUS_LABELS, run.progress.finalizing_metadata)
+    : '';
 
   return (
     <main className="scan-page">
@@ -2063,10 +2093,21 @@ export default function ScanPage() {
             <span className={`status-dot status-${run?.status ?? 'idle'}`} />
             {isRestoring ? <strong>正在恢復任務…</strong> : run ? (
               <>
-                <strong>{RUN_STATUS_LABELS[run.status]}</strong>
-                {run.status === 'queued' && run.queue_position != null
-                  ? <span>{run.queue_position > 0 ? `前面還有 ${run.queue_position} 個任務` : '即將開始處理'}</span>
-                  : <span>第 {run.current_page || 0}/{run.total_pages || '—'} 頁</span>}
+                <strong>{runStatusLabel}</strong>
+                {run.status === 'queued' && queueSummary ? (
+                  <>
+                    {queueSummary.waitText && (
+                      <span className="queue-eta-badge">
+                        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+                          <circle cx="10" cy="10" r="8" />
+                          <path d="M10 5.5V10L13 12" />
+                        </svg>
+                        {queueSummary.waitText}
+                      </span>
+                    )}
+                    <span className="queue-position-text">{queueSummary.positionText}</span>
+                  </>
+                ) : <span>第 {run.current_page || 0}/{run.total_pages || '—'} 頁</span>}
                 <span className="progress-file" title={run.pdf_name}>{run.pdf_name}</span>
               </>
             ) : <span>等待 PDF</span>}
@@ -2228,8 +2269,13 @@ export default function ScanPage() {
             <div className="viewer-message"><span className="loader-ring" /><strong>正在檢查後端並恢復掃描任務</strong></div>
           ) : !run ? (
             <button className="pdf-dropzone" type="button" onClick={() => inputRef.current?.click()}><span className="dropzone-symbol">＋</span><strong>拖曳 PDF 到這裡</strong><small>或從本機選擇工程圖紙</small></button>
-          ) : run.status === 'queued' ? (
-            <div className="viewer-message"><span className="loader-ring" /><strong>正在排隊</strong><span>{run.queue_position != null ? (run.queue_position > 0 ? `前面還有 ${run.queue_position} 個任務` : '輪到此任務時會自動開始處理') : '任務開始後會顯示 PDF 頁面'}</span></div>
+          ) : run.status === 'queued' && queueSummary ? (
+            <div className="viewer-message viewer-queue-message">
+              <span className="loader-ring" />
+              <strong>正在排隊</strong>
+              <span>{queueSummary.positionText}</span>
+              {queueSummary.waitText && <span className="viewer-queue-eta">{queueSummary.waitText}</span>}
+            </div>
           ) : (run.status === 'rendering' || run.status === 'processing') && !run.total_pages ? (
             <div className="viewer-message"><span className="loader-ring" /><strong>正在準備 PDF 頁面</strong><span>頁面產生後會自動顯示</span></div>
           ) : (

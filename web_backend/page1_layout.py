@@ -1,14 +1,24 @@
 """Locate drawing metadata in displayed PDF coordinates and crop the original page PNG."""
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
+import signal
+import subprocess
+import sys
+import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from PIL import Image
 
 from spire_fai_markers import extract_page_words
+
+PIPELINE_STOPPING = threading.Event()
+_REVISION = "metadata_revision.png"
+_TITLE = "metadata_title.png"
 
 if TYPE_CHECKING:
     import fitz
@@ -126,7 +136,7 @@ def _title_bounds(words: Words) -> Bounds | None:
     return None
 
 
-def crop_page1_metadata(
+def _crop_in_child(
     pdf_path: Path, page_path: Path, output_dir: Path,
 ) -> tuple[Path | None, Path | None]:
     """Return only fresh, positively located crops. Never reuse stale PNGs on resume."""
@@ -152,7 +162,80 @@ def crop_page1_metadata(
             box = (max(0, math.floor(x0 * sx)), max(0, math.floor(y0 * sy)),
                    min(image.width, math.ceil(x1 * sx)), min(image.height, math.ceil(y1 * sy)))
             path = output_dir / name
-            image.crop(box).save(path)
+            crop = image.crop(box)
+            try:
+                crop.save(path)
+            finally:
+                crop.close()
             return path
 
-        return save(revision, "metadata_revision.png"), save(title, "metadata_title.png")
+        return save(revision, _REVISION), save(title, _TITLE)
+
+
+def _terminate_child(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
+def crop_page1_metadata(
+    pdf_path: Path, page_path: Path, output_dir: Path,
+    *, cancelled: Callable[[], bool] | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Isolate PyMuPDF execution in a cancellable child process."""
+    if PIPELINE_STOPPING.is_set() or (cancelled and cancelled()):
+        return None, None
+    command = [
+        sys.executable, "-m", "web_backend.page1_layout",
+        str(pdf_path.resolve()), str(page_path.resolve()), str(output_dir.resolve()),
+    ]
+    child = subprocess.Popen(
+        command,
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        while True:
+            try:
+                stdout, stderr = child.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                if PIPELINE_STOPPING.is_set() or (cancelled and cancelled()):
+                    return None, None
+        if PIPELINE_STOPPING.is_set() or (cancelled and cancelled()):
+            return None, None
+        if child.returncode:
+            raise RuntimeError(f"Page 1 crop failed ({child.returncode}): {stderr[-500:]}")
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        if not lines:
+            return None, None
+        revision, title = json.loads(lines[-1])
+        return (
+            output_dir / _REVISION if revision else None,
+            output_dir / _TITLE if title else None,
+        )
+    finally:
+        _terminate_child(child)
+        if child.stdout:
+            child.stdout.close()
+        if child.stderr:
+            child.stderr.close()
+
+
+if __name__ == "__main__":
+    paths = _crop_in_child(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
+    print(json.dumps([bool(path) for path in paths]))

@@ -164,24 +164,25 @@ class SeedPipelineTests(unittest.TestCase):
             self.assertEqual(len(store.list_records('r')), 3)
 
     def test_scheduler_preserves_page_warning_after_extraction(self):
+        import time
         from web_backend import task_queue
         store = ScanStore(self.root / 'db.sqlite', 'test')
         store.create_run('r', 'a.pdf', self.root / 'a.pdf', self.root)
-        queue = task_queue.TaskQueue(store, self.root, lambda *args: None)
-        original_update = store.update_run
+        queue = task_queue.TaskQueue(store, self.root, lambda *args: None, max_concurrent_runs=1)
 
-        def update(run_id, **changes):
-            result = original_update(run_id, **changes)
-            if changes.get('status') in {'completed', 'partial_failed'}:
-                queue.stopping.set()
-            return result
-
-        def process(*args):
+        def process(*args, **kwargs):
             store.update_run('r', status='extracting', error='第 1 页：目标范围未确认完整')
 
-        with patch.object(task_queue, 'process_pdf_run', side_effect=process), \
-             patch.object(store, 'update_run', side_effect=update):
-            queue._run()
+        with patch.object(task_queue, 'process_pdf_run', side_effect=process):
+            queue.start()
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if store.get_run('r')['status'] in {'completed', 'partial_failed', 'failed'}:
+                        break
+                    time.sleep(0.02)
+            finally:
+                queue.stop()
         self.assertEqual(store.get_run('r')['status'], 'partial_failed')
         self.assertIn('目标范围', store.get_run('r')['error'])
 

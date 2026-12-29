@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -110,10 +112,56 @@ def extract_pdf_markers(pdf_path: Path, output: Path) -> dict:
               "source_pdf": str(pdf_path.resolve()),
               "coordinate_system": "PyMuPDF displayed CropBox top-left, points", "pages": pages}
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_suffix(".tmp")
-    temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(output)
+    temporary = output.with_name(f".{output.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(output)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
     return result
+
+
+def count_estimated_fai_points(markers_path: Path, *, dpi: float = 180.0) -> tuple[int, int] | None:
+    """Count valid automatic FAI candidates from cached text-layer markers without rendering PNGs.
+
+    Returns ``(estimated_points, page_count)`` when at least one page has readable text
+    (including valid zero-FAI drawings), or ``None`` when the marker file is unreadable
+    or contains no readable pages.
+    """
+    if not markers_path.is_file():
+        return None
+    try:
+        data = json.loads(markers_path.read_text(encoding="utf-8"))
+        pages = data.get("pages")
+        if not isinstance(pages, list) or not pages:
+            return None
+        scale = max(1.0, float(dpi)) / 72.0
+        total_points = 0
+        has_readable_page = False
+        for page in pages:
+            page_index = int(page["page_index"])
+            status = page.get("status")
+            if status in {"no_text", "error"}:
+                continue
+            if status != "ok":
+                return None
+            size_points = page.get("size_points")
+            if not isinstance(size_points, list) or len(size_points) != 2:
+                return None
+            width_px = max(1, round(float(size_points[0]) * scale))
+            height_px = max(1, round(float(size_points[1]) * scale))
+            hints = load_page_markers(markers_path, page_index, (width_px, height_px))
+            if hints["status"] != "ok":
+                return None
+            has_readable_page = True
+            plan = generate_seed_candidates(hints, (width_px, height_px))
+            total_points += len(plan["candidates"])
+        if not has_readable_page:
+            return None
+        return total_points, len(pages)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def load_page_markers(path: Path | None, page_index: int, image_size: tuple[int, int]) -> dict:

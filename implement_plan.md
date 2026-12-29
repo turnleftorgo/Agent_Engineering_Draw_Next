@@ -1,5 +1,46 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-29：单参数多 PDF 并发调度与智能排队等待时间估算
+
+### 改动方案
+
+在保持单后端进程、SQLite（WAL）与 Docker Compose 部署不变的前提下，一次交付 `K = 1～4` 并发能力（默认 `K = 1`）：
+
+1. **统一并发配置与监控（`web_backend/model_settings.py`、`web_backend/metrics.py`、`monitoring/alerts.yml`、`.env`）**：
+   - 在 `model_settings.py` 加载项目根目录 `.env`（不覆盖已有进程环境变量），新增不可变 `ConcurrencySettings(max_concurrent_runs)` 及 `model_concurrency_limit = 3 * K`，严格校验 `CLAW_VIEW_MAX_CONCURRENT_RUNS` 为正整数（未设置默认 `1`，非法值启动即抛出 `ValueError`）。
+   - `metrics.py` 新增 `claw_run_capacity`、`claw_run_available_slots`、`claw_model_capacity`、`claw_prescan_active`；`monitoring/alerts.yml` 的 `ExtractionBacklog` 阈值改为随 `claw_run_capacity` 联动（`> 10 * clamp_min(claw_run_capacity, 1)`）。`.env` 默认配置 `CLAW_VIEW_MAX_CONCURRENT_RUNS=1`。
+2. **SQLite 增量迁移、事务加固与耗时采样（`web_backend/store.py`）**：
+   - `runs` 增量新增 `estimated_points`、`estimated_pages`、`prescan_status`、`attempt_id`、`plan_ready`（老库已有计划自动回填 `plan_ready=1`），新增 `run_attempts` 表及排队/耗时索引。
+   - 新增 `claim_next_queued_attempt(max_concurrent_runs)`、`finish_attempt()`、`record_preprocess_time()`、`record_metadata_time()`、`queued_prescans()`、`set_prescan_result()`、`pending_auto_extraction_count()`、`active_run_count()`、`is_attempt_active()` 等原子接口；`save_user_crop()` 返回递增后的新 `crop_version`；在 `update_run()` 等写路径补齐 `attempt_id` 校验，并为 `save_stage2_progress()`、`update_record_fields()`、`update_run_metadata()`、`set_extraction_status()`、`update_refinement()` 补齐 `BEGIN IMMEDIATE`；将 `latest_matching_pdf()` 的大文件 SHA-256 补算移出写事务避免阻塞并发。
+   - 自动检验点采样校准时同步回填当前 `run_attempts` 的 `seconds_per_point`、`completed_points` 与采样窗口实际并发度，收尾仅等待未人工覆写的自动检验点抽取，避免用户持续人工调框卡死 PDF 槽位。
+3. **K 槽位排队估时模块（新增 `web_backend/queue_estimator.py`）**：
+   - 实现独立的纯函数 `simulate_slot_wait()` 与单事务只读查询 `estimate_queue_wait(db, run_id, max_concurrent_runs)`。
+   - 参考速度同时纳入 `completed` 与 `partial_failed` 历史有效样本并按相近实际负载优先匹配，实时校准采用中位数抗抖动；首页与检验点并行按 `max` 计算；对 0 点图纸与 `cancelling` 槽位给出合理初估兜底，防止单个前序任务拖垮整队估算。
+4. **多槽位调度、首页并发、抽取池与 PyMuPDF 隔离（`web_backend/task_queue.py`、`web_backend/orchestrator.py`、`web_backend/extraction.py`、`web_backend/page1_layout.py`、`spire_fai_markers.py`）**：
+   - `task_queue.py` 升级为「单协调线程 + K 容量 PDF 执行池 + 单槽低优先级预扫描线程 + 活跃任务登记表」，实现单任务异常隔离、统一收尾顺序（Stage 3 → 自动字段抽取 → 首页后台任务 → 写终态 → 延迟删目录 → 释放槽位）与优雅停机回收。
+   - `page1_layout.py` 将 PyMuPDF 首页裁切隔离至可取消进程组子进程（`python -m web_backend.page1_layout`），根除多线程调用 `fitz` 风险。
+   - `spire_fai_markers.py` 使用唯一临时文件名原子落盘并新增 `count_estimated_fai_points()`；`orchestrator.py` 实现预扫描与正式扫描的按 `run_id` 单飞（single-flight）共享与缓存复用、Stage 1 线程池容量跟随 `K`、显式传入 `--recovery-workers 1`、修复 `validate_pdf()` 仅读 5 字节、并为 Poppler `pdftoppm` 增加轻量并发信号量背压（最多 2 路同时渲染）。
+   - `extraction.py` 升级为 K 线程「人工 FIFO 优先 + 自动按 PDF 轮转」调度器，按 `(run_id, record_id, crop_version)` 登记 Future，支持 `before_version` 精确取消与优雅排空停机。
+5. **大图内存优化（`qwen_module_fai_pipeline.py`、`stage1_module_detector.py`）**：
+   - 在 `--seeds-only` 模式下直接复用已解码的 `large_image` 并通过文件拷贝替代重复 PNG 重编码；消除已为 RGB 模式图像的冗余 `.convert("RGB")` 拷贝（含 `run()`、`save_jpeg()` 与 `stage1_module_detector.draw_detections()`），在 Stage 3 提交前立即释放 `marked` 副本，并在各阶段结束及时关闭临时图像。
+6. **后端接口与前端排队体验（`web_backend/app.py`、`web_frontend/app/scan/queue-wait.ts`、`web_frontend/app/scan/page.tsx`、`web_frontend/app/globals.css`）**：
+   - 扩展 `GET /api/health`、`GET /api/runs/{run_id}`（返回 `queue_wait` 与 `progress.finalizing_metadata`），并在 `PUT /crop`、`POST /crop/history`、`POST /resume`、`DELETE /runs/{run_id}` 补齐版本取消与活跃态保护（含非槽位延迟删除后台回收）。
+   - 前端新增纯函数模块 `queue-wait.ts` 与繁体中文排队/等待时间展示、收尾态「正在完成圖紙資料」、窄屏适配及单页标签页友好的 `sessionStorage`/`?run_id=` 恢复支持。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `python3 -m pytest -q tests/`（含本地模拟 HTTP 模型服务） | **108/108 通过**（含新增 `test_queue_estimator.py` 与 `test_multi_pdf_concurrency.py`，覆盖配置校验、K=1～4 2,000 组随机最小堆校验、`partial_failed` 历史样本、0 点图纸与取消中槽位兜底、旧库迁移、单任务故障隔离、预扫描复用、版本安全取消、快速取消/续跑轮次防护与延迟删目录） |
+| 本地模拟 VLM 服务实测并发峰值 | **K=1**：并发 PDF 峰值 `1/1`，HTTP 模型请求峰值 `2/3`；**K=4（5 份上传 + 途中人工插队）**：并发 PDF 峰值 `4/4`（第 5 份排队并即时补槽），HTTP 模型请求峰值 `8/12`（严格 ≤ 12） |
+| 4 份 4800 万像素（`8000×6000`）并发内存压测 | 优化前 4 进程峰值 RSS 合计 `3293.8 MiB`（约 `822 MiB`/进程）；零拷贝 RGB 与复图释放优化后降至 **`1834.2 MiB`（约 `454–464 MiB`/进程，降幅 44.3%）** |
+| `cd web_frontend && node --test tests/*.test.mjs` | **21/21 通过**（含新增 `queue-wait.test.mjs` 6 项测试，覆盖 K=1/K=4 繁体文案、`unknown`/`initial`/`live`/下一個處理/即將開始處理与「正在完成圖紙資料」） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/scan` 编译通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+| 真实外部推理服务器 12 路压测与浏览器真机观感 | 需在目标推理服务器与浏览器中由用户按需实测（当前生产默认 `CLAW_VIEW_MAX_CONCURRENT_RUNS=1`） |
+
 ## 2026-12-29：截图与图纸放大倍率上限延展至 8.75×
 
 ### 改动方案

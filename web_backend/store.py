@@ -9,6 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .model_settings import CONCURRENCY
+from .queue_estimator import estimate_queue_wait
+
 
 INSPECTION_SAMPLE_SIZE = 10
 MAX_CROP_HISTORY = 3
@@ -151,6 +154,24 @@ class ScanStore:
                     sample_tick REAL,
                     seconds_per_point REAL
                 );
+                CREATE TABLE IF NOT EXISTS run_attempts (
+                    run_id TEXT NOT NULL REFERENCES runs(id),
+                    attempt_id INTEGER NOT NULL,
+                    concurrency_limit INTEGER NOT NULL,
+                    active_load INTEGER NOT NULL,
+                    queued_at TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    preprocess_seconds REAL,
+                    metadata_seconds REAL,
+                    seconds_per_point REAL,
+                    page_count INTEGER,
+                    completed_points INTEGER NOT NULL DEFAULT 0,
+                    finished_at TEXT,
+                    result TEXT,
+                    PRIMARY KEY(run_id, attempt_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_run_attempts_finished ON run_attempts(finished_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_run_attempts_active ON run_attempts(finished_at) WHERE finished_at IS NULL;
                 CREATE TABLE IF NOT EXISTS deleted_candidates (
                     run_id TEXT NOT NULL REFERENCES runs(id),
                     page_index INTEGER NOT NULL,
@@ -245,6 +266,25 @@ class ScanStore:
                 db.execute("ALTER TABLE runs ADD COLUMN pdf_sha256 TEXT")
             if "resume_requested" not in run_columns:
                 db.execute("ALTER TABLE runs ADD COLUMN resume_requested INTEGER NOT NULL DEFAULT 0")
+            for column, declaration in (
+                ("estimated_points", "INTEGER"),
+                ("estimated_pages", "INTEGER"),
+                ("prescan_status", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("attempt_id", "INTEGER NOT NULL DEFAULT 0"),
+                ("plan_ready", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in run_columns:
+                    db.execute(f"ALTER TABLE runs ADD COLUMN {column} {declaration}")
+            if "plan_ready" not in run_columns:
+                db.execute(
+                    """UPDATE runs SET plan_ready = 1
+                       WHERE id IN (
+                           SELECT run_id FROM inspection_timing
+                           UNION
+                           SELECT run_id FROM inspection_points
+                       )"""
+                )
+            db.execute("CREATE INDEX IF NOT EXISTS idx_runs_queue_fifo ON runs(status, created_at, id)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_runs_pdf_sha256 ON runs(pdf_sha256)")
 
     @staticmethod
@@ -297,7 +337,13 @@ class ScanStore:
     def recover_interrupted_runs(self) -> None:
         """Fail non-resumable in-flight work after the scheduler lock is acquired."""
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             now = utc_now()
+            db.execute(
+                """UPDATE run_attempts SET finished_at = ?, result = 'interrupted'
+                   WHERE finished_at IS NULL""",
+                (now,),
+            )
             db.execute(
                 "UPDATE runs SET backend_instance_id = ? WHERE status = 'queued'",
                 (self.backend_instance_id,),
@@ -367,23 +413,35 @@ class ScanStore:
             )
 
     def latest_matching_pdf(self, digest: str) -> dict[str, Any] | None:
-        import hashlib
+        # Read candidate metadata without holding a write transaction while
+        # hashing legacy PDFs from disk (which can take seconds on large files).
         with self.connect() as db:
-            rows = db.execute("SELECT * FROM runs WHERE delete_when_done = 0 ORDER BY created_at DESC, id DESC").fetchall()
-            for row in rows:
-                path = Path(row['pdf_path'])
-                if not path.is_file():
+            candidates = [
+                (str(row["id"]), str(row["pdf_path"]), row["pdf_sha256"])
+                for row in db.execute(
+                    """SELECT id, pdf_path, pdf_sha256 FROM runs
+                       WHERE delete_when_done = 0
+                       ORDER BY created_at DESC, id DESC"""
+                ).fetchall()
+            ]
+        for run_id, raw_path, saved in candidates:
+            path = Path(raw_path)
+            if not path.is_file():
+                continue
+            if not saved:
+                try:
+                    with path.open("rb") as source:
+                        saved = hashlib.file_digest(source, "sha256").hexdigest()
+                except OSError:
                     continue
-                saved = row['pdf_sha256']
-                if not saved:
-                    try:
-                        with path.open('rb') as source:
-                            saved = hashlib.file_digest(source, 'sha256').hexdigest()
-                    except OSError:
-                        continue
-                    db.execute("UPDATE runs SET pdf_sha256 = ? WHERE id = ?", (saved, row['id']))
-                if saved == digest:
-                    return dict(row)
+                with self.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute(
+                        "UPDATE runs SET pdf_sha256 = ? WHERE id = ? AND (pdf_sha256 IS NULL OR pdf_sha256 = '')",
+                        (saved, run_id),
+                    )
+            if saved == digest:
+                return self.get_run(run_id)
         return None
 
     def resume_run(self, run_id: str) -> bool:
@@ -392,13 +450,20 @@ class ScanStore:
             row = db.execute("SELECT status FROM runs WHERE id = ? AND delete_when_done = 0", (run_id,)).fetchone()
             if not row or row['status'] not in {'cancelled', 'interrupted', 'partial_failed', 'failed'}:
                 return False
+            if db.execute(
+                "SELECT 1 FROM run_attempts WHERE run_id = ? AND finished_at IS NULL LIMIT 1",
+                (run_id,),
+            ).fetchone():
+                return False
+            now = utc_now()
             db.execute("""UPDATE records SET extraction_status = 'not_started', extraction_error = NULL,
                        crop_version = crop_version + 1, updated_at = ?
                        WHERE run_id = ? AND extraction_status IN ('failed', 'cancelled', 'queued', 'processing')""",
-                       (utc_now(), run_id))
+                       (now, run_id))
             db.execute("""UPDATE runs SET status = 'queued', resume_requested = 1, error = NULL,
+                       prescan_status = CASE WHEN plan_ready = 0 AND prescan_status = 'failed' THEN 'pending' ELSE prescan_status END,
                        backend_instance_id = ?, updated_at = ? WHERE id = ?""",
-                       (self.backend_instance_id, utc_now(), run_id))
+                       (self.backend_instance_id, now, run_id))
             # Monotonic samples only make sense within one uninterrupted attempt.
             db.execute("DELETE FROM inspection_timing WHERE run_id = ?", (run_id,))
             return True
@@ -420,11 +485,19 @@ class ScanStore:
                 keys.append(key)
         return keys
 
-    def prepare_inspection(self, run_id: str, candidates: list[tuple[int, str]]) -> None:
+    def prepare_inspection(
+        self, run_id: str, candidates: list[tuple[int, str]], *, attempt_id: int | None = None,
+    ) -> None:
         """Install the full plan before any resume skips or extraction submissions."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM runs WHERE id = ? AND status = 'processing'", (run_id,)).fetchone():
+            query = "SELECT total_pages FROM runs WHERE id = ? AND status = 'processing'"
+            params: list[Any] = [run_id]
+            if attempt_id is not None:
+                query += " AND attempt_id = ?"
+                params.append(attempt_id)
+            run_row = db.execute(query, params).fetchone()
+            if not run_row:
                 return
             # Keep first successes across recrops. Older runs only have the record status.
             completed = set(map(tuple, db.execute(
@@ -438,14 +511,47 @@ class ScanStore:
                 "SELECT page_index, candidate_key FROM deleted_candidates WHERE run_id = ?",
                 (run_id,),
             )))
+            planned_items = [item for item in set(candidates) if item not in deleted]
             db.execute("DELETE FROM inspection_points WHERE run_id = ?", (run_id,))
             db.executemany(
                 """INSERT INTO inspection_points(run_id, page_index, candidate_key, state)
                    VALUES (?, ?, ?, ?)""",
                 ((run_id, page, key, 'completed' if (page, key) in completed else 'pending')
-                 for page, key in set(candidates) if (page, key) not in deleted),
+                 for page, key in planned_items),
             )
             db.execute("INSERT OR REPLACE INTO inspection_timing(run_id) VALUES (?)", (run_id,))
+            db.execute(
+                """UPDATE runs SET plan_ready = 1, estimated_points = ?,
+                          estimated_pages = total_pages, prescan_status = 'ready'
+                   WHERE id = ?""",
+                (len(planned_items), run_id),
+            )
+
+    def queued_prescans(self) -> list[tuple[str, Path, Path]]:
+        """Return queued runs waiting for background text-layer prescan."""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT id, pdf_path, run_dir FROM runs
+                   WHERE status = 'queued' AND delete_when_done = 0
+                     AND plan_ready = 0 AND prescan_status = 'pending'
+                   ORDER BY created_at ASC, id ASC"""
+            ).fetchall()
+            return [(str(row["id"]), Path(row["pdf_path"]), Path(row["run_dir"])) for row in rows]
+
+    def set_prescan_result(
+        self, run_id: str, estimated_points: int | None, estimated_pages: int | None = None,
+    ) -> None:
+        """Persist prescan estimate without overwriting a finalized scan plan."""
+        status = "ready" if estimated_points is not None else "failed"
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """UPDATE runs
+                   SET estimated_points = ?, estimated_pages = ?, prescan_status = ?, updated_at = ?
+                   WHERE id = ? AND plan_ready = 0 AND delete_when_done = 0
+                     AND status IN ('queued', 'rendering', 'processing')""",
+                (estimated_points, estimated_pages, status, utc_now(), run_id),
+            )
 
     @staticmethod
     def _start_inspection_point(db: sqlite3.Connection, run_id: str, page_index: int, key: str) -> None:
@@ -484,9 +590,25 @@ class ScanStore:
                        seconds_per_point = ? WHERE run_id = ?""",
                 (count, tick, seconds, record["run_id"]),
             )
+            live_load = int(
+                db.execute("SELECT COUNT(*) FROM run_attempts WHERE finished_at IS NULL").fetchone()[0]
+            )
+            db.execute(
+                """UPDATE run_attempts
+                   SET seconds_per_point = COALESCE(?, seconds_per_point),
+                       completed_points = ?,
+                       active_load = CASE WHEN ? > 0 THEN ? ELSE active_load END
+                   WHERE run_id = ? AND finished_at IS NULL""",
+                (seconds, count, live_load, live_load, record["run_id"]),
+            )
         else:
             db.execute("UPDATE inspection_timing SET completed_in_attempt = ? WHERE run_id = ?",
                        (count, record["run_id"]))
+            db.execute(
+                """UPDATE run_attempts SET completed_points = ?
+                   WHERE run_id = ? AND finished_at IS NULL""",
+                (count, record["run_id"]),
+            )
 
     @staticmethod
     def _inspection_progress(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
@@ -514,37 +636,222 @@ class ScanStore:
 
     def queued_run_count(self) -> int:
         with self.connect() as db:
-            return int(db.execute("SELECT COUNT(*) FROM runs WHERE status = 'queued'").fetchone()[0])
+            return int(db.execute("SELECT COUNT(*) FROM runs WHERE status = 'queued' AND delete_when_done = 0").fetchone()[0])
+
+    def active_run_count(self) -> int:
+        with self.connect() as db:
+            return int(
+                db.execute(
+                    """SELECT COUNT(*) FROM (
+                           SELECT run_id AS id FROM run_attempts WHERE finished_at IS NULL
+                           UNION
+                           SELECT id FROM runs
+                           WHERE status IN ('rendering', 'processing', 'extracting', 'cancelling')
+                       )"""
+                ).fetchone()[0]
+            )
+
+    def is_attempt_active(self, run_id: str) -> bool:
+        with self.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM run_attempts WHERE run_id = ? AND finished_at IS NULL LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                is not None
+            )
 
     def queue_ahead(self, run_id: str) -> int | None:
         """Return the number of queued or active PDFs ahead of this task."""
         with self.connect() as db:
             row = db.execute(
-                "SELECT created_at, status FROM runs WHERE id = ?", (run_id,)
+                "SELECT created_at, status FROM runs WHERE id = ? AND delete_when_done = 0", (run_id,)
             ).fetchone()
             if not row or row["status"] != "queued":
                 return None
             count = db.execute(
-                """SELECT COUNT(*) FROM runs WHERE status IN ('rendering', 'processing', 'extracting', 'cancelling')
-                   OR (status = 'queued' AND (created_at < ? OR (created_at = ? AND id < ?)))""",
-                (row["created_at"], row["created_at"], run_id),
+                """SELECT COUNT(*) FROM runs r
+                   LEFT JOIN run_attempts a ON a.run_id = r.id AND a.attempt_id = r.attempt_id AND a.finished_at IS NULL
+                   WHERE r.id <> ? AND (
+                       a.started_at IS NOT NULL
+                       OR r.status IN ('rendering', 'processing', 'extracting', 'cancelling')
+                       OR (r.status = 'queued' AND r.delete_when_done = 0 AND (r.created_at < ? OR (r.created_at = ? AND r.id < ?)))
+                   )""",
+                (run_id, row["created_at"], row["created_at"], run_id),
             ).fetchone()[0]
             return int(count)
 
-    def claim_next_queued_run(self) -> str | None:
-        """Atomically claim the oldest queued task for the sole scheduler worker."""
+    def claim_next_queued_attempt(self, max_concurrent_runs: int | None = None) -> tuple[str, int] | None:
+        """Atomically claim the oldest queued PDF and register a new attempt slot."""
+        capacity = max(1, int(max_concurrent_runs if max_concurrent_runs is not None else CONCURRENCY.max_concurrent_runs))
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            active_load = int(
+                db.execute("SELECT COUNT(*) FROM run_attempts WHERE finished_at IS NULL").fetchone()[0]
+            )
+            if active_load >= capacity:
+                return None
             row = db.execute(
-                "SELECT id FROM runs WHERE status = 'queued' AND delete_when_done = 0 ORDER BY created_at, id LIMIT 1"
+                """SELECT id, attempt_id, updated_at, created_at
+                   FROM runs
+                   WHERE status = 'queued' AND delete_when_done = 0
+                   ORDER BY created_at ASC, id ASC
+                   LIMIT 1"""
             ).fetchone()
             if not row:
                 return None
+            now = utc_now()
+            run_id = str(row["id"])
+            next_attempt = int(row["attempt_id"] or 0) + 1
+            queued_at = str(row["updated_at"] or row["created_at"] or now)
             changed = db.execute(
-                "UPDATE runs SET status = 'rendering', updated_at = ? WHERE id = ? AND status = 'queued'",
-                (utc_now(), row["id"]),
+                """UPDATE runs
+                   SET status = 'rendering', attempt_id = ?, error = NULL, updated_at = ?
+                   WHERE id = ? AND status = 'queued' AND delete_when_done = 0""",
+                (next_attempt, now, run_id),
             ).rowcount
-            return str(row["id"]) if changed else None
+            if not changed:
+                return None
+            db.execute(
+                """INSERT INTO run_attempts(
+                       run_id, attempt_id, concurrency_limit, active_load, queued_at, started_at
+                   ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (run_id, next_attempt, capacity, active_load + 1, queued_at, now),
+            )
+            return run_id, next_attempt
+
+    def claim_next_queued_run(self, max_concurrent_runs: int | None = None) -> str | None:
+        """Backward-compatible wrapper returning only the claimed run_id."""
+        claimed = self.claim_next_queued_attempt(max_concurrent_runs)
+        return claimed[0] if claimed else None
+
+    def record_preprocess_time(
+        self, run_id: str, attempt_id: int | None, seconds: float, page_count: int,
+    ) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if attempt_id is not None:
+                db.execute(
+                    """UPDATE run_attempts
+                       SET preprocess_seconds = ?, page_count = ?
+                       WHERE run_id = ? AND attempt_id = ? AND finished_at IS NULL""",
+                    (max(0.0, float(seconds)), int(page_count), run_id, attempt_id),
+                )
+            else:
+                db.execute(
+                    """UPDATE run_attempts
+                       SET preprocess_seconds = ?, page_count = ?
+                       WHERE run_id = ? AND finished_at IS NULL""",
+                    (max(0.0, float(seconds)), int(page_count), run_id),
+                )
+
+    def record_metadata_time(
+        self, run_id: str, seconds: float, *, attempt_id: int | None = None,
+    ) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if attempt_id is not None:
+                db.execute(
+                    """UPDATE run_attempts
+                       SET metadata_seconds = ?
+                       WHERE run_id = ? AND attempt_id = ? AND finished_at IS NULL""",
+                    (max(0.0, float(seconds)), run_id, attempt_id),
+                )
+            else:
+                db.execute(
+                    """UPDATE run_attempts
+                       SET metadata_seconds = ?
+                       WHERE run_id = ? AND finished_at IS NULL""",
+                    (max(0.0, float(seconds)), run_id),
+                )
+
+    @staticmethod
+    def _pending_auto_extraction_count(db: sqlite3.Connection, run_id: str) -> int:
+        rows = db.execute(
+            """SELECT model_crop_path, user_crop_path
+               FROM records
+               WHERE run_id = ? AND extraction_status IN ('not_started', 'queued', 'processing')""",
+            (run_id,),
+        ).fetchall()
+        return sum(
+            1
+            for row in rows
+            if not _is_manual_crop(str(row["model_crop_path"])) and not row["user_crop_path"]
+        )
+
+    def pending_auto_extraction_count(self, run_id: str) -> int:
+        with self.connect() as db:
+            return self._pending_auto_extraction_count(db, run_id)
+
+    def finish_attempt(
+        self,
+        run_id: str,
+        attempt_id: int,
+        *,
+        failure: str | None = None,
+        interrupted: bool = False,
+    ) -> str | None:
+        """Atomically write terminal run state and close the attempt slot."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run = db.execute(
+                "SELECT status, error FROM runs WHERE id = ? AND attempt_id = ?",
+                (run_id, attempt_id),
+            ).fetchone()
+            open_attempt = db.execute(
+                "SELECT 1 FROM run_attempts WHERE run_id = ? AND attempt_id = ? AND finished_at IS NULL",
+                (run_id, attempt_id),
+            ).fetchone()
+            if not run or not open_attempt:
+                return "stale"
+
+            error = run["error"]
+            if run["status"] in {"cancelling", "cancelled"}:
+                final_status = "cancelled"
+            elif interrupted:
+                final_status = "interrupted"
+                error = "后端中断，请重新上传 PDF"
+            elif failure:
+                final_status = "failed"
+                error = failure
+            elif run["status"] == "extracting":
+                if self._pending_auto_extraction_count(db, run_id) > 0:
+                    return None
+                failed_count = int(
+                    db.execute(
+                        "SELECT COUNT(*) FROM records WHERE run_id = ? AND extraction_status = 'failed'",
+                        (run_id,),
+                    ).fetchone()[0]
+                )
+                final_status = "partial_failed" if (failed_count > 0 or error) else "completed"
+            elif run["status"] in {"completed", "partial_failed", "failed", "interrupted"}:
+                final_status = str(run["status"])
+            else:
+                final_status = "failed"
+                error = error or "扫描未正常结束"
+
+            now = utc_now()
+            db.execute(
+                "UPDATE runs SET status = ?, error = ?, updated_at = ? WHERE id = ? AND attempt_id = ?",
+                (final_status, error, now, run_id, attempt_id),
+            )
+            db.execute("DELETE FROM active_refinements WHERE run_id = ?", (run_id,))
+            db.execute(
+                """UPDATE run_attempts
+                   SET finished_at = ?,
+                       result = ?,
+                       seconds_per_point = COALESCE(
+                           seconds_per_point,
+                           (SELECT seconds_per_point FROM inspection_timing WHERE run_id = ?)
+                       ),
+                       completed_points = MAX(
+                           completed_points,
+                           COALESCE((SELECT completed_in_attempt FROM inspection_timing WHERE run_id = ?), 0)
+                       )
+                   WHERE run_id = ? AND attempt_id = ? AND finished_at IS NULL""",
+                (now, final_status, run_id, run_id, run_id, attempt_id),
+            )
+            return final_status
 
     def extraction_counts(self, run_id: str) -> tuple[int, int]:
         with self.connect() as db:
@@ -561,7 +868,7 @@ class ScanStore:
             rows = db.execute("SELECT id FROM records WHERE run_id = ? AND extraction_status = 'not_started' ORDER BY sequence", (run_id,)).fetchall()
             return [str(row[0]) for row in rows]
 
-    def update_run(self, run_id: str, **fields: Any) -> None:
+    def update_run(self, run_id: str, *, attempt_id: int | None = None, **fields: Any) -> None:
         allowed = {
             "status",
             "total_pages",
@@ -572,11 +879,25 @@ class ScanStore:
         values = {key: value for key, value in fields.items() if key in allowed}
         values["updated_at"] = utc_now()
         assignments = ", ".join(f"{key} = ?" for key in values)
+        where = "id = ? AND status NOT IN ('cancelling', 'cancelled')"
+        params: list[Any] = [*values.values(), run_id]
+        if attempt_id is not None:
+            where += " AND attempt_id = ?"
+            params.append(attempt_id)
         with self.connect() as db:
-            cursor = db.execute(
-                f"UPDATE runs SET {assignments} WHERE id = ? AND status NOT IN ('cancelling', 'cancelled')",
-                (*values.values(), run_id),
-            )
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.execute(f"UPDATE runs SET {assignments} WHERE {where}", params)
+            if cursor.rowcount and "total_pages" in values:
+                if attempt_id is not None:
+                    db.execute(
+                        "UPDATE run_attempts SET page_count = ? WHERE run_id = ? AND attempt_id = ? AND finished_at IS NULL",
+                        (values["total_pages"], run_id, attempt_id),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE run_attempts SET page_count = ? WHERE run_id = ? AND finished_at IS NULL",
+                        (values["total_pages"], run_id),
+                    )
             if cursor.rowcount and values.get("status") == "extracting":
                 # The page pipeline is over. A failed page may never have emitted a crop.
                 db.execute(
@@ -601,12 +922,16 @@ class ScanStore:
                 "SELECT 1 FROM records WHERE run_id = ? AND extraction_status IN ('queued', 'processing') LIMIT 1",
                 (run_id,),
             ).fetchone()
+            has_open_attempt = db.execute(
+                "SELECT 1 FROM run_attempts WHERE run_id = ? AND finished_at IS NULL LIMIT 1",
+                (run_id,),
+            ).fetchone() is not None
             if status == 'queued':
                 status = 'cancelled'
             elif status in {'rendering', 'processing'}:
                 status = 'cancelling'
             elif status == 'extracting':
-                status = 'cancelled'
+                status = 'cancelling' if has_open_attempt else 'cancelled'
             elif status in {'completed', 'partial_failed', 'failed'} and pending:
                 status = 'cancelled'
             elif status not in {'cancelling', 'cancelled'}:
@@ -620,14 +945,33 @@ class ScanStore:
             db.execute("DELETE FROM active_refinements WHERE run_id = ?", (run_id,))
             return status
 
-    def cancellation_requested(self, run_id: str) -> bool:
+    def cancellation_requested(self, run_id: str, *, attempt_id: int | None = None) -> bool:
         with self.connect() as db:
-            row = db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
-            return not row or row['status'] in {'cancelling', 'cancelled'}
+            row = db.execute(
+                "SELECT status, delete_when_done, attempt_id FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if not row:
+                return True
+            if attempt_id is not None and int(row["attempt_id"] or 0) != attempt_id:
+                return True
+            return (
+                row["status"] in {"cancelling", "cancelled"}
+                or (row["status"] == "queued" and bool(row["delete_when_done"]))
+            )
 
-    def finish_cancellation(self, run_id: str) -> None:
+    def finish_cancellation(self, run_id: str, *, attempt_id: int | None = None) -> None:
         with self.connect() as db:
-            db.execute("UPDATE runs SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'cancelling'", (utc_now(), run_id))
+            db.execute("BEGIN IMMEDIATE")
+            if attempt_id is not None:
+                db.execute(
+                    "UPDATE runs SET status = 'cancelled', updated_at = ? WHERE id = ? AND attempt_id = ? AND status = 'cancelling'",
+                    (utc_now(), run_id, attempt_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE runs SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'cancelling'",
+                    (utc_now(), run_id),
+                )
             db.execute("DELETE FROM active_refinements WHERE run_id = ?", (run_id,))
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -635,15 +979,24 @@ class ScanStore:
             row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return dict(row) if row else None
 
-    def get_run_snapshot(self, run_id: str) -> dict[str, Any] | None:
-        """Read the table and its progress at the same committed SQLite version."""
+    def get_run_snapshot(
+        self, run_id: str, *, max_concurrent_runs: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Read the table, progress, and queue wait at the same committed SQLite version."""
+        capacity = max(1, int(max_concurrent_runs if max_concurrent_runs is not None else CONCURRENCY.max_concurrent_runs))
         with self.connect() as db:
             db.execute("BEGIN")
             row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             if row is None:
                 return None
-            return {**dict(row), "records": self._list_records(db, run_id),
-                    "progress": self._get_progress(db, run_id)}
+            progress = self._get_progress(db, run_id)
+            progress["pending_auto_extractions"] = self._pending_auto_extraction_count(db, run_id)
+            return {
+                **dict(row),
+                "records": self._list_records(db, run_id),
+                "progress": progress,
+                "queue_wait": estimate_queue_wait(db, run_id, capacity) if row["status"] == "queued" else None,
+            }
 
     @staticmethod
     def _delete_run_rows(db: sqlite3.Connection, run_id: str) -> str | None:
@@ -655,24 +1008,34 @@ class ScanStore:
             "(SELECT id FROM records WHERE run_id = ?)",
             (run_id,),
         )
-        for table in ("records", "active_refinements", "page_progress", "inspection_points", "inspection_timing", "deleted_candidates"):
+        for table in (
+            "records", "active_refinements", "page_progress",
+            "inspection_points", "inspection_timing", "deleted_candidates", "run_attempts",
+        ):
             db.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
         db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
         return str(row["run_dir"])
 
-    def request_run_deletion(self, run_id: str) -> tuple[str | None, bool]:
-        """Delete a terminal run or defer cleanup until an active run exits."""
+    def request_run_deletion(self, run_id: str, *, defer: bool = False) -> tuple[str | None, bool]:
+        """Delete a terminal run or defer cleanup until active work exits."""
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT run_dir, status FROM runs WHERE id = ?", (run_id,)
             ).fetchone()
             if not row:
                 return None, False
-            if row["status"] == "queued":
-                return self._delete_run_rows(db, run_id), False
-            if row["status"] in {"rendering", "processing", "extracting", "cancelling"}:
+            has_open_attempt = db.execute(
+                "SELECT 1 FROM run_attempts WHERE run_id = ? AND finished_at IS NULL LIMIT 1",
+                (run_id,),
+            ).fetchone() is not None
+            if defer or has_open_attempt or row["status"] in {"rendering", "processing", "extracting", "cancelling"}:
                 db.execute(
-                    "UPDATE runs SET delete_when_done = 1, updated_at = ? WHERE id = ?",
+                    """UPDATE runs
+                       SET delete_when_done = 1,
+                           status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
+                           updated_at = ?
+                       WHERE id = ?""",
                     (utc_now(), run_id),
                 )
                 return str(row["run_dir"]), True
@@ -680,10 +1043,19 @@ class ScanStore:
 
     def finalize_requested_deletion(self, run_id: str) -> str | None:
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT delete_when_done FROM runs WHERE id = ?", (run_id,)
+                """SELECT delete_when_done FROM runs
+                   WHERE id = ?
+                     AND status NOT IN ('rendering', 'processing', 'extracting', 'cancelling')""",
+                (run_id,),
             ).fetchone()
             if not row or not row["delete_when_done"]:
+                return None
+            if db.execute(
+                "SELECT 1 FROM run_attempts WHERE run_id = ? AND finished_at IS NULL LIMIT 1",
+                (run_id,),
+            ).fetchone():
                 return None
             return self._delete_run_rows(db, run_id)
 
@@ -768,6 +1140,7 @@ class ScanStore:
         page_index = int(event["page_index"])
         candidate_key = str(event["candidate_key"])
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if event["type"] == "refinement_finished":
                 db.execute(
                     "DELETE FROM active_refinements WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
@@ -860,6 +1233,7 @@ class ScanStore:
         page_index = int(event["page_index"])
         module_index = str(int(event["module_index"]))
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT stage2_modules FROM page_progress WHERE run_id = ? AND page_index = ?",
                 (run_id, page_index),
@@ -1155,10 +1529,17 @@ class ScanStore:
                 "DELETE FROM active_refinements WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
                 (run_id, page_index, candidate_key),
             )
-            db.execute(
+            removed = db.execute(
                 "DELETE FROM inspection_points WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
                 (run_id, page_index, candidate_key),
             )
+            if removed.rowcount:
+                db.execute(
+                    """UPDATE runs
+                       SET estimated_points = (SELECT COUNT(*) FROM inspection_points WHERE run_id = ?)
+                       WHERE id = ?""",
+                    (run_id, run_id),
+                )
             db.execute(
                 """INSERT OR REPLACE INTO deleted_candidates(run_id, page_index, candidate_key, deleted_at)
                    VALUES (?, ?, ?, ?)""",
@@ -1224,6 +1605,7 @@ class ScanStore:
         if not values:
             raise ValueError("没有可更新的检验字段")
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT user_edited_fields FROM records WHERE run_id = ? AND id = ?",
                 (run_id, record_id),
@@ -1247,6 +1629,7 @@ class ScanStore:
             raise ValueError("不允许修改该图纸资料字段")
         lock_field = f"{field}_user_set"
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 f"UPDATE runs SET {field} = ?, {lock_field} = 1 WHERE id = ?",
                 (value, run_id),
@@ -1445,7 +1828,7 @@ class ScanStore:
         bbox: list[int],
         crop_path: Path,
         crop_sha256: str | None = None,
-    ) -> None:
+    ) -> int:
         now = utc_now()
         serialized = json.dumps(bbox)
         with self.connect() as db:
@@ -1530,13 +1913,15 @@ class ScanStore:
                 if current_status in {"queued", "processing"}
                 else current_status
             )
+            next_version = int(record["crop_version"] or 0) + 1
             db.execute(
                 """UPDATE records
                    SET user_bbox = ?, user_crop_path = ?, active_crop_index = ?,
-                       crop_version = crop_version + 1, extraction_status = ?, updated_at = ?
+                       crop_version = ?, extraction_status = ?, updated_at = ?
                    WHERE id = ?""",
-                (serialized, str(crop_path), next_index, next_status, now, record_id),
+                (serialized, str(crop_path), next_index, next_version, next_status, now, record_id),
             )
+            return next_version
 
     def select_crop_revision(
         self, run_id: str, record_id: str, target_index: int, run_dir: Path
@@ -1678,6 +2063,7 @@ class ScanStore:
         error: str | None = None, result: dict[str, Any] | None = None,
     ) -> bool:
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             cursor = db.execute(
                 """UPDATE records SET extraction_status = ?, extraction_error = ?,
                     extraction_result = ?, updated_at = ?

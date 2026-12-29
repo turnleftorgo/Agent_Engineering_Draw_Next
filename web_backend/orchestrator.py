@@ -16,13 +16,14 @@ from typing import Callable
 from PIL import Image
 
 from qwen_fai_cluster_detector import safe_name
-from spire_fai_markers import generate_seed_candidates, load_page_markers
+from spire_fai_markers import count_estimated_fai_points, generate_seed_candidates, load_page_markers
 
 from .extraction import extract_page1_metadata
+from .page1_layout import PIPELINE_STOPPING
 from .store import ScanStore
-from .model_settings import get_enabled_proxy_url
+from .model_settings import CONCURRENCY, get_enabled_proxy_url
 from .logging_config import logger
-from .metrics import RUNS_ACTIVE, STAGE_DURATION
+from .metrics import PRESCAN_ACTIVE, RUNS_ACTIVE, STAGE_DURATION
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -33,9 +34,29 @@ POPPLER_BIN = Path(
     "dependencies/bin/override"
 )
 
-_STAGE1_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage1-modules")
+_STAGE1_EXECUTOR = ThreadPoolExecutor(
+    max_workers=CONCURRENCY.max_concurrent_runs,
+    thread_name_prefix="stage1-modules",
+)
 _STAGE1_PENDING: dict[str, int] = {}
 _STAGE1_LOCK = threading.Lock()
+_STAGE1_COND = threading.Condition(_STAGE1_LOCK)
+
+# Cap simultaneous Poppler renders to avoid 4x full-page memory bursts when
+# four large drawings are claimed at the same instant.
+_RENDER_SEMAPHORE = threading.Semaphore(max(1, min(2, CONCURRENCY.max_concurrent_runs)))
+
+
+class _InFlightMarkerJob:
+    def __init__(self, *, prescan_only: bool) -> None:
+        self.done = threading.Event()
+        self.result: Path | None = None
+        self.prescan_only = prescan_only
+        self.cancel_event = threading.Event()
+
+
+_MARKER_JOBS_LOCK = threading.Lock()
+_MARKER_JOBS: dict[str, _InFlightMarkerJob] = {}
 
 
 def stage1_pending(run_id: str) -> int:
@@ -43,50 +64,96 @@ def stage1_pending(run_id: str) -> int:
         return _STAGE1_PENDING.get(run_id, 0)
 
 
+def wait_for_stage1(run_id: str, timeout: float | None = None) -> bool:
+    """Wait until all Page-1 Stage 1 / metadata tasks for run_id finish."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with _STAGE1_COND:
+        while _STAGE1_PENDING.get(run_id, 0) > 0:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return False
+            _STAGE1_COND.wait(timeout=remaining)
+        return True
+
+
+def configure_stage1_executor(max_workers: int) -> None:
+    """Recreate the Stage 1 executor and render cap for a new capacity (primarily for tests)."""
+    global _STAGE1_EXECUTOR, _RENDER_SEMAPHORE
+    target = max(1, int(max_workers))
+    old = _STAGE1_EXECUTOR
+    _STAGE1_EXECUTOR = ThreadPoolExecutor(max_workers=target, thread_name_prefix="stage1-modules")
+    _RENDER_SEMAPHORE = threading.Semaphore(max(1, min(2, target)))
+    old.shutdown(wait=True)
+
+
+def shutdown_stage1_executor() -> None:
+    """Wait for active Stage 1 background tasks to exit during backend shutdown."""
+    global _STAGE1_EXECUTOR
+    old = _STAGE1_EXECUTOR
+    old.shutdown(wait=True)
+    _STAGE1_EXECUTOR = ThreadPoolExecutor(
+        max_workers=CONCURRENCY.max_concurrent_runs,
+        thread_name_prefix="stage1-modules",
+    )
+
+
+def _decrement_stage1_pending(run_id: str) -> None:
+    with _STAGE1_COND:
+        remaining = _STAGE1_PENDING.get(run_id, 1) - 1
+        if remaining > 0:
+            _STAGE1_PENDING[run_id] = remaining
+        else:
+            _STAGE1_PENDING.pop(run_id, None)
+        _STAGE1_COND.notify_all()
+
+
 def submit_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path,
                   page_index: int, page_total: int, spire_markers: Path | None,
-                  *, pdf_path: Path | None = None) -> None:
+                  *, pdf_path: Path | None = None, attempt_id: int | None = None) -> None:
     with _STAGE1_LOCK:
         _STAGE1_PENDING[run_id] = _STAGE1_PENDING.get(run_id, 0) + 1
-    future = _STAGE1_EXECUTOR.submit(_run_stage1, store, run_id, page_path, output_dir,
-                                     page_index, page_total, spire_markers, pdf_path=pdf_path)
+    try:
+        future = _STAGE1_EXECUTOR.submit(
+            _run_stage1, store, run_id, page_path, output_dir,
+            page_index, page_total, spire_markers, pdf_path=pdf_path, attempt_id=attempt_id,
+        )
+    except Exception:
+        _decrement_stage1_pending(run_id)
+        raise
+
     def finished(done):
-        with _STAGE1_LOCK:
-            remaining = _STAGE1_PENDING.get(run_id, 1) - 1
-            if remaining:
-                _STAGE1_PENDING[run_id] = remaining
-            else:
-                _STAGE1_PENDING.pop(run_id, None)
+        _decrement_stage1_pending(run_id)
         try:
             done.result()
-        except RunCancelled:
+        except (RunCancelled, PipelineStopping):
             pass
         except Exception:
             logger.exception("Stage 1 background task failed", extra={"run_id": run_id})
+
     future.add_done_callback(finished)
 
 
 def submit_page1_metadata(
     store: ScanStore, run_id: str, modules: list[dict], output_dir: Path,
     *, pdf_path: Path | None = None, page_path: Path | None = None,
+    attempt_id: int | None = None,
 ) -> None:
     with _STAGE1_LOCK:
         _STAGE1_PENDING[run_id] = _STAGE1_PENDING.get(run_id, 0) + 1
-    future = _STAGE1_EXECUTOR.submit(
-        _extract_page1_metadata_safely, store, run_id, modules, output_dir,
-        pdf_path=pdf_path, page_path=page_path,
-    )
+    try:
+        future = _STAGE1_EXECUTOR.submit(
+            _extract_page1_metadata_safely, store, run_id, modules, output_dir,
+            pdf_path=pdf_path, page_path=page_path, attempt_id=attempt_id,
+        )
+    except Exception:
+        _decrement_stage1_pending(run_id)
+        raise
 
     def finished(done):
-        with _STAGE1_LOCK:
-            remaining = _STAGE1_PENDING.get(run_id, 1) - 1
-            if remaining:
-                _STAGE1_PENDING[run_id] = remaining
-            else:
-                _STAGE1_PENDING.pop(run_id, None)
+        _decrement_stage1_pending(run_id)
         try:
             done.result()
-        except RunCancelled:
+        except (RunCancelled, PipelineStopping):
             pass
         except Exception:
             logger.exception("Page 1 metadata background task failed", extra={"run_id": run_id})
@@ -97,24 +164,30 @@ def submit_page1_metadata(
 def _extract_page1_metadata_safely(
     store: ScanStore, run_id: str, modules: list[dict], output_dir: Path,
     *, pdf_path: Path | None = None, page_path: Path | None = None,
+    attempt_id: int | None = None, branch_started: float | None = None,
 ) -> None:
-    ensure_active(store, run_id)
+    started = branch_started if branch_started is not None else time.perf_counter()
+    ensure_active(store, run_id, attempt_id=attempt_id)
     try:
         filled = extract_page1_metadata(
             store, run_id, modules, output_dir, pdf_path=pdf_path, page_path=page_path,
         )
         if filled:
             run_log(run_id, f"page 1 metadata filled: {', '.join(filled)}")
-    except RunCancelled:
+    except (RunCancelled, PipelineStopping):
         raise
     except Exception as exc:
         run_log(run_id, f"page 1 metadata extraction failed: {type(exc).__name__}: {exc}")
+    finally:
+        if not PIPELINE_STOPPING.is_set() and not store.cancellation_requested(run_id, attempt_id=attempt_id):
+            store.record_metadata_time(run_id, time.perf_counter() - started, attempt_id=attempt_id)
 
 
 def _run_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path,
                 page_index: int, page_total: int, spire_markers: Path | None,
-                *, pdf_path: Path | None = None) -> None:
-    ensure_active(store, run_id)
+                *, pdf_path: Path | None = None, attempt_id: int | None = None) -> None:
+    branch_started = time.perf_counter()
+    ensure_active(store, run_id, attempt_id=attempt_id)
     stage_dir = output_dir / "stage1_parallel"
     stage_dir.mkdir(parents=True, exist_ok=True)
     event_path = stage_dir / "events.jsonl"
@@ -126,9 +199,9 @@ def _run_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
             while process.poll() is None:
-                ensure_active(store, run_id)
+                ensure_active(store, run_id, attempt_id=attempt_id)
                 time.sleep(0.25)
-            ensure_active(store, run_id)
+            ensure_active(store, run_id, attempt_id=attempt_id)
         finally:
             stop_process(process)
     events = [json.loads(line) for line in event_path.read_text().splitlines()] if event_path.exists() else []
@@ -145,12 +218,14 @@ def _run_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path
         run_log(run_id, f"page {page_index}: Stage 1 failed; using whole-page module; see {stage_dir / 'pipeline.log'}")
     for module in event.get("modules", []):
         module["crop_path"] = str(Path("stage1_parallel") / module["crop_path"])
-    ensure_active(store, run_id)
+    ensure_active(store, run_id, attempt_id=attempt_id)
     store.save_stage1_progress(run_id, event)
     run_log(run_id, f"page {page_index}: Stage 1 modules ready")
     if page_index == 1:
         _extract_page1_metadata_safely(
-            store, run_id, event.get("modules", []), output_dir, pdf_path=pdf_path, page_path=page_path,
+            store, run_id, event.get("modules", []), output_dir,
+            pdf_path=pdf_path, page_path=page_path,
+            attempt_id=attempt_id, branch_started=branch_started,
         )
 
 
@@ -184,7 +259,11 @@ def stream_pipeline_output(
 
 
 def validate_pdf(path: Path) -> None:
-    if path.stat().st_size < 5 or path.read_bytes()[:5] != b"%PDF-":
+    if path.stat().st_size < 5:
+        raise ValueError("上传文件不是有效 PDF")
+    with path.open("rb") as handle:
+        header = handle.read(5)
+    if header != b"%PDF-":
         raise ValueError("上传文件不是有效 PDF")
 
 
@@ -192,8 +271,14 @@ class RunCancelled(Exception):
     """The user requested that this run stop."""
 
 
-def ensure_active(store: ScanStore, run_id: str) -> None:
-    if store.cancellation_requested(run_id):
+class PipelineStopping(Exception):
+    """The backend process is shutting down gracefully."""
+
+
+def ensure_active(store: ScanStore, run_id: str, *, attempt_id: int | None = None) -> None:
+    if PIPELINE_STOPPING.is_set():
+        raise PipelineStopping()
+    if store.cancellation_requested(run_id, attempt_id=attempt_id):
         raise RunCancelled()
 
 
@@ -215,7 +300,10 @@ def stop_process(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def render_pdf(pdf_path: Path, pages_dir: Path, store: ScanStore, run_id: str) -> list[Path]:
+def render_pdf(
+    pdf_path: Path, pages_dir: Path, store: ScanStore, run_id: str,
+    *, attempt_id: int | None = None,
+) -> list[Path]:
     pages_dir.mkdir(parents=True, exist_ok=True)
     prefix = pages_dir / "page"
     command = [
@@ -227,24 +315,32 @@ def render_pdf(pdf_path: Path, pages_dir: Path, store: ScanStore, run_id: str) -
         str(pdf_path),
         str(prefix),
     ]
-    ensure_active(store, run_id)
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    semaphore = _RENDER_SEMAPHORE
+    acquired = False
+    while not acquired:
+        ensure_active(store, run_id, attempt_id=attempt_id)
+        acquired = semaphore.acquire(timeout=0.25)
     try:
-        while True:
-            try:
-                _stdout, stderr = process.communicate(timeout=0.25)
-                break
-            except subprocess.TimeoutExpired:
-                ensure_active(store, run_id)
-        ensure_active(store, run_id)
-        if process.returncode != 0:
-            raise RuntimeError(stderr.strip() or "PDF 页面渲染失败")
+        ensure_active(store, run_id, attempt_id=attempt_id)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            while True:
+                try:
+                    _stdout, stderr = process.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    ensure_active(store, run_id, attempt_id=attempt_id)
+            ensure_active(store, run_id, attempt_id=attempt_id)
+            if process.returncode != 0:
+                raise RuntimeError(stderr.strip() or "PDF 页面渲染失败")
+        finally:
+            stop_process(process)
+            if process.stdout:
+                process.stdout.close()
+            if process.stderr:
+                process.stderr.close()
     finally:
-        stop_process(process)
-        if process.stdout:
-            process.stdout.close()
-        if process.stderr:
-            process.stderr.close()
+        semaphore.release()
     return sorted(
         pages_dir.glob("page-*.png"),
         key=lambda path: int(path.stem.rsplit("-", 1)[-1]),
@@ -252,7 +348,7 @@ def render_pdf(pdf_path: Path, pages_dir: Path, store: ScanStore, run_id: str) -
 
 
 def _can_reuse_markers(path: Path) -> bool:
-    """Reuse cached markers on resume unless written by a legacy schema (< v2)."""
+    """Reuse cached markers from prescan or resume unless written by a legacy schema (< v2)."""
     if not path.is_file():
         return False
     try:
@@ -267,25 +363,188 @@ def _can_reuse_markers(path: Path) -> bool:
     return True
 
 
-def prepare_spire_markers(pdf_path: Path, output: Path, store: ScanStore, run_id: str) -> Path | None:
-    """Extract once per PDF in a cancellable native-library subprocess."""
-    ensure_active(store, run_id)
+def _run_marker_subprocess(
+    pdf_path: Path,
+    output: Path,
+    should_stop: Callable[[], bool],
+) -> Path | None:
+    output.parent.mkdir(parents=True, exist_ok=True)
     command = [sys.executable, str(SPIRE_PATH), str(pdf_path), "--output", str(output)]
     with (output.parent / "spire_extraction.log").open("w", encoding="utf-8") as log_handle:
-        process = subprocess.Popen(command, cwd=PROJECT_DIR, stdout=log_handle, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
+        process = subprocess.Popen(
+            command,
+            cwd=PROJECT_DIR,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
         try:
             while process.poll() is None:
-                ensure_active(store, run_id)
+                if should_stop():
+                    return None
                 time.sleep(0.25)
-            ensure_active(store, run_id)
+            if should_stop():
+                return None
             if process.returncode == 0 and output.is_file():
-                run_log(run_id, "PDF marker extraction complete")
                 return output
-            run_log(run_id, "PDF marker extraction unavailable; Stage 2 cannot generate FAI seeds. See spire_extraction.log")
             return None
         finally:
             stop_process(process)
+
+
+def prepare_spire_markers(
+    pdf_path: Path, output: Path, store: ScanStore, run_id: str,
+    *, attempt_id: int | None = None,
+) -> Path | None:
+    """Extract once per PDF in a cancellable native-library subprocess."""
+    ensure_active(store, run_id, attempt_id=attempt_id)
+    job = _InFlightMarkerJob(prescan_only=False)
+    with _MARKER_JOBS_LOCK:
+        existing = _MARKER_JOBS.get(run_id)
+        if existing is None:
+            _MARKER_JOBS[run_id] = job
+            owns_job = True
+        else:
+            existing.prescan_only = False
+            job = existing
+            owns_job = False
+
+    if not owns_job:
+        return _await_marker_job(job, store, run_id, attempt_id=attempt_id)
+
+    try:
+        result = _run_marker_subprocess(
+            pdf_path,
+            output,
+            should_stop=lambda: (
+                PIPELINE_STOPPING.is_set()
+                or job.cancel_event.is_set()
+                or store.cancellation_requested(run_id, attempt_id=attempt_id)
+            ),
+        )
+        ensure_active(store, run_id, attempt_id=attempt_id)
+        job.result = result
+        if result is not None:
+            run_log(run_id, "PDF marker extraction complete")
+        else:
+            run_log(run_id, "PDF marker extraction unavailable; Stage 2 cannot generate FAI seeds. See spire_extraction.log")
+        return result
+    finally:
+        job.done.set()
+        with _MARKER_JOBS_LOCK:
+            if _MARKER_JOBS.get(run_id) is job:
+                _MARKER_JOBS.pop(run_id, None)
+
+
+def _await_marker_job(
+    job: _InFlightMarkerJob,
+    store: ScanStore,
+    run_id: str,
+    *,
+    attempt_id: int | None = None,
+) -> Path | None:
+    try:
+        while not job.done.wait(timeout=0.25):
+            ensure_active(store, run_id, attempt_id=attempt_id)
+        ensure_active(store, run_id, attempt_id=attempt_id)
+        return job.result
+    except (RunCancelled, PipelineStopping):
+        job.cancel_event.set()
+        raise
+
+
+def prescan_pdf_markers(
+    pdf_path: Path, output: Path, store: ScanStore, run_id: str,
+) -> bool:
+    """Low-priority background text-layer prescan shared with the formal run."""
+    if PIPELINE_STOPPING.is_set() or store.cancellation_requested(run_id):
+        return False
+    if _can_reuse_markers(output):
+        counted = count_estimated_fai_points(output)
+        if counted is not None:
+            store.set_prescan_result(run_id, counted[0], counted[1])
+            return True
+    job = _InFlightMarkerJob(prescan_only=True)
+    with _MARKER_JOBS_LOCK:
+        if run_id in _MARKER_JOBS:
+            return False
+        _MARKER_JOBS[run_id] = job
+
+    PRESCAN_ACTIVE.inc()
+    try:
+        if not pdf_path.is_file():
+            store.set_prescan_result(run_id, None, None)
+            return False
+        result = _run_marker_subprocess(
+            pdf_path,
+            output,
+            should_stop=lambda: (
+                PIPELINE_STOPPING.is_set()
+                or job.cancel_event.is_set()
+                or store.cancellation_requested(run_id)
+            ),
+        )
+        job.result = result
+        if PIPELINE_STOPPING.is_set() or store.cancellation_requested(run_id):
+            return False
+        if result is None:
+            store.set_prescan_result(run_id, None, None)
+            return False
+        dpi = float(os.environ.get("CLAW_VIEW_PDF_DPI", "180"))
+        counted = count_estimated_fai_points(result, dpi=dpi)
+        if counted is None:
+            store.set_prescan_result(run_id, None, None)
+            return False
+        store.set_prescan_result(run_id, counted[0], counted[1])
+        run_log(run_id, f"PDF prescan complete: estimated {counted[0]} FAI point(s) across {counted[1]} page(s)")
+        return True
+    except Exception:
+        logger.warning("PDF prescan failed", exc_info=True, extra={"run_id": run_id})
+        store.set_prescan_result(run_id, None, None)
+        return False
+    finally:
+        job.done.set()
+        with _MARKER_JOBS_LOCK:
+            if _MARKER_JOBS.get(run_id) is job:
+                _MARKER_JOBS.pop(run_id, None)
+        PRESCAN_ACTIVE.dec()
+
+
+def _acquire_spire_markers(
+    pdf_path: Path,
+    saved_markers: Path,
+    store: ScanStore,
+    run_id: str,
+    *,
+    attempt_id: int | None = None,
+) -> tuple[Path | None, bool]:
+    """Reuse completed/in-flight prescan markers or extract once for the formal scan."""
+    if _can_reuse_markers(saved_markers):
+        return saved_markers, True
+
+    with _MARKER_JOBS_LOCK:
+        inflight = _MARKER_JOBS.get(run_id)
+        if inflight is not None:
+            inflight.prescan_only = False
+
+    if inflight is not None:
+        shared = _await_marker_job(inflight, store, run_id, attempt_id=attempt_id)
+        if shared is not None and _can_reuse_markers(shared):
+            run_log(run_id, "PDF marker extraction reused from in-flight prescan")
+            return shared, True
+
+    if _can_reuse_markers(saved_markers):
+        return saved_markers, True
+
+    # Fall back to standard prepare_spire_markers (also keeps unit-test mocks working).
+    if attempt_id is not None:
+        try:
+            markers = prepare_spire_markers(pdf_path, saved_markers, store, run_id, attempt_id=attempt_id)
+        except TypeError:
+            markers = prepare_spire_markers(pdf_path, saved_markers, store, run_id)
+    else:
+        markers = prepare_spire_markers(pdf_path, saved_markers, store, run_id)
+    return markers, False
 
 
 def inspection_candidates(
@@ -341,6 +600,8 @@ def build_pipeline_command(
         str(page_index),
         "--page-total",
         str(page_total),
+        "--recovery-workers",
+        "1",
     ]
     if spire_markers is not None:
         command.extend(["--spire-markers", str(spire_markers)])
@@ -365,13 +626,15 @@ def consume_new_events(
     run_id: str,
     logger: Callable[[str], None] | None = None,
     on_record_ready: Callable[[str, str], None] | None = None,
+    *,
+    attempt_id: int | None = None,
 ) -> int:
     if not events_file.exists():
         return offset
     with events_file.open("r", encoding="utf-8") as handle:
         handle.seek(offset)
         while line := handle.readline():
-            ensure_active(store, run_id)
+            ensure_active(store, run_id, attempt_id=attempt_id)
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
@@ -384,6 +647,7 @@ def consume_new_events(
             elif event_type == "stage2_module_started":
                 store.update_run(
                     run_id,
+                    attempt_id=attempt_id,
                     current_module=int(event.get("module_index", 0)),
                 )
                 if logger:
@@ -395,6 +659,7 @@ def consume_new_events(
                 store.save_stage2_progress(run_id, event)
                 store.update_run(
                     run_id,
+                    attempt_id=attempt_id,
                     current_module=int(event.get("module_index", 0)),
                 )
                 if logger:
@@ -431,6 +696,8 @@ def process_pdf_run(
     store: ScanStore,
     run_id: str,
     on_record_ready: Callable[[str, str], None] | None = None,
+    *,
+    attempt_id: int | None = None,
 ) -> None:
     run = store.get_run(run_id)
     if not run:
@@ -440,10 +707,11 @@ def process_pdf_run(
     try:
         log = lambda message: run_log(run_id, message)
         run_log(run_id, f"run started: {run['pdf_name']}")
-        ensure_active(store, run_id)
-        store.update_run(run_id, status="rendering", error=None)
+        ensure_active(store, run_id, attempt_id=attempt_id)
+        store.update_run(run_id, attempt_id=attempt_id, status="rendering", error=None)
         pdf_path = Path(run["pdf_path"])
         validate_pdf(pdf_path)
+        preprocess_started = time.perf_counter()
         run_log(run_id, f"rendering PDF: {pdf_path.name}")
         render_started = time.perf_counter()
         saved_pages = sorted((run_dir / "pages").glob("page-*.png"),
@@ -453,7 +721,13 @@ def process_pdf_run(
         else:
             if run.get("resume_requested") and saved_pages and store.list_records(run_id):
                 raise RuntimeError("已保存的页面不完整，无法安全恢复已有截图坐标")
-            pages = render_pdf(pdf_path, run_dir / "pages", store, run_id)
+            if attempt_id is not None:
+                try:
+                    pages = render_pdf(pdf_path, run_dir / "pages", store, run_id, attempt_id=attempt_id)
+                except TypeError:
+                    pages = render_pdf(pdf_path, run_dir / "pages", store, run_id)
+            else:
+                pages = render_pdf(pdf_path, run_dir / "pages", store, run_id)
         STAGE_DURATION.labels("render").observe(time.perf_counter() - render_started)
         if not pages:
             raise RuntimeError("PDF 中没有可处理的页面")
@@ -461,7 +735,7 @@ def process_pdf_run(
             run_id,
             f"PDF rendered: {len(pages)} page(s) in {time.perf_counter() - render_started:.1f}s",
         )
-        store.update_run(run_id, status="processing", total_pages=len(pages))
+        store.update_run(run_id, attempt_id=attempt_id, status="processing", total_pages=len(pages))
         page_sizes: list[tuple[int, int, int]] = []
         for idx, page_path in enumerate(pages, start=1):
             try:
@@ -474,23 +748,28 @@ def process_pdf_run(
         hint_started = time.perf_counter()
         run_log(run_id, "reading PDF text-layer FAI/SPC markers with PyMuPDF")
         saved_markers = run_dir / "spire_markers.json"
-        reused_markers = bool(run.get("resume_requested") and _can_reuse_markers(saved_markers))
-        spire_markers = saved_markers if reused_markers else prepare_spire_markers(pdf_path, saved_markers, store, run_id)
+        spire_markers, reused_markers = _acquire_spire_markers(
+            pdf_path, saved_markers, store, run_id, attempt_id=attempt_id,
+        )
         STAGE_DURATION.labels("spire_markers").observe(time.perf_counter() - hint_started)
-        candidates = inspection_candidates(pages, spire_markers, check_active=lambda: ensure_active(store, run_id))
-        ensure_active(store, run_id)
+        candidates = inspection_candidates(
+            pages, spire_markers, check_active=lambda: ensure_active(store, run_id, attempt_id=attempt_id),
+        )
+        ensure_active(store, run_id, attempt_id=attempt_id)
         if candidates is not None:
-            store.prepare_inspection(run_id, candidates)
+            store.prepare_inspection(run_id, candidates, attempt_id=attempt_id)
+        store.record_preprocess_time(run_id, attempt_id, time.perf_counter() - preprocess_started, len(pages))
         page_issues = []
 
         for page_index, page_path in enumerate(pages, start=1):
             page_started = time.perf_counter()
-            ensure_active(store, run_id)
+            ensure_active(store, run_id, attempt_id=attempt_id)
             if on_record_ready:
                 for record_id in store.unstarted_extractions(run_id):
                     on_record_ready(run_id, record_id)
             store.update_run(
                 run_id,
+                attempt_id=attempt_id,
                 current_page=page_index,
                 current_module=0,
                 status="processing",
@@ -511,11 +790,27 @@ def process_pdf_run(
                                           (run_id, page_index)).fetchone()
                 existing_modules = json.loads(progress[0] or '[]') if progress else []
                 if not existing_modules:
-                    submit_stage1(store, run_id, page_path, output_dir, page_index, len(pages),
-                                  spire_markers, pdf_path=pdf_path)
+                    if attempt_id is not None:
+                        submit_stage1(
+                            store, run_id, page_path, output_dir, page_index, len(pages),
+                            spire_markers, pdf_path=pdf_path, attempt_id=attempt_id,
+                        )
+                    else:
+                        submit_stage1(
+                            store, run_id, page_path, output_dir, page_index, len(pages),
+                            spire_markers, pdf_path=pdf_path,
+                        )
                 elif store.needs_page1_metadata(run_id):
-                    submit_page1_metadata(store, run_id, existing_modules, output_dir,
-                                          pdf_path=pdf_path, page_path=page_path)
+                    if attempt_id is not None:
+                        submit_page1_metadata(
+                            store, run_id, existing_modules, output_dir,
+                            pdf_path=pdf_path, page_path=page_path, attempt_id=attempt_id,
+                        )
+                    else:
+                        submit_page1_metadata(
+                            store, run_id, existing_modules, output_dir,
+                            pdf_path=pdf_path, page_path=page_path,
+                        )
             saved_keys = store.page_candidate_keys(run_id, page_index) if run.get("resume_requested") else []
             submitted_count = previous_summary.get("stage3", {}).get("submitted_crop_count", 0)
             results = previous_summary.get("stage3", {}).get("results", [])
@@ -567,13 +862,17 @@ def process_pdf_run(
                 offset = 0
                 try:
                     while process.poll() is None:
-                        ensure_active(store, run_id)
+                        ensure_active(store, run_id, attempt_id=attempt_id)
                         offset = consume_new_events(
-                            events_file, offset, store, run_id, log, on_record_ready
+                            events_file, offset, store, run_id, log, on_record_ready,
+                            attempt_id=attempt_id,
                         )
                         time.sleep(0.25)
-                    ensure_active(store, run_id)
-                    consume_new_events(events_file, offset, store, run_id, log, on_record_ready)
+                    ensure_active(store, run_id, attempt_id=attempt_id)
+                    consume_new_events(
+                        events_file, offset, store, run_id, log, on_record_ready,
+                        attempt_id=attempt_id,
+                    )
                 finally:
                     stop_process(process)
                     output_thread.join(timeout=5)
@@ -588,24 +887,33 @@ def process_pdf_run(
             if summary.get("status") not in {None, "ok"} or process.returncode != 0:
                 detail = summary.get("message") or "图纸处理未完整结束，请检查本页 pipeline.log。"
                 page_issues.append(f"第 {page_index} 页：{detail}")
-                store.update_run(run_id, error="\n".join(page_issues))
+                store.update_run(run_id, attempt_id=attempt_id, error="\n".join(page_issues))
             STAGE_DURATION.labels("page_pipeline").observe(time.perf_counter() - page_started)
             # A partial pipeline result still yields valid refined rows. Continue pages.
 
         if page_issues and not store.list_records(run_id):
-            store.update_run(run_id, status="failed", error="\n".join(page_issues))
+            store.update_run(run_id, attempt_id=attempt_id, status="failed", error="\n".join(page_issues))
             return
-        store.update_run(run_id, status="extracting", current_page=len(pages),
-                         error="\n".join(page_issues) or None)
+        store.update_run(
+            run_id,
+            attempt_id=attempt_id,
+            status="extracting",
+            current_page=len(pages),
+            error="\n".join(page_issues) or None,
+        )
         run_log(run_id, "page recognition complete; waiting for field extraction")
+    except PipelineStopping:
+        run_log(run_id, "shutdown requested; interrupting run")
     except RunCancelled:
         run_log(run_id, "cancellation requested")
     except Exception as exc:
-        store.update_run(run_id, status="failed", error=f"{type(exc).__name__}: {exc}")
+        store.update_run(run_id, attempt_id=attempt_id, status="failed", error=f"{type(exc).__name__}: {exc}")
         run_log(run_id, f"run failed: {type(exc).__name__}: {exc}")
     finally:
-        store.finish_cancellation(run_id)
-        deleted_dir = store.finalize_requested_deletion(run_id)
-        if deleted_dir:
-            shutil.rmtree(deleted_dir, ignore_errors=True)
+        if attempt_id is None:
+            # Standalone invocation (outside TaskQueue) finalizes cancellation/deletion directly.
+            store.finish_cancellation(run_id)
+            deleted_dir = store.finalize_requested_deletion(run_id)
+            if deleted_dir:
+                shutil.rmtree(deleted_dir, ignore_errors=True)
         RUNS_ACTIVE.dec()

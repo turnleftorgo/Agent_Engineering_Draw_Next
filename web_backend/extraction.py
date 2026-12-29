@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import itertools
 import os
 import queue
 import re
@@ -11,13 +10,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from .store import ScanStore
-from .model_settings import get_enabled_proxy_url
-from .page1_layout import crop_page1_metadata
+from .model_settings import CONCURRENCY, get_enabled_proxy_url
+from .page1_layout import PIPELINE_STOPPING, crop_page1_metadata
 from .logging_config import logger
 from .metrics import (
     EXTRACTION_ACTIVE, EXTRACTION_DURATION, EXTRACTION_QUEUED,
@@ -279,12 +279,14 @@ def _run_extraction(
     result_status = "failed"
     version = int(record["crop_version"])
     digest = str(record["crop_sha256"])
-    if not store.set_extraction_status(record_id, version, "processing"):
-        EXTRACTION_ACTIVE.dec()
-        EXTRACTION_DURATION.observe(time.perf_counter() - started)
-        EXTRACTION_TOTAL.labels("cancelled").inc()
-        return
     try:
+        if PIPELINE_STOPPING.is_set():
+            store.set_extraction_status(record_id, version, "failed", error="后端中断，请重新上传 PDF")
+            result_status = "cancelled"
+            return
+        if not store.set_extraction_status(record_id, version, "processing"):
+            result_status = "cancelled"
+            return
         image_path = Path(record["effective_crop_path"])
         manual_unmarked = bool(record.get("is_manual") and not record.get("marker_bbox"))
         model_started = time.perf_counter()
@@ -319,6 +321,8 @@ def _run_extraction(
                 extra={"event": "extraction_finished", "run_id": record["run_id"],
                        "record_id": record_id, "result": "success"},
             )
+        else:
+            result_status = "cancelled"
     except Exception as exc:
         store.set_extraction_status(
             record_id, version, "failed", error=f"{type(exc).__name__}: {exc}"
@@ -334,47 +338,140 @@ def _run_extraction(
         EXTRACTION_DURATION.observe(time.perf_counter() - started)
 
 
-_EXTRACTION_QUEUE: queue.PriorityQueue[tuple[int, int, Future[Any], tuple[Any, ...]]] = queue.PriorityQueue()
-_QUEUE_SEQUENCE = itertools.count()
-_FUTURES: dict[Future[Any], tuple[str, str]] = {}
+class _ExtractionJob(NamedTuple):
+    run_id: str
+    priority: bool
+    future: Future[None]
+    args: tuple[Any, ...]
+
+
+class _ExtractionQueue(queue.Queue[_ExtractionJob | None]):
+    """Manual FIFO priority queue + per-PDF round-robin automatic queue.
+
+    queue.Queue holds its internal mutex around _init/_qsize/_put/_get.
+    """
+
+    def __init__(self, max_workers: int) -> None:
+        self.max_workers = max(1, int(max_workers))
+        super().__init__()
+
+    def _init(self, maxsize: int) -> None:
+        self._manual: deque[_ExtractionJob | None] = deque()
+        self._automatic: OrderedDict[str, deque[_ExtractionJob]] = OrderedDict()
+
+    def _qsize(self) -> int:
+        return len(self._manual) + sum(len(jobs) for jobs in self._automatic.values())
+
+    def _put(self, item: _ExtractionJob | None) -> None:
+        if item is None or item.priority:
+            self._manual.append(item)
+            return
+        # With K=1 preserve strict global FIFO; with K>1 round-robin across PDFs.
+        key = item.run_id if self.max_workers > 1 else ""
+        self._automatic.setdefault(key, deque()).append(item)
+
+    def _get(self) -> _ExtractionJob | None:
+        if self._manual:
+            return self._manual.popleft()
+        key, jobs = self._automatic.popitem(last=False)
+        job = jobs.popleft()
+        if jobs:
+            self._automatic[key] = jobs
+        return job
+
+
+_MAX_WORKERS: int = CONCURRENCY.max_concurrent_runs
+_EXTRACTION_QUEUE = _ExtractionQueue(_MAX_WORKERS)
+_FUTURES: dict[Future[None], tuple[str, str, int]] = {}
 _FUTURES_LOCK = threading.Lock()
-_WORKER: threading.Thread | None = None
+_FUTURES_COND = threading.Condition(_FUTURES_LOCK)
+_WORKERS: list[threading.Thread] = []
+_SHUTDOWN_LOCK = threading.Lock()
+_DRAINING = False
 
 
 def _extraction_worker() -> None:
     while True:
-        _, _, future, args = _EXTRACTION_QUEUE.get()
+        job = _EXTRACTION_QUEUE.get()
         try:
-            if future.set_running_or_notify_cancel():
+            if job is None:
+                return
+            if job.future.set_running_or_notify_cancel():
                 try:
-                    result = _run_extraction(*args)
+                    _run_extraction(*job.args)
                 except BaseException as exc:
-                    future.set_exception(exc)
+                    job.future.set_exception(exc)
+                    logger.exception("Extraction worker error", extra={"run_id": job.run_id})
                 else:
-                    future.set_result(result)
+                    job.future.set_result(None)
         finally:
             _EXTRACTION_QUEUE.task_done()
 
 
-def _start_worker_locked() -> None:
-    global _WORKER
-    if _WORKER is None or not _WORKER.is_alive():
-        _WORKER = threading.Thread(target=_extraction_worker, name="qwen-vl-extract", daemon=True)
-        _WORKER.start()
+def _start_workers_locked() -> None:
+    _WORKERS[:] = [worker for worker in _WORKERS if worker.is_alive()]
+    while len(_WORKERS) < _MAX_WORKERS:
+        worker = threading.Thread(
+            target=_extraction_worker,
+            name=f"qwen-vl-extract-{len(_WORKERS) + 1}",
+            daemon=True,
+        )
+        worker.start()
+        _WORKERS.append(worker)
 
 
-def cancel_queued_extractions(run_id: str) -> None:
+def extraction_pending(run_id: str) -> bool:
+    """Return True if any queued or in-flight extraction belongs to run_id."""
+    with _FUTURES_LOCK:
+        return any(owner == run_id for owner, _, _ in _FUTURES.values())
+
+
+def wait_for_extractions(run_id: str, timeout: float | None = None) -> bool:
+    """Wait until all queued/in-flight extraction futures for run_id finish."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with _FUTURES_COND:
+        while any(owner == run_id for owner, _, _ in _FUTURES.values()):
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return False
+            _FUTURES_COND.wait(timeout=remaining)
+        return True
+
+
+def shutdown_extraction_workers(timeout: float | None = 15.0) -> None:
+    """Drain accepted extraction work and stop worker threads cleanly."""
+    global _DRAINING
+    with _SHUTDOWN_LOCK:
+        with _FUTURES_LOCK:
+            _DRAINING = True
+            workers = [worker for worker in _WORKERS if worker.is_alive()]
+        if workers:
+            _EXTRACTION_QUEUE.join()
+            for _ in workers:
+                _EXTRACTION_QUEUE.put(None)
+            deadline = None if timeout is None else time.monotonic() + timeout
+            for worker in workers:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                worker.join(timeout=remaining)
+        with _FUTURES_LOCK:
+            _WORKERS[:] = [worker for worker in _WORKERS if worker.is_alive()]
+            _DRAINING = False
+
+
+def configure_extraction_workers(max_workers: int) -> None:
+    """Reconfigure extraction pool size after draining (primarily for tests)."""
+    global _MAX_WORKERS
+    target = max(1, int(max_workers))
+    shutdown_extraction_workers()
+    with _FUTURES_LOCK:
+        _MAX_WORKERS = target
+        _EXTRACTION_QUEUE.max_workers = target
+
+
+def cancel_queued_extractions(run_id: str) -> int:
     # Snapshot under the lock: Future.cancel() can synchronously invoke callbacks.
     with _FUTURES_LOCK:
-        futures = [future for future, (owner, _) in _FUTURES.items() if owner == run_id]
-    for future in futures:
-        future.cancel()
-
-
-def cancel_record_extraction(record_id: str) -> int:
-    """Cancel any queued (not yet started) extraction jobs for one record."""
-    with _FUTURES_LOCK:
-        futures = [future for future, (_, target) in _FUTURES.items() if target == record_id]
+        futures = [future for future, (owner, _, _) in _FUTURES.items() if owner == run_id]
     cancelled = 0
     for future in futures:
         if future.cancel():
@@ -382,43 +479,73 @@ def cancel_record_extraction(record_id: str) -> int:
     return cancelled
 
 
-def _forget_future(future: Future[Any]) -> None:
+def cancel_record_extraction(record_id: str, *, before_version: int | None = None) -> int:
+    """Cancel queued extraction jobs for one record, optionally only superseded versions."""
+    with _FUTURES_LOCK:
+        futures = [
+            future
+            for future, (_, target, version) in _FUTURES.items()
+            if target == record_id and (before_version is None or version < before_version)
+        ]
+    cancelled = 0
+    for future in futures:
+        if future.cancel():
+            cancelled += 1
+    return cancelled
+
+
+def _forget_future(future: Future[None]) -> None:
     if future.cancelled():
         EXTRACTION_QUEUED.dec()
-    with _FUTURES_LOCK:
+    with _FUTURES_COND:
         _FUTURES.pop(future, None)
+        _FUTURES_COND.notify_all()
 
 
 def queue_record_extraction(
     store: ScanStore, run_id: str, record_id: str, *,
     priority: bool = False, retry_version: int | None = None,
+    expected_version: int | None = None,
 ) -> bool:
     endpoint, model, api_key = _model_config()
     proxy_url = get_enabled_proxy_url()
     record = store.get_record(run_id, record_id)
     if not record or (retry_version is not None and record["crop_version"] != retry_version):
         return False
-    image_path = Path(record["effective_crop_path"])
-    if not image_path.is_file():
-        store.set_extraction_status(
-            record_id, int(record.get("crop_version") or 0), "failed",
-            error="有效截图文件不存在",
-        )
+    version = int(record.get("crop_version") or 0)
+    if expected_version is not None and version != expected_version:
         return False
-    digest = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    image_path = Path(record["effective_crop_path"])
+    try:
+        digest = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        message = "有效截图文件不存在" if isinstance(exc, FileNotFoundError) else f"读取截图失败: {exc}"
+        store.set_extraction_status(record_id, version, "failed", error=message)
+        return False
     prepared = store.prepare_extraction(
-        record_id, digest, model, expected_version=record["crop_version"], retry=retry_version is not None,
+        record_id, digest, model, expected_version=version, retry=retry_version is not None,
     )
     if prepared is None:
         return False
-    EXTRACTION_QUEUED.inc()
-    future: Future[Any] = Future()
-    with _FUTURES_LOCK:
-        _FUTURES[future] = (run_id, record_id)
-        _start_worker_locked()
+    prepared_version = int(prepared["crop_version"])
+    # Even if background recovery claims a freshly saved manual crop first, keep it prioritized.
+    manual = bool(priority or prepared.get("is_manual") or prepared.get("user_crop_path"))
+    future: Future[None] = Future()
     future.add_done_callback(_forget_future)
-    _EXTRACTION_QUEUE.put((0 if priority else 1, next(_QUEUE_SEQUENCE), future,
-                           (store, prepared, record_id, endpoint, model, api_key, proxy_url)))
+    args = (store, prepared, record_id, endpoint, model, api_key, proxy_url)
+    try:
+        with _FUTURES_LOCK:
+            if _DRAINING or PIPELINE_STOPPING.is_set():
+                raise RuntimeError("字段抽取服务正在停止")
+            _start_workers_locked()
+            _FUTURES[future] = (run_id, record_id, prepared_version)
+            EXTRACTION_QUEUED.inc()
+            _EXTRACTION_QUEUE.put(_ExtractionJob(run_id, manual, future, args))
+    except Exception as exc:
+        store.set_extraction_status(
+            record_id, prepared_version, "failed", error=f"{type(exc).__name__}: {exc}",
+        )
+        raise
     # Cancellation can race between database preparation and submission.
     if store.cancellation_requested(run_id):
         future.cancel()
@@ -573,7 +700,10 @@ def extract_page1_metadata(
     context = {"run_id": run_id, "stage": "page1_metadata", "page_index": 1}
     if pdf_path and page_path:
         try:
-            pdf_revision, pdf_title = crop_page1_metadata(pdf_path, page_path, output_dir)
+            pdf_revision, pdf_title = crop_page1_metadata(
+                pdf_path, page_path, output_dir,
+                cancelled=lambda: store.cancellation_requested(run_id),
+            )
         except Exception as exc:
             logger.warning("Page 1 PDF crop failed (%s), using Stage 1", type(exc).__name__, extra=context)
     revision_path = pdf_revision or visual_revision
@@ -592,7 +722,7 @@ def extract_page1_metadata(
     if revision_path is not None:
         allowed_by_crops.update(("revision", "author", "drawing_date"))
     target_fields = [field for field in pending_fields if field in allowed_by_crops]
-    if not target_fields or store.cancellation_requested(run_id):
+    if not target_fields or PIPELINE_STOPPING.is_set() or store.cancellation_requested(run_id):
         return []
     endpoint, model, api_key = _model_config()
     if not endpoint or not model:
