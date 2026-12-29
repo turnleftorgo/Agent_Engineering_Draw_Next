@@ -1,5 +1,133 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-29：拖拽调整框配色改为精密深海青
+
+### 改动方案
+
+纯 CSS 局部配色改动，不涉及 TSX 结构、交互逻辑、后端或依赖变更：
+
+1. **`web_frontend/app/globals.css`**：
+   - `.inline-crop-box`：`border` 由 `1.5px dashed #eab308` 改为 `1.5px dashed #0d9488`，`background` 由 `rgba(250, 204, 21, 0.09)` 改为 `rgba(13, 148, 136, 0.06)`，`box-shadow` 由 `0 0 0 1px rgba(9, 9, 11, 0.42)` 改为 `0 0 0 1px rgba(17, 94, 89, 0.22)`。
+   - `.inline-crop-label`：`background` 由 `var(--sig-sel)` 改为 `#0f766e`。
+   - `.crop-handle`：`background` 由 `var(--sig-sel)` 改为 `#0f766e`。
+   - 全站 `--sig-sel` 变量及拖拽框几何尺寸、圆角、定位与拖拽事件均保持不变。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | **21/21 通过** |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/`、`/scan`、`/compare` 全部预渲染通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-29：门户与对比页宽屏比例校准、审核按钮边框对齐与隐藏开发角标
+
+### 改动方案
+
+汇总落地 UI 改版后的三项视觉与开发体验微调，不涉及后端或依赖变化：
+
+1. **门户页与对比页宽屏比例校准（`web_frontend/app/globals.css`、`web_frontend/app/compare/page.tsx`）**：
+   - 将 `.portal-container` 与 `.compare-main` 扩宽至 `min(1580px, 90vw)` 并配置纵向居中与响应断点（`≤1050px` 堆叠、`≤760px` 满宽顶对齐）；放大 `.hero-plate`（`clamp(410px, 50vh, 560px)`）、标题字号（`clamp(38px, 3.8vw, 62px)`）、右侧三步流程与底部入口缩略图（`clamp(128px, 10.5vw, 168px)`）。
+   - 重排 `compare/page.tsx` 为与首页对称的 `1fr : 1.32fr` 左右双栏（`.compare-layout`），左侧呈现标题、说明、三项核心能力预览与 `40px` 操作按钮，右侧呈现等尺寸级的双图纸 `REV A / REV B` 差异线框板；顶栏右侧补齐 `EngineStatusBadge` 消除切页跳动。
+2. **「審核模式」按钮边框统一（`web_frontend/app/globals.css`）**：
+   - 将 `.audit-mode-toggle` 常规态由透明无框改为 `border: 1px solid var(--border-strong); color: var(--text-primary)`，与同栏「繼續處理 / 選擇 PDF」对齐，并移除深色模式下悬停时的冗余 `outline`。
+3. **关闭 Next.js 左下角调试角标（`web_frontend/next.config.ts`）**：
+   - 配置 `devIndicators: false`，在本地 `next dev` 开发模式彻底隐藏左下角黑色 `N` 圆形指示器。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | **21/21 通过** |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/`、`/scan`、`/compare` 全部预渲染通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-29：深邃黑藍主题提亮与工作台顶部导航条
+
+### 改动方案
+
+纯前端改动，不涉及后端与依赖：
+
+1. **`web_frontend/app/globals.css`**：重设 `html[data-theme='dark']` 背景阶梯（`#0d1117 / #111722 / #161d2a / #1b2332`），`--border-hair / --border-subtle / --border-strong / --nav-pill-border / --hero-plate-border / --thumb-plate-border / --sheet-border` 统一改为 `#6FC3DF` 系（结构线 0.6–1.0 透明度、表格内部网格 0.32）；新增 `.app-strip` 顶部导航条样式（下划线页签 + 右侧主题分段）、`.theme-icon-toggle` 圆形主题图标按钮与 `.scan-breadcrumb-file` 面包屑文件名样式。
+2. **`web_frontend/app/theme.tsx`**：新增 `ThemeIconToggle`（日/月图标单键切换）。
+3. **`web_frontend/app/scan/page.tsx`**：在 `scan-header` 之上渲染 `.app-strip`（`門戶頁` / `工作台 · 常規模式` / `工作台 · 審核模式` / `版本比較` + `ThemeSwitch`）；顶栏左侧面包屑改为 `Claw View / {pdf_name}`，中部移除重复文件名，右侧以 `ThemeIconToggle` 替换紧凑分段开关。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | **21/21 通过** |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/`、`/scan`、`/compare` 全部预渲染通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-29：全站高科技极简双主题 UI 改版与无遮挡高清晰工作台
+
+### 改动方案
+
+本次为纯前端视觉体系与工作台布局重构，不改动后端接口、数据库或外部依赖，涉及模块如下：
+
+1. **共享主题与品牌基础组件（新增 `web_frontend/app/theme.tsx`、更新 `web_frontend/app/layout.tsx`）**：
+   - 在 `layout.tsx` 的 `<head>` 注入极小无依赖防闪烁脚本，首屏读取 `localStorage['claw-view.theme.v1']`（默认 `'light'`）并设置 `<html data-theme="..." suppressHydrationWarning>`。
+   - 新增客户端模块 `theme.tsx`，使用 `useSyncExternalStore` 导出 `useAppTheme` / `setAppTheme`（零水合警告并跨标签页同步）、`ThemeSwitch`（「淺色極簡 / 深邃黑藍」分段开关，工作台窄屏自动精简为图标）、`BrandMark` 几何品牌标，以及探测 `GET /api/health` 的 `EngineStatusBadge`（「視覺辨識引擎就緒」/「引擎連線中」）。
+2. **门户页与版本对比页重构（`web_frontend/app/page.tsx`、`web_frontend/app/compare/page.tsx`）**：
+   - 重构首页 `/`：顶部三段式导航（左 `BrandMark` + `Claw View`、居中胶囊导航 `總覽 / 智慧掃描 / 版本比較` 且无独立月亮图标、右侧 `EngineStatusBadge` + `ThemeSwitch`）；主视觉采用极淡冷灰/冰蓝科技材质板展示「從圖紙到數據，從檢驗到交付。」与右侧不重叠的极淡 CAD 投影线框（标题下方不放冗余按钮），右栏展示精炼产品介绍与三步「檢驗流程」（`01 智慧解析` / `02 聯動復核` / `03 標準交付`），底部双栏极简入口跳转 `/scan` 与 `/compare`。
+   - 重构 `/compare` 占位页：接入统一顶栏、`ThemeSwitch` 及双版本差异线框示意。
+3. **扫描工作台无遮挡与高清晰升级（`web_frontend/app/scan/page.tsx`）**：
+   - 顶栏改为 `44px` 默认无框轻控件结构，保留全部状态（含 `queue-wait.ts` 排队等待时间与 `finalizing_metadata`「正在完成圖紙資料」、全图检验点进度与估时、审核模式/续跑/取消/上传按钮）并右侧挂载紧凑版 `ThemeSwitch`（不提供 AI 扫光关闭开关）。
+   - 将 `.drawing-toolbar` 移入 `.drawing-panel` 顶部常规流（位于 `.drawing-content-area` / `.drawing-viewport` 外部上方），配合 `DrawingZoomControls` 内联实时倍率读数（`100%–875%`）与 `− / + / 1:1` 轻控件，从物理结构上根除任何缩放倍率下遮挡图纸的可能；同步将 `applyDrawingZoom` 及 `drawingBaseWidth` 计算中的内边距由 `(28, 72)` 调整为与新 `.drawing-stage` 一致的 `(16, 16)`，确保点击定点缩放与工具栏三键视口中心缩放精准无偏移。
+   - 左侧面板将「檢驗資訊」标题栏压缩为 `32px` 紧凑条（含实时「N 筆擷取中」提示），检验表补充 `<colgroup>` 精确列宽（总最小宽 `848px`），表头完整不截断、数值列强制单行等宽对齐、窄分栏时横向滚动且冻结 `No.` 列。
+4. **双主题与极简工业样式系统（`web_frontend/app/globals.css`）**：
+   - 使用 `html[data-theme='light']`（「淺色極簡」）与 `html[data-theme='dark']`（「深邃黑藍」）CSS 变量系统重写全站样式：中性哑光表面阶梯、低干扰细结构线、默认无框悬停轻浮现控件、纯净无网格图纸画布、AI 工程蓝（`#1d64b8` / 深色 `#60a5fa`）与人工选中橙/黄（`#ea580c` / `#f97316`）分色动效，并完整覆盖 `<=1260px / <=1050px / <=900px / <=760px / <=540px` 响应式断点。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | **21/21 通过**（覆盖缩放锚点、手动新增合并、繁体错误映射、排队等待与「正在完成圖紙資料」） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/`、`/scan`、`/compare` 全部预渲染通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+| 真实浏览器视觉与交互核查 | 待用户在本地启动服务后直观验收双主题观感、零遮挡缩放与窄分栏横向滚动手感 |
+
+## 2026-12-29：首页图纸资料抽取与 PDF 槽位解耦
+
+### 改动方案
+
+在不突破 `3K` 客户端模型并发上限的前提下，解除首页标题/资料抽取对 PDF 执行槽位与排队估时的阻塞，涉及以下模块：
+
+1. **调度器立即释放槽位（`web_backend/task_queue.py`）**：
+   - `_execute_run()` 在全部自动检验点字段抽取完成后不再阻塞等待 `stage1_pending(run_id)`，直接调用 `finish_attempt()` 写入终态并释放槽位，立即唤醒协调线程领取下一份排队的 PDF；首页任务继续留在容量为 `K` 的 `_STAGE1_EXECUTOR` 中完成并回填（后一份 PDF 的首页任务自然在 K 池排队，总并发严格 ≤ `3K`）。
+   - 若任务在执行期间被请求删除（`delete_when_done=1`）且收尾时仍有后台首页或抽取任务在途，转交独立后台清理线程等待其退出后再删除目录，既保证目录安全又不卡住 PDF 槽位。
+2. **排队估时移除标题拖尾项（`web_backend/queue_estimator.py`）**：
+   - 槽位占用公式简化为 `remaining_prep + point_seconds`，移除 `metadata_seconds` 的 `max(...)` 拖尾与冷启动 3 秒收尾兜底；对于正在收尾且剩余自动点为 0、预处理已完成的活跃任务返回 `0.0s`，让后序任务直接进入「即將開始處理」而非虚假倒计时。
+3. **状态信号、记账与取消保护（`web_backend/store.py`、`web_backend/app.py`）**：
+   - `store.record_metadata_time()` 移除 `AND finished_at IS NULL` 过滤，确保释放槽位后完成的首页耗时仍可准确落库。
+   - `store.request_cancellation()` 新增 `has_background_stage1` 参数，`app.py` 的 `POST /cancel` 传入 `stage1_pending(run_id) > 0`，确保在「任务已结单、仅剩标题在途」时取消也能拦截迟到元数据写回。
+   - `app.py` 的 `GET /api/runs/{run_id}` 将 `progress.finalizing_metadata` 覆盖 `status in {'extracting', 'completed', 'partial_failed'}` 且 `stage1_pending > 0`、`pending_auto == 0`。
+4. **前端收尾文案与 0 秒等待适配（`web_frontend/app/scan/queue-wait.ts`）**：
+   - `getRunStatusLabel()` 在 `extracting`、`completed`、`partial_failed` 且 `finalizingMetadata === true` 时统一显示「正在完成圖紙資料」，标题完成后自动切回「處理完成」。
+   - `formatQueueWaitSummary()` 在 `basis !== 'unknown'` 且 `estimated_seconds === 0` 时展示「即將開始處理」。
+
+### 实施结果与验证
+
+- 实际落地额外将 `store.cancellation_requested()` 扩展为对 `delete_when_done=1` 生效，确保任务已释放槽位、仅剩后台标题运行时若收到删除请求可尽快中止后台首页任务并安全删除目录。
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `python3 -m pytest -q tests/`（含本地模拟 VLM 服务） | **108/108 通过**（含 `test_pending_page1_metadata_releases_slot_immediately_for_next_pdf_within_k_limit` 与 `test_slot_estimate_excludes_async_metadata_tail_and_zero_remaining_starts_immediately`，验证 `K=1` 下 PDF 1 仅剩标题时 PDF 2 立即获得槽位并完成、首页池峰值严格 ≤ `K`、标题随后正常回填与记账、取消拦截与延迟删目录安全） |
+| `cd web_frontend && node --test tests/*.test.mjs` | **21/21 通过**（覆盖 `completed`/`partial_failed` + `finalizingMetadata` 显示「正在完成圖紙資料」及 `0s` 等待显示「即將開始處理」） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/scan` 编译通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
 ## 2026-12-29：单参数多 PDF 并发调度与智能排队等待时间估算
 
 ### 改动方案

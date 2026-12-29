@@ -14,6 +14,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { BrandMark, ThemeIconToggle, ThemeSwitch } from '../theme';
 import { requireOk, UiError, uiErrorMessage } from './ui-errors';
 import { MANUAL_STATUS_LABELS, mergeRecordUpdate, MIN_MANUAL_EDGE, newManualKey, validManualBox } from './manual-audit';
 import {
@@ -170,6 +171,8 @@ type RefiningFrame = {
 
 const API_BASE = process.env.NEXT_PUBLIC_CLAW_VIEW_API ?? '';
 const ACTIVE_RUN_STORAGE_KEY = 'claw-view.active-run.v1';
+const DRAWING_STAGE_PAD_X = 16;
+const DRAWING_STAGE_PAD_Y = 16;
 const apiUrl = (path: string) => `${API_BASE}${path}`;
 
 type ActiveRunPointer = { run_id: string; backend_instance_id: string };
@@ -1097,12 +1100,11 @@ function DrawingZoomControls({
         disabled={disabled || atMin}
         onClick={onZoomOut}
       >
-        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <circle cx="8.75" cy="8.75" r="5.5" />
-          <path d="M13 13l4.25 4.25" />
-          <path d="M6.25 8.75h5" />
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+          <path d="M3.5 8h9" />
         </svg>
       </button>
+      <span className="drawing-zoom-readout" aria-live="polite">{percent}%</span>
       <button
         type="button"
         className="drawing-zoom-button"
@@ -1111,10 +1113,8 @@ function DrawingZoomControls({
         disabled={disabled || atMax}
         onClick={onZoomIn}
       >
-        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <circle cx="8.75" cy="8.75" r="5.5" />
-          <path d="M13 13l4.25 4.25" />
-          <path d="M8.75 6.25v5M6.25 8.75h5" />
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+          <path d="M8 3.5v9M3.5 8h9" />
         </svg>
       </button>
       <button
@@ -1124,14 +1124,7 @@ function DrawingZoomControls({
         title={`還原 1:1（目前 ${percent}%）`}
         disabled={disabled || atMin}
         onClick={onReset}
-      >
-        <svg viewBox="0 0 22 20" width="18" height="16" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <rect x="2" y="3" width="18" height="14" rx="1.6" />
-          <path d="M6.75 7.25v5.5M15.25 7.25v5.5" />
-          <circle cx="11" cy="8.6" r="0.7" fill="currentColor" stroke="none" />
-          <circle cx="11" cy="11.4" r="0.7" fill="currentColor" stroke="none" />
-        </svg>
-      </button>
+      >1:1</button>
     </div>
   );
 }
@@ -1229,7 +1222,7 @@ export default function ScanPage() {
     const clampedNext = Math.max(0, Math.min(ZOOM_STEPS.length - 1, Math.floor(nextIndex)));
     if (clampedNext === drawingZoom.index) return;
     if (drawingBaseWidth <= 0) {
-      const measured = Math.max(160, Math.round(viewport.clientWidth - 56));
+      const measured = Math.max(160, Math.round(viewport.clientWidth - DRAWING_STAGE_PAD_X * 2));
       if (measured > 0) setDrawingBaseWidth(measured);
     }
     const prevZoom = zoomScaleAt(drawingZoom.index);
@@ -1245,8 +1238,8 @@ export default function ScanPage() {
             pointerY: anchor.clientY - viewportRect.top,
             prevZoom,
             nextZoom,
-            paddingLeft: 28,
-            paddingTop: 72,
+            paddingLeft: DRAWING_STAGE_PAD_X,
+            paddingTop: DRAWING_STAGE_PAD_Y,
           })
         : computeViewportCenterAnchorScroll({
             scrollLeft: viewport.scrollLeft,
@@ -1255,8 +1248,8 @@ export default function ScanPage() {
             viewportHeight: viewport.clientHeight,
             prevZoom,
             nextZoom,
-            paddingLeft: 28,
-            paddingTop: 72,
+            paddingLeft: DRAWING_STAGE_PAD_X,
+            paddingTop: DRAWING_STAGE_PAD_Y,
           }),
     });
   }, [drawingBaseWidth, drawingZoom.index]);
@@ -1277,7 +1270,7 @@ export default function ScanPage() {
     const viewport = drawingViewportRef.current;
     if (!viewport) return;
     const syncBaseWidth = () => {
-      const next = Math.max(160, Math.round(viewport.clientWidth - 56));
+      const next = Math.max(160, Math.round(viewport.clientWidth - DRAWING_STAGE_PAD_X * 2));
       setDrawingBaseWidth((current) => current === next ? current : next);
     };
     const observer = new ResizeObserver(syncBaseWidth);
@@ -2080,13 +2073,35 @@ export default function ScanPage() {
   const runStatusLabel = run
     ? getRunStatusLabel(run.status, RUN_STATUS_LABELS, run.progress.finalizing_metadata)
     : '';
+  const activeExtractingCount = run?.records.filter((record) => record.extraction_status === 'processing').length ?? 0;
 
   return (
     <main className="scan-page">
+      <nav className="app-strip" aria-label="頁面導覽">
+        <div className="app-strip-tabs">
+          <Link className="app-strip-tab" href="/">門戶頁</Link>
+          <button
+            type="button"
+            className={`app-strip-tab ${!auditMode ? 'is-active' : ''}`}
+            aria-pressed={!auditMode}
+            onClick={() => { if (auditMode) toggleAuditMode(); }}
+          >工作台 · 常規模式</button>
+          <button
+            type="button"
+            className={`app-strip-tab ${auditMode ? 'is-active' : ''}`}
+            aria-pressed={auditMode}
+            disabled={!auditMode && (!run || uploading || isRestoring)}
+            onClick={() => { if (!auditMode) toggleAuditMode(); }}
+          >工作台 · 審核模式</button>
+          <Link className="app-strip-tab" href="/compare">版本比較</Link>
+        </div>
+        <ThemeSwitch compact />
+      </nav>
       <header className="scan-header">
         <div className="scan-brand-group">
-          <Link className="brand" href="/" aria-label="Claw View"><span className="brand-mark" aria-hidden="true">CV</span><span>Claw View</span></Link>
-          <Link className="back-home-link" href="/">← 主畫面</Link>
+          <Link className="brand" href="/" aria-label="Claw View 首頁"><BrandMark size={19} /><span>Claw View</span></Link>
+          <span className="scan-breadcrumb-sep" aria-hidden="true">/</span>
+          <span className="scan-breadcrumb-file" title={run?.pdf_name}>{run?.pdf_name ?? '尚未選擇圖紙'}</span>
         </div>
         <div className="scan-progress" aria-live="polite">
           <div className="scan-run-state">
@@ -2098,7 +2113,7 @@ export default function ScanPage() {
                   <>
                     {queueSummary.waitText && (
                       <span className="queue-eta-badge">
-                        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+                        <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
                           <circle cx="10" cy="10" r="8" />
                           <path d="M10 5.5V10L13 12" />
                         </svg>
@@ -2108,7 +2123,6 @@ export default function ScanPage() {
                     <span className="queue-position-text">{queueSummary.positionText}</span>
                   </>
                 ) : <span>第 {run.current_page || 0}/{run.total_pages || '—'} 頁</span>}
-                <span className="progress-file" title={run.pdf_name}>{run.pdf_name}</span>
               </>
             ) : <span>等待 PDF</span>}
           </div>
@@ -2122,6 +2136,7 @@ export default function ScanPage() {
             ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing'))) ?
             <button className="cancel-run-button" type="button" disabled={cancelling || run.status === 'cancelling' || uploading} onClick={() => void cancelRun()}>{cancelling || run.status === 'cancelling' ? '正在取消…' : '取消任務'}</button> :
             <button className="upload-compact" type="button" disabled={uploading || isRestoring} onClick={() => inputRef.current?.click()}>{uploading ? '上傳中…' : isRestoring ? '恢復中…' : '選擇 PDF'}</button>}
+          <ThemeIconToggle />
         </div>
         <input ref={inputRef} className="visually-hidden" type="file" accept="application/pdf,.pdf" onChange={(event: ChangeEvent<HTMLInputElement>) => void uploadPdf(event.target.files?.[0])} />
       </header>
@@ -2151,9 +2166,46 @@ export default function ScanPage() {
               <div className="audit-empty-state"><span className="audit-empty-mark">◎</span><strong>選擇一個 FAI 開始審核</strong><small>將游標移到右側圓圈上即可預覽，點選即可鎖定</small></div>
             )
           ) : <>
-          <div className="panel-heading"><div><span className="panel-kicker">INSPECTION INDEX</span><h1>檢驗資訊</h1></div><span className="record-count">{run?.records.length ?? 0} 筆</span></div>
+          <div className="panel-heading">
+            <div className="panel-heading-title">
+              <h1>檢驗資訊</h1>
+              <span className="record-count">{run?.records.length ?? 0} 筆</span>
+            </div>
+            {activeExtractingCount > 0 && <span className="panel-ai-count">{activeExtractingCount} 筆擷取中</span>}
+          </div>
           <div className="inspection-table-wrap"><div className="inspection-table-scroll"><table className="inspection-table">
-            <thead><tr><th>No.</th><th>Module</th><th>Page</th><th>FAI</th><th>SPC</th><th>Description</th><th>Nominal</th><th>USL</th><th>LSL</th><th>SPC截圖</th><th>100%</th><th>DC</th><th>Points</th></tr></thead>
+            <colgroup>
+              <col style={{ width: '40px' }} />
+              <col style={{ width: '64px' }} />
+              <col style={{ width: '54px' }} />
+              <col style={{ width: '48px' }} />
+              <col style={{ width: '46px' }} />
+              <col style={{ width: '172px' }} />
+              <col style={{ width: '68px' }} />
+              <col style={{ width: '58px' }} />
+              <col style={{ width: '58px' }} />
+              <col style={{ width: '88px' }} />
+              <col style={{ width: '48px' }} />
+              <col style={{ width: '52px' }} />
+              <col style={{ width: '52px' }} />
+            </colgroup>
+            <thead>
+              <tr>
+                <th className="col-center">No.</th>
+                <th>Module</th>
+                <th className="col-center">Page</th>
+                <th className="col-center">FAI</th>
+                <th className="col-center">SPC</th>
+                <th>Description</th>
+                <th className="col-right">Nominal</th>
+                <th className="col-right">USL</th>
+                <th className="col-right">LSL</th>
+                <th className="col-center">SPC截圖</th>
+                <th className="col-center">100%</th>
+                <th className="col-center">DC</th>
+                <th className="col-center">Points</th>
+              </tr>
+            </thead>
             <tbody>
               {run?.records.map((record, index) => {
                 const isAiFilling = record.extraction_status === 'processing';
@@ -2162,7 +2214,7 @@ export default function ScanPage() {
                 return (
                 <tr key={record.id} className={`${selectedId === record.id ? 'is-selected ' : ''}${isAiFilling ? 'is-ai-filling' : ''}`} onClick={() => selectRecord(record, true)}>
                   <td
-                    className={`row-no-cell ${rowContextEntry?.record.id === record.id ? 'is-context-open' : ''}`}
+                    className={`row-no-cell col-center col-num ${rowContextEntry?.record.id === record.id ? 'is-context-open' : ''}`}
                     title="右鍵點擊可開啟操作選單"
                     onContextMenu={(event: ReactMouseEvent<HTMLTableCellElement>) => {
                       event.preventDefault();
@@ -2171,14 +2223,14 @@ export default function ScanPage() {
                       setRowContextMenu({ x: event.clientX, y: event.clientY, recordId: record.id });
                     }}
                   >{index + 1}</td>
-                  <td><EditableCell value={record.module} onSave={(value) => updateRecordField(record.id, 'module', value)} /></td>
-                  <td>page {record.page_index}</td>
-                  <td className="fai-value"><EditableCell value={record.fai} aiFilling={fieldAiFilling('fai', record.fai)} onSave={(value) => updateRecordField(record.id, 'fai', value)} /></td>
-                  <td><EditableCell value={record.spc} aiFilling={fieldAiFilling('spc', record.spc)} onSave={(value) => updateRecordField(record.id, 'spc', value)} /></td>
+                  <td className="col-nowrap"><EditableCell value={record.module} onSave={(value) => updateRecordField(record.id, 'module', value)} /></td>
+                  <td className="col-center col-num col-muted">p.{record.page_index}</td>
+                  <td className="fai-value col-center col-num"><EditableCell value={record.fai} aiFilling={fieldAiFilling('fai', record.fai)} onSave={(value) => updateRecordField(record.id, 'fai', value)} /></td>
+                  <td className="col-center col-num"><EditableCell value={record.spc} aiFilling={fieldAiFilling('spc', record.spc)} onSave={(value) => updateRecordField(record.id, 'spc', value)} /></td>
                   <td className="description-cell"><EditableCell value={record.description} aiFilling={fieldAiFilling('description', record.description)} onSave={(value) => updateRecordField(record.id, 'description', value)} /></td>
-                  <td><EditableCell value={record.nominal} aiFilling={fieldAiFilling('nominal', record.nominal)} onSave={(value) => updateRecordField(record.id, 'nominal', value)} /></td>
-                  <td><EditableCell value={record.usl} aiFilling={fieldAiFilling('usl', record.usl)} onSave={(value) => updateRecordField(record.id, 'usl', value)} /></td>
-                  <td><EditableCell value={record.lsl} aiFilling={fieldAiFilling('lsl', record.lsl)} onSave={(value) => updateRecordField(record.id, 'lsl', value)} /></td>
+                  <td className="col-right col-num"><EditableCell value={record.nominal} aiFilling={fieldAiFilling('nominal', record.nominal)} onSave={(value) => updateRecordField(record.id, 'nominal', value)} /></td>
+                  <td className="col-right col-num"><EditableCell value={record.usl} aiFilling={fieldAiFilling('usl', record.usl)} onSave={(value) => updateRecordField(record.id, 'usl', value)} /></td>
+                  <td className="col-right col-num"><EditableCell value={record.lsl} aiFilling={fieldAiFilling('lsl', record.lsl)} onSave={(value) => updateRecordField(record.id, 'lsl', value)} /></td>
                   <td className="thumbnail-cell">
                     <button
                       type="button"
@@ -2195,13 +2247,13 @@ export default function ScanPage() {
                       <img src={`${apiUrl(record.crop_url)}?v=${record.crop_version}-${encodeURIComponent(record.updated_at)}`} alt={`FAI ${record.fai ?? ''} 截圖`} />
                     </button>
                   </td>
-                  <td><EditableCell value={record.hundred_percent} aiFilling={fieldAiFilling('hundred_percent', record.hundred_percent)} onSave={(value) => updateRecordField(record.id, 'hundred_percent', value)} /></td>
-                  <td><EditableCell value={record.dc} aiFilling={fieldAiFilling('dc', record.dc)} onSave={(value) => updateRecordField(record.id, 'dc', value)} /></td>
-                  <td><EditableCell value={record.points} aiFilling={fieldAiFilling('points', record.points)} onSave={(value) => updateRecordField(record.id, 'points', value)} /></td>
+                  <td className="col-center col-nowrap"><EditableCell value={record.hundred_percent} aiFilling={fieldAiFilling('hundred_percent', record.hundred_percent)} onSave={(value) => updateRecordField(record.id, 'hundred_percent', value)} /></td>
+                  <td className="col-center col-nowrap"><EditableCell value={record.dc} aiFilling={fieldAiFilling('dc', record.dc)} onSave={(value) => updateRecordField(record.id, 'dc', value)} /></td>
+                  <td className="col-center col-num"><EditableCell value={record.points} aiFilling={fieldAiFilling('points', record.points)} onSave={(value) => updateRecordField(record.id, 'points', value)} /></td>
                 </tr>
                 );
               })}
-              {!run?.records.length && <tr className="empty-table-row"><td colSpan={13}>crop2_refined 完成後，結果會依 FAI 編號由小到大顯示在這裡</td></tr>}
+              {!run?.records.length && <tr className="empty-table-row"><td colSpan={13}>完成檢驗點掃描後，結果會依 FAI 編號由小到大顯示在這裡</td></tr>}
             </tbody>
           </table></div><div className="inspection-table-actions"><span>{editError}</span><div className="inspection-table-action-buttons"><button type="button" className="export-secondary-button" disabled={!run?.records.length || exportingImages} onClick={() => void exportImages()}>{exportingImages ? '正在打包…' : '匯出全部圖片包'}</button><button type="button" disabled={!run?.records.length || exporting} onClick={() => void exportExcel()}>{exporting ? '正在匯出…' : '匯出 Excel'}</button></div></div></div>
           </>}
@@ -2237,8 +2289,8 @@ export default function ScanPage() {
         <section className={`drawing-panel ${draggingFile ? 'is-file-dragging' : ''}`} onDragOver={(event: DragEvent<HTMLElement>) => { event.preventDefault(); setDraggingFile(true); }} onDragLeave={() => setDraggingFile(false)} onDrop={(event: DragEvent<HTMLElement>) => { event.preventDefault(); setDraggingFile(false); void uploadPdf(event.dataTransfer.files?.[0]); }}>
           <div className="drawing-toolbar">
             <div className="page-navigation">
-              <span>PDF PAGE</span>
-              <button type="button" aria-label="上一頁" disabled={!run || currentPage <= 1} onClick={() => changePage(currentPage - 1)}>▲</button>
+              <span>PAGE</span>
+              <button type="button" aria-label="上一頁" disabled={!run || currentPage <= 1} onClick={() => changePage(currentPage - 1)}>‹</button>
               <input
                 aria-label="跳至頁碼"
                 inputMode="numeric"
@@ -2249,12 +2301,15 @@ export default function ScanPage() {
                 }}
               />
               <strong>/ {run?.total_pages || '—'}</strong>
-              <button type="button" aria-label="下一頁" disabled={!run || currentPage >= (run.total_pages || 1)} onClick={() => changePage(currentPage + 1)}>▼</button>
+              <button type="button" aria-label="下一頁" disabled={!run || currentPage >= (run.total_pages || 1)} onClick={() => changePage(currentPage + 1)}>›</button>
             </div>
             {run && <div className="progress-summary">
               <span>FAI <b>{currentPageCandidateCount}</b></span>
               <span>REFINED <b>{currentPageRefinedCount}</b></span>
-              <span className="progress-percent"><i style={{ width: `${currentPagePercent}%` }} /><b>{currentPagePercent}%</b></span>
+              <span className="progress-percent">
+                <span className="progress-track" aria-hidden="true"><i style={{ width: `${currentPagePercent}%` }} /></span>
+                <b>{currentPagePercent}%</b>
+              </span>
               <DrawingZoomControls
                 zoomIndex={drawingZoom.index}
                 disabled={!showDrawingViewport}
@@ -2265,6 +2320,7 @@ export default function ScanPage() {
             </div>}
           </div>
 
+          <div className="drawing-content-area">
           {isRestoring ? (
             <div className="viewer-message"><span className="loader-ring" /><strong>正在檢查後端並恢復掃描任務</strong></div>
           ) : !run ? (
@@ -2341,6 +2397,7 @@ export default function ScanPage() {
           )}
           {draggingFile && <div className="drop-overlay">放開即可開始掃描 PDF</div>}
           {error && <div className="scan-error">{error}</div>}
+          </div>
         </section>
       </section>
       {previewRecord && previewAnchor && (

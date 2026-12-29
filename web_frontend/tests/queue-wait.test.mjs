@@ -116,6 +116,26 @@ test('formatQueueWaitSummary handles unknown, initial, next-up, and free-slot st
       startingSoon: true,
     },
   );
+
+  assert.deepEqual(
+    formatQueueWaitSummary(
+      {
+        ahead_active: 1,
+        ahead_queued: 0,
+        ahead_total: 1,
+        max_concurrent_runs: 1,
+        available_slots: 0,
+        estimated_seconds: 0,
+        basis: 'live',
+      },
+      1,
+    ),
+    {
+      positionText: '即將開始處理',
+      waitText: null,
+      startingSoon: true,
+    },
+  );
 });
 
 test('formatQueueWaitSummary preserves legacy queue_position fallback when queue_wait is absent', () => {
@@ -131,9 +151,17 @@ test('formatQueueWaitSummary preserves legacy queue_position fallback when queue
   });
 });
 
-test('getRunStatusLabel switches extracting label when finalizing page 1 metadata', () => {
-  const labels = { extracting: '正在擷取欄位', processing: '正在處理' };
+test('getRunStatusLabel switches label when finalizing page 1 metadata after slot release', () => {
+  const labels = {
+    extracting: '正在擷取欄位',
+    completed: '處理完成',
+    partial_failed: '處理完成',
+    processing: '正在處理',
+  };
   assert.equal(getRunStatusLabel('extracting', labels, false), '正在擷取欄位');
   assert.equal(getRunStatusLabel('extracting', labels, true), '正在完成圖紙資料');
+  assert.equal(getRunStatusLabel('completed', labels, true), '正在完成圖紙資料');
+  assert.equal(getRunStatusLabel('completed', labels, false), '處理完成');
+  assert.equal(getRunStatusLabel('partial_failed', labels, true), '正在完成圖紙資料');
   assert.equal(getRunStatusLabel('processing', labels, true), '正在處理');
 });

@@ -13,7 +13,6 @@ INSPECTION_SAMPLE_SIZE = 10
 _MAX_REASONABLE_SECONDS_PER_POINT = 3600.0
 _CANCELLING_TEARDOWN_SECONDS = 5.0
 _COLD_START_ZERO_POINT_PER_PAGE_SECONDS = 1.5
-_COLD_START_TAIL_SECONDS = 3.0
 
 
 @dataclass(frozen=True)
@@ -21,7 +20,6 @@ class _ReferenceTiming:
     calibrated_rate: float | None
     fallback_rate: float | None
     preprocess_per_page: float
-    metadata_seconds: float
 
 
 def _valid_positive(value: float | None, *, upper: float | None = None) -> bool:
@@ -73,7 +71,7 @@ def _load_reference_timing(
     # Include both 'completed' and 'partial_failed' attempts so drawings with a
     # few unresolved crops still contribute valid throughput and stage samples.
     history = db.execute(
-        """SELECT seconds_per_point, preprocess_seconds, page_count, metadata_seconds,
+        """SELECT seconds_per_point, preprocess_seconds, page_count,
                   completed_points,
                   ABS(COALESCE(active_load, concurrency_limit) - ?) AS distance
            FROM run_attempts
@@ -101,18 +99,6 @@ def _load_reference_timing(
             float(row["preprocess_seconds"]) / float(row["page_count"])
             for row in history
             if _valid_positive(row["page_count"]) and _valid_positive(row["preprocess_seconds"])
-        ]
-
-    metadata_samples = [
-        float(row["metadata_seconds"])
-        for row in closest_history
-        if _valid_positive(row["metadata_seconds"])
-    ]
-    if not metadata_samples:
-        metadata_samples = [
-            float(row["metadata_seconds"])
-            for row in history
-            if _valid_positive(row["metadata_seconds"])
         ]
 
     # Priority 2: calibrated rates from currently active runs (11, 21, 31... completions).
@@ -188,7 +174,6 @@ def _load_reference_timing(
         calibrated_rate=calibrated_rate,
         fallback_rate=fallback_rate,
         preprocess_per_page=float(median(prep_samples)) if prep_samples else 0.0,
-        metadata_seconds=float(median(metadata_samples)) if metadata_samples else 0.0,
     )
 
 
@@ -261,26 +246,19 @@ def _estimate_slot_duration(
         remaining_prep = 0.0
         prep_heuristic = False
 
-    if row["metadata_seconds"] is not None:
-        remaining_metadata = 0.0
-    else:
-        since_prep = 0.0 if queued else max(0.0, elapsed - est_prep)
-        remaining_metadata = max(0.0, reference.metadata_seconds - since_prep)
-
-    # Page-1 metadata runs in parallel with Stage 3 + field extraction; take max.
-    seconds = remaining_prep + max(point_seconds, remaining_metadata)
+    # Page-1 title/metadata extraction runs asynchronously in the Stage 1 pool and
+    # does NOT hold the PDF slot, so slot occupancy depends solely on prep + points.
+    seconds = remaining_prep + point_seconds
     if not _valid_positive(seconds):
-        # Zero-point drawing or finalizing metadata on cold start: return a small
-        # initial estimate rather than collapsing the entire queue to unknown.
-        fallback = (
-            max(_COLD_START_ZERO_POINT_PER_PAGE_SECONDS, pages * _COLD_START_ZERO_POINT_PER_PAGE_SECONDS)
-            if queued
-            else _COLD_START_TAIL_SECONDS
-        )
-        return fallback, False
+        if queued:
+            fallback = max(_COLD_START_ZERO_POINT_PER_PAGE_SECONDS, pages * _COLD_START_ZERO_POINT_PER_PAGE_SECONDS)
+            return fallback, False
+        # Active run has finished preprocessing and has 0 remaining automatic points;
+        # its slot is releasing immediately so avoid a misleading multi-second tail.
+        return 0.0, True
 
     if points == 0:
-        reliable = not prep_heuristic and (reference.preprocess_per_page > 0 or reference.metadata_seconds > 0)
+        reliable = not prep_heuristic and reference.preprocess_per_page > 0
     else:
         reliable = rate_calibrated and not prep_heuristic
     return seconds, reliable

@@ -45,7 +45,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 # Vision_Ironman_Max (Claw View) 当前项目全貌
 
-> **最后更新**：2026-12-29（已上线单参数多 PDF 并发调度 `CLAW_VIEW_MAX_CONCURRENT_RUNS=1..4`、低优先级预扫描复用、K 槽位排队等待时间估算、PyMuPDF 子进程隔离与大图内存优化）
+> **最后更新**：2026-12-29（已完成全站高科技极简双主题 UI 改版与 `/scan` 零遮挡停靠工具栏/高清晰 13 列工程表格升级，并保留单参数多 PDF 并发调度、低优先级预扫描复用、K 槽位排队估时与首页槽位解耦能力）
 > **维护约定**：本文档是当前项目的最新状态快照，供新会话 Agent 快速掌握全貌。每次批准的改进完成后，仅增量更新受影响的章节，不保留冗长历史流水账（历史需求与详细方案见 `prd.md` 与 `implement_plan.md`）。
 
 ---
@@ -68,7 +68,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 | `web_backend/orchestrator.py` | PDF 编排：Poppler 渲染（含轻量并发信号量背压与 5 字节头校验）、预扫描/正式扫描单飞共享 PyMuPDF 标记抽取、全图自动有效检验点预统计（`inspection_candidates`）、K 池首页 Stage 1 与显式 `--recovery-workers 1` 逐页 Stage 3 流水线及事件消费 |
 | `web_backend/extraction.py` | K 线程公平优先字段抽取器（人工 FIFO 优先、自动 `K=1` FIFO / `K>1` 按 PDF 轮转，按 `(run_id, record_id, crop_version)` 版本安全取消，红框提示词 `inspection-crop-v8-spc-letters`、无红框人工选区提示词 `inspection-manual-unmarked-v2-spc-letters`，含 SPC 纯字母校验）及首页修订表/标题栏 `thinking` 图纸资料抽取（`page1-metadata-v2-revision-rows`） |
 | `web_backend/page1_layout.py` | 在可取消独立子进程中执行 PyMuPDF 首页修订表/标题栏定位与高清 PNG 裁切，避免多线程调用 `fitz` |
-| `web_backend/queue_estimator.py` | K 槽位最小堆排队等待时间估算器（结合实时校准进度与 `completed`/`partial_failed` 历史负载样本，处理首页并行 `max`、0 点图纸与取消中槽位兜底） |
+| `web_backend/queue_estimator.py` | K 槽位最小堆排队等待时间估算器（结合实时校准进度与 `completed`/`partial_failed` 历史负载样本，仅按剩余预处理与检验点计算槽位占时，不含异步首页标题拖尾，含 0 点图纸与取消中槽位兜底） |
 | `web_backend/store.py` | SQLite（WAL 模式，`web_data/claw_view.sqlite3`）持久化：`runs`（含预扫描与 `attempt_id` 轮次防旧写）、`run_attempts`（每轮耗时与并发负载样本）、`records`、`crop_revisions`、`page_progress`、`inspection_points`、`inspection_timing`、`deleted_candidates` 及单事务快照 `get_run_snapshot`（含 `page_summaries` 与 `queue_wait`） |
 | `web_backend/model_settings.py` | 统一不可变并发配置 `ConcurrencySettings`（读取并校验 `CLAW_VIEW_MAX_CONCURRENT_RUNS`，默认 `1`）及模型请求代理配置（`CLAW_VIEW_PROXY_ENABLED` / `CLAW_VIEW_PROXY_URL`） |
 | `web_backend/logging_config.py` / `metrics.py` | 结构化单行 JSON 日志与 Prometheus 指标定义（含 `claw_run_capacity`、`claw_run_available_slots`、`claw_model_capacity`、`claw_prescan_active`） |
@@ -76,7 +76,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 | `qwen_module_fai_pipeline.py` | 单页视觉流水线 CLI：加载 Stage 1 模块检测、基于标记生成 Stage 2 种子框、执行 Stage 3 视觉完整性扩框恢复并通过 JSONL 输出事件（含 `--seeds-only` 原图复用与零拷贝 RGB 内存优化） |
 | `stage1_module_detector.py` | Stage 1 视觉大模型整页内容模块划分（由 `qwen_module_fai_pipeline.py` 动态加载，也可独立盲测） |
 | `qwen_fai_cluster_detector.py` | 原生单次 VLM 集群检测脚本，当前仍被 `qwen_module_fai_pipeline.py` 复用其部分工具函数 |
-| `web_frontend/app/` | React 19 + Next.js 16 + TypeScript 前端：`/`（首页）、`/scan`（核心扫描工作台，含繁体排队等待时间与「正在完成圖紙資料」状态）、`/compare`（占位页） |
+| `web_frontend/app/` | React 19 + Next.js 16 + TypeScript 前端：`/`（高科技极简门户页）、`/scan`（零遮挡高清晰扫描与复核工作台，含繁体排队等待时间与「正在完成圖紙資料」状态）、`/compare`（双版本差异线框占位页），新增 `theme.tsx` 统一提供「淺色極簡 / 深邃黑藍」双主题切换、`BrandMark` 与实时 `/api/health` 引擎就绪状态 |
 | `web_frontend/app/scan/queue-wait.ts` | 排队位置、等待时长与收尾状态文案纯函数（适配 K=1 / K>1 及 `unknown`/`initial`/`live`/空闲槽位状态） |
 | `web_frontend/app/scan/ui-errors.ts` | 将已知接口错误转换为繁体提示，未知错误按操作显示提示，保留 HTTP 状态码和成功响应数据 |
 | `web_frontend/app/scan/zoom-utils.ts` | 截图与图纸缩放纯函数：7 档倍率（`1×/1.75×/2.5×/3.5×/5.25×/7×/8.75×`）、图内点击循环与工具栏步进（`stepZoomIn`/`stepZoomOut`）、点击点中心锚点（`computePointAnchorScroll`，用于图内点击放大）与视口中心锚点（`computeViewportCenterAnchorScroll`，用于工具栏三键）滚动换算及 `1×` 基准适配尺寸 |
@@ -93,7 +93,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 ## 3. 端到端核心流水线与并发模型
 
 1. **上传与去重恢复**：`POST /api/runs` 计算 PDF SHA-256，在锁保护下匹配历史最近相同文件（历史缺失哈希时现场补算）；命中直接恢复旧任务，否则新建任务进入 SQLite 队列。
-2. **单参数 K 槽位并发调度与预扫描**：`TaskQueue` 由根目录 `.env` 唯一并发参数 `CLAW_VIEW_MAX_CONCURRENT_RUNS`（默认 `1`，已验证 `1～4`）驱动，内部维护协调线程、K 容量 PDF 执行池与 1 槽低优先级预扫描线程；原子领取（`BEGIN IMMEDIATE`）并登记 `attempt_id` 与 `run_attempts`，任意任务结束立即补槽，单任务异常隔离。排队中的 PDF 由低优先级线程提取 PyMuPDF 文字层并缓存 `spire_markers.json` 与预计点数，正式启动时直接复用已完成或进行中的同 PDF 提取任务。统一按「Stage 3 → 自动字段抽取 → 首页后台任务 → 写入终态 → 延迟删目录 → 释放槽位」收尾，全部自动字段完成但首页仍在抽取时顶栏显示「正在完成圖紙資料」。
+2. **单参数 K 槽位并发调度与预扫描**：`TaskQueue` 由根目录 `.env` 唯一并发参数 `CLAW_VIEW_MAX_CONCURRENT_RUNS`（默认 `1`，已验证 `1～4`）驱动，内部维护协调线程、K 容量 PDF 执行池与 1 槽低优先级预扫描线程；原子领取（`BEGIN IMMEDIATE`）并登记 `attempt_id` 与 `run_attempts`，任意任务结束立即补槽，单任务异常隔离。排队中的 PDF 由低优先级线程提取 PyMuPDF 文字层并缓存 `spire_markers.json` 与预计点数，正式启动时直接复用已完成或进行中的同 PDF 提取任务。全部页面 Stage 3 与自动检验点字段抽取完成后立即写入终态并释放 PDF 槽位（让下一份排队 PDF 立即获得执行机会）；若首页标题/资料仍在后台运行，则在容量为 `K` 的首页池异步完成并自动回填（不突破 `3K` 模型上限），前端顶栏保持显示「正在完成圖紙資料」直至回填完毕。
 3. **PDF 预处理（每份 PDF 一次）**：
    - 仅读 5 字节头校验 PDF；Poppler `pdftoppm -png -cropbox` 逐页渲染页面 PNG（受最多 2 路渲染信号量背压，防止 4 并发同时渲染超大页面引发内存尖峰）；
    - 单飞复用或子进程运行 `spire_fai_markers.py` 调用 **PyMuPDF** 读取文字层（自动处理页面旋转与 CropBox 映射，唯一临时文件原子落盘），输出带 `schema_version=2` 的全文件 FAI/SPC 坐标 JSON；
@@ -114,7 +114,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 ## 4. 对外接口与运行入口速览
 
 - **前端路由**：`/`（产品首页）、`/scan`（扫描与复核工作台）、`/compare`（占位页）。
-- **前端显示**：三页的界面中文统一为繁体（`zh-Hant`），保留图纸、识别值、人工输入和导出文件原文。首页 `/` 的 Hero 区域（含浅色主背景与可拖拽黑色图形内部）保持纯色干净背景，不再渲染 `C L A W` 字母底纹，保留标题与黑块反色切换交互。`/scan` 默认左右面板按严格 **50 / 50 五五开**分栏（常规模式与审核模式一致，中间 8px 分隔条仍支持 `30%–75%` 自由拖拽）；顶栏文件名右侧展示全图「檢驗點 已完成/總數」、可选失败计数及分阶段预计剩余时间（「估算中…」「初估剩餘」「預計剩餘」，仅运行中且存在剩余点时显示，窄屏自适应折行）；左表有溢出时无需悬停分隔线即可使用原生滚动条，分隔线的拖动区不再向左扩展，右侧图纸仍独立滚动。左表数据行 `No.` 单元格支持右键同步高亮选中整行（联动右侧图纸定位）并弹出数组式可扩展上下文菜单，提供「一鍵刪除該行」（删除后自动顺延重排序号并防轮询闪回）。无论审核模式还是普通阅读模式，对已手动修改过截图的 FAI 在右侧图纸下方展示「‹ 上一框選」「下一框選 ›」与 `x/y` 版本指示器（最多保留最近 3 版），切换实时联动右侧黄框、审核模式左侧全宽「FAI 截圖」、表格缩略图/悬浮预览及导出内容。常规模式完整截图浮窗（`CropPreview`）、审核模式左侧全宽「FAI 截圖」（已移除原「3× 局部放大」卡片，且拖拽右侧黄框实时刷新左侧「FAI 截圖」），以及两种模式的右侧整页图纸统一支持鼠标移入自动切换为无外圈的纯放大镜 SVG 光标（`+` 放大、满档 `−` 还原），左键轻点按 `1× → 1.75× → 2.5× → 3.5× → 5.25× → 7× → 8.75× → 1×` **以鼠标点击点为中心**在固定容器内逐级循环放大并配备常驻可见的底部左右与右侧上下双滑条（右侧控制条固定在视口下方不随图纸横滚，放大态下拖框/画框/历史切换均精准对齐且不重置倍率）。前端已彻底移除部件全覽/部件图视图及右侧工具栏的「模組」「處理中的模組」「查看部件全覽」；右侧工具栏在常规与审核模式统一展示本页精准 `FAI`（检索出的有效自动检验点数）、`REFINED`（已填入表格的本页自动检验点数）、百分比胶囊以及三枚线性缩放按钮（`縮小` / `放大` / `1:1`），三键与主图左键点击共用同一 `drawingZoom` 状态与 7 档倍率（图内左键点击以鼠标点击点为中心缩放，工具栏三键按视口中心锚点缩放，`scrollbar-gutter: stable` 消除滚动条显隐引起的 12px 抖动，同页不重挂载大图）；审核模式下点击右侧 FAI 圆形标记仅原地锁定该点并展示黄色拖拽框与左侧详情，保持当前缩放与滚动视野固定不动（悬停其他圆点仅左侧预览，不牵动已锁定黄框）。顶部「圖紙資料」栏（`PROJECT / REVISION / AUTHOR / DATE`）、「檢驗資訊」表格与「審核模式」字段区在空值时统一直接留白（保留悬停橙框、「點選以編輯」提示、点击热区与行内编辑逻辑，无变更失焦不发冗余保存请求）。AI 扫描与填表动效统一采用工程钴蓝（`#1d64b8`）与人工橙/黄操作态分色：顶部「圖紙資料」栏在首页元数据切片拼装完成并发送模型请求期间通过 `.inspection-metadata.is-ai-filling` 展示与左表一致的淡蓝微呼吸、左侧 3px 蓝条、上下贯穿 4 列的 2px 工程蓝连续扫光轨及空白待填格骨架微光（落盘/出错/取消即熄灭，不阻断点击编辑）；左侧检验表 AI 填表行使用基于 `container-type: inline-size`（`100cqi`）的整行连续工程蓝上下光轨、淡蓝微呼吸、左侧蓝条及待填空白抽取字段的轻量骨架微光（支持与橙色选中态叠加且不阻断点击编辑），右侧图纸 Stage 3 扩框展示工程蓝测绘框、四角定位方点、横向扫光、紧凑 `FAI xx · Rx` 徽标与几何缓动过渡，审核模式字段等待态同步移除强外发光统一为细边扫光与骨架微光。
+- **前端显示**：三页界面中文统一为繁体（`zh-Hant`），保留图纸、识别值、人工输入和导出文件原文，且 `next.config.ts` 已配置 `devIndicators: false` 隐藏本地开发模式左下角 `N` 角标；全站升级为高科技极简双主题视觉体系（默认「淺色極簡」冷白瑞士画布，支持全站一键切换「深邃黑藍」深石墨蓝灰提亮底色 `#0d1117 / #111722 / #161d2a / #1b2332` + 全站 VS Code High Contrast 冰蓝 `#6fc3df` 边框体系，`localStorage['claw-view.theme.v1']` 持久化并由 `layout.tsx` 首屏防闪烁初始化）。首页 `/` 与 `/compare` 统一采用 `min(1580px, 90vw)` 宽屏舒展容器与一致的顶栏（左品牌标、居中胶囊导航 `總覽 / 智慧掃描 / 版本比較`、右侧探测 `GET /api/health` 的「視覺辨識引擎就緒」状态与双主题切换，切换页面顶栏零跳动）；首页主视觉采用极淡冷灰/冰蓝科技材质板（`clamp(410px, 50vh, 560px)`）展示「從圖紙到數據，從檢驗到交付。」与右侧不重叠 CAD 几何线框，右栏展示高阶产品简介与三步「檢驗流程」，下方双栏大缩略图入口进入 `/scan` 与 `/compare`；`/compare` 采用同尺度左右双栏展示三项能力预览与双版本差异线框板。`/scan` 最上方配备 `34px` 顶部导航条（左：下划线页签 `門戶頁 / 工作台 · 常規模式 / 工作台 · 審核模式 / 版本比較`，右：「淺色極簡 / 深邃黑藍」分段切换），其下为 `44px` 工作台顶栏（左：`Claw View / 目前 PDF 檔名` 面包屑，中：运行态「正在完成圖紙資料」/排队位置与等待时间/全图「檢驗點」进度与估时，右：带统一边框的「審核模式」/续跑/取消/选择 PDF 及圆形日/月主题切换键，不设 AI 扫光关闭开关）；默认左右分栏保持 **50 / 50 五五开**（分隔条支持 `30%–75%` 拖拽）。左侧「檢驗資訊」标题栏压缩为 `32px` 紧凑条，13 列检验表升级为高对比中性表体与精确 `<colgroup>` 列宽（最小宽 `848px`，表头 `11px` 完整无省略号、正文 `12px` 数值列强制等宽单行不折行、窄分栏平滑横滚并冻结左侧 `No.` 列，保留 `No.` 列右键一键删除与防闪回逻辑）。右侧 `.drawing-toolbar` 改为置于图纸视口外部上方的 **`36px` 独立停靠条**（左页码、右本页 `FAI / REFINED / 进度条 / 縮小·实时倍率·放大·1:1`），底部控制条（手动框选、三版「上一框選 / 下一框選」）停靠于视口外下方，画布去除 `20px` 网格底纹改为纯净哑光缓冲底色，确保 `1×–8.75×` 任意放大及滚动至顶部时**零遮挡图纸**（同步校准 `(16, 16)` 缩放内边距锚点，继续支持图内鼠标点击点中心缩放、工具栏视口中心缩放、纯放大镜 SVG 光标及审核模式原地锁定）。顶部「圖紙資料」栏、左表与审核字段区空值直接留白，AI 工程蓝（`#1d64b8` / 深色 `#60a5fa`）扫光轨/骨架微光/Stage 3 测绘框、图纸手动拖拽调整框精密深海青配色（`#0f766e` 标签与角点手柄、`#0d9488` 虚线框与 `rgba(13, 148, 136, 0.06)` 透底）及全站人工选中橙色（`--sig-sel`）语义分色在双主题下完整保留。
 - **后端核心 API**：
   - 任务生命周期：`GET /api/health`（附带 `max_concurrent_runs`、`active_runs`、`available_slots`、`queued_runs`、`model_concurrency_limit`）、`POST /api/runs`、`GET /api/runs/{run_id}`（单事务快照返回 `records`、`queue_wait`、`queue_position` 及含 `progress.inspection`/`progress.finalizing_metadata` 的 `progress`）、`POST /api/runs/{run_id}/resume`、`POST /api/runs/{run_id}/cancel`、`DELETE /api/runs/{run_id}`
   - 复核与编辑：`PATCH /api/runs/{run_id}/metadata`、`PATCH /api/runs/{run_id}/records/{record_id}`、`DELETE /api/runs/{run_id}/records/{record_id}`、`PUT /api/runs/{run_id}/records/{record_id}/crop`、`POST /api/runs/{run_id}/records/{record_id}/crop/history`、`POST /api/runs/{run_id}/pages/{page_index}/audit/detect`、`POST /api/runs/{run_id}/records/{record_id}/extraction/retry`
@@ -132,8 +132,8 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 `web_frontend/tests/ui-errors.test.mjs`、`manual-audit.test.mjs`、`zoom-utils.test.mjs` 和 `queue-wait.test.mjs` 共 21 项前端测试，覆盖繁体错误提示、响应处理、手动选框最小尺寸、独立请求标识、异步更新合并、逐级循环缩放与锚点换算，以及 K=1/K>1 排队等待文案与「正在完成圖紙資料」收尾态。
 
 位于 `tests/`，共 108 项自动化测试覆盖核心流水线与后端回归：
-- `test_queue_estimator.py`：`CLAW_VIEW_MAX_CONCURRENT_RUNS` 校验、K=1～4 2,000 组随机最小堆估时交叉验证、`partial_failed` 历史样本、0 点图纸与取消中槽位兜底、并行 `max` 公式及旧库无损增量迁移
-- `test_multi_pdf_concurrency.py`：本地模拟 HTTP 模型服务实测 K=1（峰值 ≤ 3）与 K=4（4 并发 + 第 5 份排队 + 人工插队，峰值 ≤ 12）、多 PDF 轮转公平性、版本安全取消、单任务失败隔离、预扫描缓存复用、首页收尾锁槽与人工重截防死锁、快速取消/续跑轮次防护、延迟删目录及 4 份大图并发内存压测
+- `test_queue_estimator.py`：`CLAW_VIEW_MAX_CONCURRENT_RUNS` 校验、K=1～4 2,000 组随机最小堆估时交叉验证、`partial_failed` 历史样本、0 点图纸与取消中槽位兜底、剔除异步标题拖尾及旧库无损增量迁移
+- `test_multi_pdf_concurrency.py`：本地模拟 HTTP 模型服务实测 K=1（峰值 ≤ 3）与 K=4（4 并发 + 第 5 份排队 + 人工插队，峰值 ≤ 12）、多 PDF 轮转公平性、版本安全取消、单任务失败隔离、预扫描缓存复用、仅剩首页标题时立即释放槽位给下一份 PDF（首页池严格 ≤ K）与取消/删目录安全、快速取消/续跑轮次防护及 4 份大图并发内存压测
 - `test_spire_markers.py` / `verify_pdf_markers.py`：PyMuPDF 文字层抽取、页面旋转映射、几何去重与真图核查
 - `test_spire_seed_pipeline.py`：Stage 2 确定性种子框、干净截图、无文字层与异常传播
 - `test_page1_layout.py`：首页组合表头、旋转与 CropBox、矢量表格和断线补切、标题栏独立定位与缺失保护
@@ -155,12 +155,17 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 2. **单进程架构约束**：依赖 SQLite + 文件锁（`scheduler.lock`）与进程内指标，不可通过增加 Uvicorn worker 或多后端实例水平扩展。
 3. **监控告警未接通知渠道**：Prometheus 已配置 `alerts.yml`，但尚未配置 Alertmanager 推送目标。
 4. **命名与遗留文件**：`spire_fai_markers.py` 及相关日志/参数名（`--spire-markers`、`spire_extraction.log`）因历史兼容性仍沿用 `spire` 前缀，实际底层已切换为 PyMuPDF；`fai_xray.py` 与 `web/` 属于未清理历史残留。
-5. **浏览器界面实测待补**：左表原生滚动条在不同系统/浏览器下的自动隐藏行为、拖动体验、`/scan` 顶栏在长文件名与窄屏（≤1050px / ≤900px / ≤540px）下的全图进度与估时折行表现、审核模式/一般阅读模式右侧底部「上一框選 / 下一框選」在窄屏下的折行、截图/图纸自定义 SVG 迷你放大镜光标与常驻双滑条在真实浏览器中的点击/滚动及审核模式右拖黄框实时联动体验，以及工程蓝图分色动效在真实扫描中的 `100cqi` 分隔线拖拽适配与多框并发过渡尚未完成真机浏览器实测。
+5. **浏览器界面实测待补**：新版双主题（「淺色極簡 / 深邃黑藍」）全站观感、`/scan` 顶部停靠工具栏在高倍缩放下的零遮挡表现、左表 `min-width: 848px` 横向滚动与冻结 `No.` 列交互、`/scan` 顶栏在长文件名与窄屏（≤1260px / ≤1050px / ≤900px / ≤540px）下的折行表现、审核模式右拖黄框实时联动及 AI 工程蓝 `100cqi` 扫光轨尚未完成真机浏览器实测。
 
 ---
 
 ## 7. 最近关键里程碑
 
+- **2026-12-29 · 拖拽调整框配色升级为精密深海青**：将 `/scan` 图纸手动拖拽调整框（`.inline-crop-box` / `.inline-crop-label` / `.crop-handle`）由原橙/黄/黑三色组合统一调整为精密深海青（标签与角点手柄 `#0f766e`、虚线边框 `#0d9488`、底色 `rgba(13, 148, 136, 0.06)`、外描边 `rgba(17, 94, 89, 0.22)`），框体几何结构及全站 `--sig-sel` 保持不变（前端 21/21 单测、`tsc`、`eslint` 与 Next.js 构建全部通过）。
+- **2026-12-29 · 门户与对比页宽屏比例校准、审核按钮边框对齐与隐藏开发角标**：将 `/` 与 `/compare` 主容器统一扩宽至 `min(1580px, 90vw)` 并等比放大主视觉板与排版，`/compare` 升级为与首页呼应的左右双栏并补齐顶栏 `EngineStatusBadge`；`/scan` 顶栏「審核模式」按钮补齐与相邻操作一致的边框；`web_frontend/next.config.ts` 新增 `devIndicators: false` 隐藏本地开发左下角 `N` 角标（前端 21/21 单测、`tsc`、`eslint` 与 Next.js 构建全部通过）。
+- **2026-12-29 · 深邃黑藍主题提亮与工作台顶部双层导航条**：提亮 `html[data-theme='dark']` 表面阶梯（`#0d1117 / #111722 / #161d2a / #1b2332`）并将全站深色边框统一为 VS Code High Contrast 冰蓝 `#6fc3df` 体系；`/scan` 顶部新增 `34px` 下划线页签导航条（`門戶頁 / 工作台 · 常規模式 / 工作台 · 審核模式 / 版本比較` + 「淺色極簡 / 深邃黑藍」分段切换），其下 `44px` 工作台顶栏改为 `Claw View / 目前檔名` 面包屑与圆形 `ThemeIconToggle`（前端 21/21 单测、`tsc`、`eslint` 与 Next.js 构建全部通过）。
+- **2026-12-29 · 全站高科技极简双主题 UI 改版与无遮挡高清晰工作台**：新增 `web_frontend/app/theme.tsx` 并更新 `layout.tsx`、`page.tsx`、`compare/page.tsx`、`scan/page.tsx` 与 `globals.css`，落地「淺色極簡 / 深邃黑藍」全站持久化双主题（首屏防闪烁）；门户页重构为极淡冷灰/冰蓝科技材质主视觉板、高阶产品文案、三步「檢驗流程」与实时 `/api/health` 引擎就绪态；`/scan` 工作台将右侧图纸工具栏改为视口外上方 `36px` 独立停靠条并校准 `(16, 16)` 缩放锚点、去除画布网格底纹彻底消除任何倍率下的遮挡风险，压缩左侧标题栏并升级 13 列检验表为 `min-width: 848px` 零截断零折行工程表格（前端 21/21 单测、`tsc`、`eslint` 与 Next.js 构建全部通过）。
+- **2026-12-29 · 首页图纸资料抽取与 PDF 槽位解耦**：`task_queue.py` 在全部自动检验点抽取完成后立即写入终态并释放 PDF 槽位，首页标题抽取留在容量为 `K` 的 `_STAGE1_EXECUTOR` 异步收尾并回填（总并发严格 ≤ `3K`）；`queue_estimator.py` 移除标题拖尾与 3 秒兜底，活跃任务自动点归零直接返回 `0s`（前端显示「即將開始處理」）；`app.py`、`store.py` 与 `queue-wait.ts` 补齐结单后标题收尾态「正在完成圖紙資料」、`metadata_seconds` 记账与取消/延迟删目录保护（后端 108/108、前端 21/21、`tsc`、`eslint` 与 Next.js 构建全部通过）。
 - **2026-12-29 · 单参数多 PDF 并发调度与智能排队等待时间估算**：新增唯一并发配置 `CLAW_VIEW_MAX_CONCURRENT_RUNS`（默认 `1`，一次交付并验证 `K = 1～4`、最高 `3K` 客户端并发）；`task_queue.py` 升级为 K 槽位多 PDF 调度与单槽低优先级预扫描协调器；`page1_layout.py` 隔离 PyMuPDF 至可取消子进程；`extraction.py` 升级为 K 线程人工优先 + 按 PDF 轮转队列与按版本取消；`store.py` 增量迁移 `run_attempts` / 轮次 `attempt_id` 并补齐读后写 `BEGIN IMMEDIATE`；新增 `queue_estimator.py` 实现 K 槽位最小堆等待估算；优化 `--seeds-only` 零拷贝 RGB 使 4×48M 像素并发 RSS 峰值下降 44.3%（`3293.8 → 1834.2 MiB`）；`/scan` 顶栏与画布接入繁体排队等待与「正在完成圖紙資料」收尾提示（后端 108/108、前端 21/21、`tsc`、`eslint` 与 Next.js 构建全部通过）。
 
 **2026-12-29 · `0ad94dd` · 首页图纸资料抽取、按页检验点统计与工作台缩放**

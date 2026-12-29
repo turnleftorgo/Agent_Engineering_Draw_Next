@@ -754,15 +754,17 @@ class ScanStore:
                 db.execute(
                     """UPDATE run_attempts
                        SET metadata_seconds = ?
-                       WHERE run_id = ? AND attempt_id = ? AND finished_at IS NULL""",
+                       WHERE run_id = ? AND attempt_id = ?""",
                     (max(0.0, float(seconds)), run_id, attempt_id),
                 )
             else:
                 db.execute(
                     """UPDATE run_attempts
                        SET metadata_seconds = ?
-                       WHERE run_id = ? AND finished_at IS NULL""",
-                    (max(0.0, float(seconds)), run_id),
+                       WHERE run_id = ? AND attempt_id = (
+                           SELECT MAX(attempt_id) FROM run_attempts WHERE run_id = ?
+                       )""",
+                    (max(0.0, float(seconds)), run_id, run_id),
                 )
 
     @staticmethod
@@ -910,7 +912,7 @@ class ScanStore:
             if cursor.rowcount and values.get("status") in {"completed", "partial_failed", "failed", "interrupted", "cancelled"}:
                 db.execute("DELETE FROM active_refinements WHERE run_id = ?", (run_id,))
 
-    def request_cancellation(self, run_id: str) -> str | None:
+    def request_cancellation(self, run_id: str, *, has_background_stage1: bool = False) -> str | None:
         """Atomically claim cancellation and prevent queued/in-flight extraction writes."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -932,7 +934,7 @@ class ScanStore:
                 status = 'cancelling'
             elif status == 'extracting':
                 status = 'cancelling' if has_open_attempt else 'cancelled'
-            elif status in {'completed', 'partial_failed', 'failed'} and pending:
+            elif status in {'completed', 'partial_failed', 'failed'} and (pending or has_background_stage1):
                 status = 'cancelled'
             elif status not in {'cancelling', 'cancelled'}:
                 return status
@@ -954,10 +956,7 @@ class ScanStore:
                 return True
             if attempt_id is not None and int(row["attempt_id"] or 0) != attempt_id:
                 return True
-            return (
-                row["status"] in {"cancelling", "cancelled"}
-                or (row["status"] == "queued" and bool(row["delete_when_done"]))
-            )
+            return row["status"] in {"cancelling", "cancelled"} or bool(row["delete_when_done"])
 
     def finish_cancellation(self, run_id: str, *, attempt_id: int | None = None) -> None:
         with self.connect() as db:

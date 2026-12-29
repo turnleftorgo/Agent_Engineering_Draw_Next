@@ -205,6 +205,17 @@ class TaskQueue:
         if resolved.parent == (self.data_dir / "runs").resolve():
             shutil.rmtree(resolved, ignore_errors=True)
 
+    def _schedule_deferred_deletion(self, run_id: str) -> None:
+        """Delete run rows/files asynchronously once detached Stage 1 / extraction finish."""
+        def cleanup() -> None:
+            wait_for_stage1(run_id, timeout=60.0)
+            wait_for_extractions(run_id, timeout=60.0)
+            deleted = self.store.finalize_requested_deletion(run_id)
+            if deleted:
+                self._safe_delete_run_dir(deleted)
+
+        threading.Thread(target=cleanup, name=f"delete-run-{run_id[:8]}", daemon=True).start()
+
     def _execute_run(self, run_id: str, attempt_id: int) -> None:
         started = time.perf_counter()
         failure: str | None = None
@@ -233,12 +244,8 @@ class TaskQueue:
                         break
                     time.sleep(0.25)
 
-            # 2) Wait for Page 1 background task (Stage 1 + metadata) to settle before releasing slot.
-            while stage1_pending(run_id) > 0:
-                if self.stopping.is_set():
-                    wait_for_stage1(run_id, timeout=5.0)
-                    break
-                wait_for_stage1(run_id, timeout=0.5)
+            # 2) Do NOT block the PDF slot on Page 1 metadata: it finishes asynchronously
+            # inside the K-bounded Stage 1 executor while the next queued PDF starts immediately.
 
             # 3) Atomically write final status and close the attempt record.
             final_status = self.store.finish_attempt(
@@ -276,10 +283,12 @@ class TaskQueue:
                 current = self.store.get_run(run_id)
                 if current and current.get("delete_when_done"):
                     cancel_queued_extractions(run_id)
-                    wait_for_extractions(run_id, timeout=30.0)
-                    deleted = self.store.finalize_requested_deletion(run_id)
-                    if deleted:
-                        self._safe_delete_run_dir(deleted)
+                    if stage1_pending(run_id) > 0 or extraction_pending(run_id):
+                        self._schedule_deferred_deletion(run_id)
+                    else:
+                        deleted = self.store.finalize_requested_deletion(run_id)
+                        if deleted:
+                            self._safe_delete_run_dir(deleted)
         except Exception:
             logger.exception("Run finalization error", extra={"event": "run_finalization_error", "run_id": run_id})
             self.store.finish_attempt(run_id, attempt_id, failure="后台收尾失败", interrupted=self.stopping.is_set())

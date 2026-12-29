@@ -43,7 +43,7 @@ export function formatQueueWaitSummary(
       basis,
     } = queueWait;
 
-    if (availableSlots > aheadQueued) {
+    if (availableSlots > aheadQueued || (basis !== 'unknown' && estimatedSeconds === 0)) {
       return {
         positionText: '即將開始處理',
         waitText: null,
@@ -64,8 +64,6 @@ export function formatQueueWaitSummary(
 
     let waitText: string;
     if (basis === 'unknown' || estimatedSeconds == null || estimatedSeconds < 0) {
-      waitText = '等待時間估算中…';
-    } else if (estimatedSeconds === 0) {
       waitText = '等待時間估算中…';
     } else if (basis === 'initial') {
       waitText = `初估等待 ${formatWaitDuration(estimatedSeconds)}`;
@@ -106,7 +104,10 @@ export function getRunStatusLabel(
   baseLabels: Record<string, string>,
   finalizingMetadata?: boolean,
 ): string {
-  if (status === 'extracting' && finalizingMetadata) {
+  if (
+    finalizingMetadata &&
+    (status === 'extracting' || status === 'completed' || status === 'partial_failed')
+  ) {
     return '正在完成圖紙資料';
   }
   return baseLabels[status] ?? status;

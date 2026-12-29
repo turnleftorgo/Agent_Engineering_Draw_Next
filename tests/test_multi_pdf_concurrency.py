@@ -271,10 +271,11 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
                         self._wait_until(
                             lambda: all(
                                 store.get_run(f"run_{idx + 1}")["status"] == "completed"
+                                and orchestrator.stage1_pending(f"run_{idx + 1}") == 0
                                 for idx in range(run_count)
                             ),
                             timeout=30.0,
-                            message=lambda: f"K={k} runs did not complete: {[store.get_run(f'run_{i+1}')['status'] for i in range(run_count)]}",
+                            message=lambda: f"K={k} runs did not complete: {[(store.get_run(f'run_{i+1}')['status'], orchestrator.stage1_pending(f'run_{i+1}')) for i in range(run_count)]}",
                         )
                         extraction._EXTRACTION_QUEUE.join()
                     finally:
@@ -472,26 +473,39 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
         self.assertEqual(self.store.get_run("prescan_run")["status"], "extracting")
         self.assertEqual(self.store.get_run("prescan_run")["plan_ready"], 1)
 
-    def test_finalizing_metadata_status_holds_slot_and_manual_recrop_does_not_deadlock(self):
-        self._create_run_on_disk("meta_run", ["1"])
-        meta_started = threading.Event()
-        meta_release = threading.Event()
+    def test_pending_page1_metadata_releases_slot_immediately_for_next_pdf_within_k_limit(self):
+        self._create_run_on_disk("pdf1", ["1"])
+        self._create_run_on_disk("pdf2", ["2"])
+        meta1_started = threading.Event()
+        meta1_release = threading.Event()
+        stage1_active = 0
+        stage1_peak = 0
+        stage1_lock = threading.Lock()
 
-        def process(st, run_id, on_record, *, attempt_id=None):
-            # Submit a Stage 1 background task that stays busy after auto records are done.
-            def slow_meta(*args, **kwargs):
-                meta_started.set()
-                meta_release.wait(5)
-                raise RuntimeError("metadata failure must not fail main run")
+        def submit_mock_meta(st: ScanStore, run_id: str, attempt_id: int | None):
+            def task():
+                nonlocal stage1_active, stage1_peak
+                with stage1_lock:
+                    stage1_active += 1
+                    stage1_peak = max(stage1_peak, stage1_active)
+                try:
+                    if run_id == "pdf1":
+                        meta1_started.set()
+                        meta1_release.wait(5)
+                    if not st.cancellation_requested(run_id, attempt_id=attempt_id):
+                        st.fill_page1_metadata(run_id, {"project": f"TITLE_{run_id}"})
+                        st.record_metadata_time(run_id, 12.5, attempt_id=attempt_id)
+                finally:
+                    with stage1_lock:
+                        stage1_active -= 1
 
             with orchestrator._STAGE1_LOCK:
                 orchestrator._STAGE1_PENDING[run_id] = orchestrator._STAGE1_PENDING.get(run_id, 0) + 1
-            fut = orchestrator._STAGE1_EXECUTOR.submit(slow_meta)
+            fut = orchestrator._STAGE1_EXECUTOR.submit(task)
+            fut.add_done_callback(lambda _f: orchestrator._decrement_stage1_pending(run_id))
 
-            def done(_f):
-                orchestrator._decrement_stage1_pending(run_id)
-
-            fut.add_done_callback(done)
+        def process(st, run_id, on_record, *, attempt_id=None):
+            submit_mock_meta(st, run_id, attempt_id)
             st.update_run(run_id, attempt_id=attempt_id, status="extracting")
 
         q = task_queue.TaskQueue(self.store, self.root, lambda *args: None, max_concurrent_runs=1)
@@ -499,39 +513,74 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
         try:
             with patch.object(task_queue, "process_pdf_run", side_effect=process), \
                  patch.object(app_module, "STORE", self.store), \
+                 patch.object(app_module, "RUNS_DIR", self.runs_dir), \
                  patch.object(app_module, "TASK_QUEUE", q):
                 q.start()
-                self.assertTrue(meta_started.wait(5))
-                # While Stage 1 metadata is still running, status stays extracting & finalizing_metadata is True
+                self.assertTrue(meta1_started.wait(5))
+
+                # Even while pdf1's title metadata is still blocked, pdf1 releases the K=1 slot
+                # immediately AND pdf2 claims the slot and reaches completed!
                 self._wait_until(
-                    lambda: client.get("/api/runs/meta_run").json()["progress"]["finalizing_metadata"] is True,
+                    lambda: (
+                        self.store.get_run("pdf1")["status"] == "completed"
+                        and self.store.get_run("pdf2")["status"] == "completed"
+                    ),
                     timeout=5.0,
+                    message="pdf2 must start and complete without waiting for pdf1 page 1 metadata",
                 )
+
+                # pdf1 still reports finalizing_metadata=True until its title finishes,
+                # while health shows the PDF slot is already free (available_slots=1).
+                snap1 = client.get("/api/runs/pdf1").json()
+                self.assertEqual(snap1["status"], "completed")
+                self.assertTrue(snap1["progress"]["finalizing_metadata"])
                 health = client.get("/api/health").json()
-                self.assertEqual(health["max_concurrent_runs"], 1)
-                self.assertEqual(health["active_runs"], 1)
-                self.assertEqual(health["available_slots"], 0)
-                self.assertEqual(health["model_concurrency_limit"], 3)
+                self.assertEqual(health["available_slots"], 1)
 
-                # Even if a manual record is queued during extracting, slot finishes once metadata settles.
-                mpath = self.runs_dir / "meta_run" / "manual_crops" / "m.png"
-                mpath.parent.mkdir(parents=True, exist_ok=True)
-                Image.new("RGB", (10, 10), "white").save(mpath)
-                mid = self.store.create_manual_record("meta_run", {
-                    "candidate_key": "manual_during_finalize", "page_index": 1, "module_index": 0,
-                    "page_width": 10, "page_height": 10, "bbox": [0, 0, 10, 10],
-                    "crop_path": str(mpath), "source_page_path": str(mpath),
-                })
-                with self.store.connect() as db:
-                    db.execute("UPDATE records SET extraction_status = 'processing' WHERE id = ?", (mid,))
-
-                meta_release.set()
+                # Release pdf1 metadata -> pdf1 backfills project, then pdf2's queued Stage 1 finishes.
+                meta1_release.set()
                 self._wait_until(
-                    lambda: self.store.get_run("meta_run")["status"] == "completed",
+                    lambda: (
+                        orchestrator.stage1_pending("pdf1") == 0
+                        and orchestrator.stage1_pending("pdf2") == 0
+                    ),
                     timeout=5.0,
                 )
+                self.assertEqual(self.store.get_run("pdf1")["project"], "TITLE_pdf1")
+                self.assertEqual(self.store.get_run("pdf2")["project"], "TITLE_pdf2")
+                self.assertFalse(client.get("/api/runs/pdf1").json()["progress"]["finalizing_metadata"])
+                # Stage 1 pool remained strictly bounded at K=1 (never exceeded 3K overall).
+                self.assertEqual(stage1_peak, 1)
+                with self.store.connect() as db:
+                    meta_sec = db.execute(
+                        "SELECT metadata_seconds FROM run_attempts WHERE run_id = 'pdf1' AND attempt_id = 1"
+                    ).fetchone()[0]
+                self.assertAlmostEqual(meta_sec, 12.5)
+
+                # Verify cancel + deferred deletion protection on a completed run with pending metadata.
+                _, dir3 = self._create_run_on_disk("pdf3", ["3"])
+                meta3_started = threading.Event()
+                meta3_release = threading.Event()
+
+                def slow_meta3():
+                    meta3_started.set()
+                    meta3_release.wait(5)
+                    self.store.fill_page1_metadata("pdf3", {"project": "SHOULD_NOT_WRITE"})
+
+                self.store.update_run("pdf3", status="completed")
+                with orchestrator._STAGE1_LOCK:
+                    orchestrator._STAGE1_PENDING["pdf3"] = 1
+                fut3 = orchestrator._STAGE1_EXECUTOR.submit(slow_meta3)
+                fut3.add_done_callback(lambda _f: orchestrator._decrement_stage1_pending("pdf3"))
+                self.assertTrue(meta3_started.wait(5))
+                self.assertEqual(client.post("/api/runs/pdf3/cancel").json()["status"], "cancelled")
+                self.assertEqual(client.delete("/api/runs/pdf3").json()["status"], "scheduled")
+                self.assertTrue(dir3.exists())
+                meta3_release.set()
+                self._wait_until(lambda: not dir3.exists(), timeout=5.0)
+                self.assertIsNone(self.store.get_run("pdf3"))
         finally:
-            meta_release.set()
+            meta1_release.set()
             q.stop()
 
     def test_fast_cancel_resume_attempt_guard_and_deferred_deletion(self):

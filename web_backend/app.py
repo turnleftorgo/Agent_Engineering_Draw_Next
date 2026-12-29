@@ -280,7 +280,9 @@ def get_run(run_id: str) -> dict[str, Any]:
     pending_stage1 = stage1_pending(run_id)
     progress["stage1_pending"] = pending_stage1
     progress["finalizing_metadata"] = bool(
-        run["status"] == "extracting" and pending_stage1 > 0 and pending_auto == 0
+        run["status"] in {"extracting", "completed", "partial_failed"}
+        and pending_stage1 > 0
+        and pending_auto == 0
     )
     progress["metadata_extracting_fields"] = (
         []
@@ -306,7 +308,9 @@ def get_run(run_id: str) -> dict[str, Any]:
 
 @app.post("/api/runs/{run_id}/cancel")
 def cancel_run(run_id: str) -> dict[str, str]:
-    status = STORE.request_cancellation(run_id)
+    status = STORE.request_cancellation(
+        run_id, has_background_stage1=stage1_pending(run_id) > 0,
+    )
     if status is None:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
     if status in {"cancelling", "cancelled"}:

@@ -183,8 +183,8 @@ class QueueEstimatorStoreTests(unittest.TestCase):
         self.assertIsNotNone(wait["estimated_seconds"])
         self.assertGreater(wait["estimated_seconds"], 0)
 
-    def test_parallel_metadata_and_points_uses_max_not_sum(self):
-        # Seed history with metadata=120s and calibrated rate=5s/pt.
+    def test_slot_estimate_excludes_async_metadata_tail_and_zero_remaining_starts_immediately(self):
+        # Historical attempt has slow metadata (120s) and calibrated rate=5s/pt.
         self._create_run("hist", "2026-01-01T00:00:00+00:00", status="completed")
         now = utc_now()
         with self.store.connect() as db:
@@ -197,7 +197,8 @@ class QueueEstimatorStoreTests(unittest.TestCase):
                 (now, now, now),
             )
         self._create_run("a", "2026-01-01T00:00:01+00:00", status="processing")
-        # Active run A: 10 remaining points (50s), metadata still running (~120s) -> max(50, 120) = 120s!
+        # Active run A: 10 remaining points (50s), metadata still running (~120s).
+        # Because title/metadata does NOT hold the PDF slot, wait must be ~50s, NOT ~120s!
         self._seed_active_plan(
             "a", total=22, completed=12, seconds_per_point=5.0, completed_in_attempt=12,
             preprocess_seconds=0.0, metadata_seconds=None,
@@ -207,8 +208,15 @@ class QueueEstimatorStoreTests(unittest.TestCase):
         with self.store.connect() as db:
             wait = estimate_queue_wait(db, "b", 1)
         self.assertEqual(wait["basis"], "live")
-        # Must be ~120s (max), NOT ~170s (sum of 50 + 120).
-        self.assertLessEqual(abs(wait["estimated_seconds"] - 120), 5)
+        self.assertEqual(wait["estimated_seconds"], 50)
+
+        # Once all automatic points on A are finished (only title left), A's slot releases immediately -> 0s!
+        with self.store.connect() as db:
+            db.execute("UPDATE inspection_points SET state = 'completed' WHERE run_id = 'a'")
+            db.execute("UPDATE runs SET status = 'extracting' WHERE id = 'a'")
+            wait_after = estimate_queue_wait(db, "b", 1)
+        self.assertEqual(wait_after["basis"], "live")
+        self.assertEqual(wait_after["estimated_seconds"], 0)
 
     def test_legacy_database_incremental_migration_preserves_data_and_records(self):
         legacy_db = self.root / "legacy.sqlite3"
