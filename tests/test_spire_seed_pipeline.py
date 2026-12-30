@@ -135,7 +135,9 @@ class SeedPipelineTests(unittest.TestCase):
              patch.object(app_module, 'BACKEND_INSTANCE_ID', 'test'), \
              patch.object(app_module, '_queue_extraction_safely', return_value=True) as queue, \
              patch.object(pipeline, 'create_openai_client', side_effect=AssertionError('Stage 2 model')):
+            from tests._auth_helper import login_admin
             client = TestClient(app_module.app)
+            login_admin(client)
             url = '/api/runs/r/pages/1/audit/detect'
             for box, fai, marker in (
                 ([450, 350, 550, 450], '10', [490, 390, 510, 410]),
@@ -151,7 +153,7 @@ class SeedPipelineTests(unittest.TestCase):
                     self.assertIsNone(record['spc'])
                     self.assertEqual(record['marker_bbox'], marker)
                     self.assertEqual(record['effective_bbox'], box)
-                    queue.assert_called_with('r', record['id'], priority=True)
+                    queue.assert_called_with(store, 'r', record['id'], priority=True)
                     saved = store.get_record('r', record['id'])
                     with Image.open(saved['effective_crop_path']) as crop:
                         # The source page is white. Only a unique FAI gets a red frame.

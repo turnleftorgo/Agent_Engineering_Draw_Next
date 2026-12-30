@@ -515,6 +515,8 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
                  patch.object(app_module, "STORE", self.store), \
                  patch.object(app_module, "RUNS_DIR", self.runs_dir), \
                  patch.object(app_module, "TASK_QUEUE", q):
+                from tests._auth_helper import login_admin
+                login_admin(client)
                 q.start()
                 self.assertTrue(meta1_started.wait(5))
 
@@ -601,6 +603,8 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
                  patch.object(app_module, "STORE", self.store), \
                  patch.object(app_module, "RUNS_DIR", self.runs_dir), \
                  patch.object(app_module, "TASK_QUEUE", q):
+                from tests._auth_helper import login_admin
+                login_admin(client)
                 q.start()
                 self.assertTrue(started.wait(5))
                 # Cancel while active -> cancelling, resume rejected with 409

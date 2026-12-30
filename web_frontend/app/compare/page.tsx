@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { BrandMark, EngineStatusBadge, ThemeSwitch } from '../theme';
+import { IdentityBadge } from '../session';
 
 export default function ComparePage() {
   return (
@@ -17,6 +18,7 @@ export default function ComparePage() {
         </nav>
 
         <div className="portal-header-right">
+          <IdentityBadge />
           <EngineStatusBadge />
           <ThemeSwitch />
         </div>

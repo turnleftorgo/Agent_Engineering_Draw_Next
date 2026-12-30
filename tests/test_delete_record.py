@@ -27,7 +27,11 @@ class DeleteRecordTests(unittest.TestCase):
         self.runs = self.root / "runs"
         self.runs.mkdir()
         self.store = ScanStore(self.root / "db.sqlite", "test-backend")
+        self.enterContext(patch.object(app_module, "STORE", self.store))
+        self.enterContext(patch.object(app_module, "RUNS_DIR", self.runs))
+        from tests._auth_helper import login_admin
         self.client = TestClient(app_module.app)
+        login_admin(self.client)
 
     def _create_run(self, run_id: str = "run-1", status: str = "processing") -> Path:
         run_dir = self.runs / run_id
@@ -90,7 +94,8 @@ class DeleteRecordTests(unittest.TestCase):
         with patch.object(app_module, "STORE", self.store), patch.object(app_module, "RUNS_DIR", self.runs):
             resp = self.client.delete(f"/api/runs/run-api/records/{r1}")
             self.assertEqual(resp.status_code, 200, resp.text)
-            self.assertEqual(resp.json(), {"status": "deleted", "record_id": r1})
+            self.assertEqual(resp.json()["status"], "deleted")
+            self.assertEqual(resp.json()["record_id"], r1)
 
             repeat = self.client.delete(f"/api/runs/run-api/records/{r1}")
             self.assertEqual(repeat.status_code, 404)

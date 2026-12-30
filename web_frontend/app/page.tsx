@@ -1,5 +1,7 @@
 import Link from 'next/link';
 import { BrandMark, EngineStatusBadge, ThemeSwitch } from './theme';
+import { IdentityBadge } from './session';
+import { PortalHistory } from './portal-history';
 
 export default function Home() {
   return (
@@ -17,6 +19,7 @@ export default function Home() {
         </nav>
 
         <div className="portal-header-right">
+          <IdentityBadge />
           <EngineStatusBadge />
           <ThemeSwitch />
         </div>
@@ -69,32 +72,7 @@ export default function Home() {
               </p>
             </div>
 
-            <div className="portal-flow">
-              <p className="portal-micro-label">檢驗流程</p>
-              <ol className="portal-flow-list">
-                <li>
-                  <span className="portal-flow-index">01</span>
-                  <div>
-                    <strong>智慧解析</strong>
-                    <span>匯入圖紙，自動擷取全圖檢驗要素與公差規格</span>
-                  </div>
-                </li>
-                <li>
-                  <span className="portal-flow-index">02</span>
-                  <div>
-                    <strong>聯動復核</strong>
-                    <span>圖紙與數據即時對照，直覺校正每一處細節</span>
-                  </div>
-                </li>
-                <li>
-                  <span className="portal-flow-index">03</span>
-                  <div>
-                    <strong>標準交付</strong>
-                    <span>一鍵匯出標準化附圖檢驗報表與完整圖檔</span>
-                  </div>
-                </li>
-              </ol>
-            </div>
+            <PortalHistory />
           </div>
         </section>
 

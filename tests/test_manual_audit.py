@@ -35,7 +35,9 @@ class ManualAuditTests(unittest.TestCase):
         self.store.update_run('r', status='completed')
         self.enterContext(patch.object(api, 'STORE', self.store))
         self.model = self.enterContext(patch.object(extraction, '_call_model', return_value=RECOGNIZED))
+        from tests._auth_helper import login_admin
         self.client = TestClient(api.app)
+        login_admin(self.client)
         self.addCleanup(self.client.close)
         self.addCleanup(extraction._EXTRACTION_QUEUE.join)
 

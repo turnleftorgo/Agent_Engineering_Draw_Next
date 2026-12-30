@@ -32,7 +32,11 @@ class ExportImagesAndSpcNamingTests(unittest.TestCase):
         self.runs = self.root / "runs"
         self.runs.mkdir()
         self.store = ScanStore(self.root / "db.sqlite", "test-backend")
+        self.enterContext(patch.object(app_module, "STORE", self.store))
+        self.enterContext(patch.object(app_module, "RUNS_DIR", self.runs))
+        from tests._auth_helper import login_admin
         self.client = TestClient(app_module.app)
+        login_admin(self.client)
 
     def _create_run(self, run_id: str, pdf_name: str = "613-32672.pdf") -> Path:
         run_dir = self.runs / run_id

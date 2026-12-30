@@ -200,9 +200,17 @@ def crop_page1_metadata(
         sys.executable, "-m", "web_backend.page1_layout",
         str(pdf_path.resolve()), str(page_path.resolve()), str(output_dir.resolve()),
     ]
+    runtime_keys = {
+        "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE",
+        "PYTHONPATH", "PYTHONHOME", "PYTHONIOENCODING", "PYTHONUTF8",
+        "PYTHONDONTWRITEBYTECODE", "VIRTUAL_ENV", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+    }
+    child_env = {k: v for k, v in os.environ.items() if k in runtime_keys}
+    child_env["PYTHON_DOTENV_DISABLED"] = "1"
     child = subprocess.Popen(
         command,
         cwd=Path(__file__).resolve().parents[1],
+        env=child_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

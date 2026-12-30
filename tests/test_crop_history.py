@@ -27,7 +27,11 @@ class CropHistoryTests(unittest.TestCase):
         self.runs = self.root / "runs"
         self.runs.mkdir()
         self.store = ScanStore(self.root / "db.sqlite", "test-backend")
+        self.enterContext(patch.object(app_module, "STORE", self.store))
+        self.enterContext(patch.object(app_module, "RUNS_DIR", self.runs))
+        from tests._auth_helper import login_admin
         self.client = TestClient(app_module.app)
+        login_admin(self.client)
 
     def _create_run(self, run_id: str = "run-1", status: str = "completed") -> Path:
         run_dir = self.runs / run_id
@@ -502,7 +506,10 @@ class CropHistoryTests(unittest.TestCase):
         missing_file = new_run_dir / "user_crops" / "crop_3.png"
         missing_file.unlink()
         with patch.object(app_module, "STORE", migrated_store), patch.object(app_module, "RUNS_DIR", new_data_dir / "runs"):
-            resp = self.client.post("/api/runs/run-legacy/records/rec-1/crop/history", json={"index": 1})
+            from tests._auth_helper import login_admin
+            migrated_client = TestClient(app_module.app)
+            login_admin(migrated_client)
+            resp = migrated_client.post("/api/runs/run-legacy/records/rec-1/crop/history", json={"index": 1})
             self.assertEqual(resp.status_code, 404)
             self.assertEqual(resp.json()["detail"], "历史截图文件不存在")
         still = migrated_store.get_record("run-legacy", "rec-1")

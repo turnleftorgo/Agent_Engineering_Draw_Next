@@ -47,6 +47,29 @@ _STAGE1_COND = threading.Condition(_STAGE1_LOCK)
 _RENDER_SEMAPHORE = threading.Semaphore(max(1, min(2, CONCURRENCY.max_concurrent_runs)))
 
 
+def _worker_environment(*, model: bool = False) -> dict[str, str]:
+    """Strip DB credentials, JWT secrets, and auth config from PDF/VLM subprocesses."""
+    allowed = {
+        "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE",
+        "PYTHONPATH", "PYTHONHOME", "PYTHONIOENCODING", "PYTHONUTF8",
+        "PYTHONDONTWRITEBYTECODE", "VIRTUAL_ENV", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+    }
+    if model:
+        allowed.update({
+            "CLAW_VIEW_ENDPOINT", "CLAW_VIEW_MODEL", "CLAW_VIEW_RECOVERY_ENDPOINT",
+            "CLAW_VIEW_RECOVERY_MODEL", "CLAW_VIEW_API_KEY", "LOCAL_VLM_API_KEY",
+            "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+        })
+    env = {key: value for key, value in os.environ.items() if key in allowed}
+    env["PYTHON_DOTENV_DISABLED"] = "1"
+    if model:
+        env["CLAW_VIEW_PROXY_URL"] = get_enabled_proxy_url() or ""
+        if env.get("CLAW_VIEW_API_KEY"):
+            env["LOCAL_VLM_API_KEY"] = env["CLAW_VIEW_API_KEY"]
+    return env
+
+
 class _InFlightMarkerJob:
     def __init__(self, *, prescan_only: bool) -> None:
         self.done = threading.Event()
@@ -194,9 +217,10 @@ def _run_stage1(store: ScanStore, run_id: str, page_path: Path, output_dir: Path
     command = build_pipeline_command(page_path, stage_dir, event_path, page_index, page_total, spire_markers)
     command.append("--stage1-only")
     with (stage_dir / "pipeline.log").open("w", encoding="utf-8") as log_handle:
-        process = subprocess.Popen(command, cwd=PROJECT_DIR, env={**os.environ,
-            "CLAW_VIEW_PROXY_URL": get_enabled_proxy_url() or ""}, stdout=log_handle,
-            stderr=subprocess.STDOUT, start_new_session=True)
+        process = subprocess.Popen(
+            command, cwd=PROJECT_DIR, env=_worker_environment(model=True),
+            stdout=log_handle, stderr=subprocess.STDOUT, start_new_session=True,
+        )
         try:
             while process.poll() is None:
                 ensure_active(store, run_id, attempt_id=attempt_id)
@@ -322,7 +346,10 @@ def render_pdf(
         acquired = semaphore.acquire(timeout=0.25)
     try:
         ensure_active(store, run_id, attempt_id=attempt_id)
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        process = subprocess.Popen(
+            command, env=_worker_environment(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
         try:
             while True:
                 try:
@@ -374,6 +401,7 @@ def _run_marker_subprocess(
         process = subprocess.Popen(
             command,
             cwd=PROJECT_DIR,
+            env=_worker_environment(),
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -610,7 +638,6 @@ def build_pipeline_command(
         "CLAW_VIEW_MODEL": "--model",
         "CLAW_VIEW_RECOVERY_ENDPOINT": "--recovery-endpoint",
         "CLAW_VIEW_RECOVERY_MODEL": "--recovery-model",
-        "CLAW_VIEW_API_KEY": "--api-key",
     }
     for environment_key, option in option_map.items():
         value = os.environ.get(environment_key)
@@ -842,10 +869,7 @@ def process_pdf_run(
                 process = subprocess.Popen(
                     command,
                     cwd=PROJECT_DIR,
-                    env={
-                        **os.environ,
-                        "CLAW_VIEW_PROXY_URL": get_enabled_proxy_url() or "",
-                    },
+                    env=_worker_environment(model=True),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,

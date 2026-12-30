@@ -1,7 +1,13 @@
-"""Single-process SQLite-backed multi-slot PDF scheduler and prescan coordinator."""
+"""Single-process multi-slot PDF scheduler and prescan coordinator.
+
+Coordinates both the central PostgreSQL shared store (authenticated users) and
+the physically isolated local guest SQLite store under a single K-slot cap
+(strictly <= K concurrent PDFs and <= 3K model calls).
+"""
 from __future__ import annotations
 
 import fcntl
+import inspect
 import shutil
 import threading
 import time
@@ -39,15 +45,25 @@ from .store import ScanStore
 class TaskQueue:
     def __init__(
         self,
-        store: ScanStore,
+        store: ScanStore | None,
         data_dir: Path,
-        on_record: Callable[[str, str], None],
+        on_record: Callable[..., None],
         *,
         max_concurrent_runs: int | None = None,
+        guest_store: ScanStore | None = None,
+        guest_runs_subdir: str = "guest_runs",
+        guest_ttl_seconds: int = 86400,
     ):
         self.store = store
+        self.guest_store = guest_store if guest_store is not store else None
+        self.guest_runs_subdir = guest_runs_subdir
+        self.guest_ttl_seconds = max(300, int(guest_ttl_seconds))
         self.data_dir = data_dir
         self.on_record = on_record
+        try:
+            self._on_record_accepts_store = len(inspect.signature(on_record).parameters) >= 3
+        except (TypeError, ValueError):
+            self._on_record_accepts_store = False
         self.max_concurrent_runs = max(
             1,
             int(max_concurrent_runs if max_concurrent_runs is not None else CONCURRENCY.max_concurrent_runs),
@@ -60,7 +76,22 @@ class TaskQueue:
         self._prescan_thread: threading.Thread | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._active_lock = threading.Lock()
-        self._active_runs: dict[str, tuple[int, Future[None]]] = {}
+        self._active_runs: dict[str, tuple[int, Future[None], ScanStore]] = {}
+        self._last_cleanup_tick = 0.0
+
+    def _stores(self) -> list[tuple[ScanStore, str]]:
+        pairs: list[tuple[ScanStore, str]] = []
+        if self.store is not None:
+            pairs.append((self.store, "runs"))
+        if self.guest_store is not None:
+            pairs.append((self.guest_store, self.guest_runs_subdir))
+        return pairs
+
+    def _invoke_on_record(self, target_store: ScanStore, run_id: str, record_id: str) -> None:
+        if self._on_record_accepts_store:
+            self.on_record(target_store, run_id, record_id)
+        else:
+            self.on_record(run_id, record_id)
 
     @property
     def model_concurrency_limit(self) -> int:
@@ -70,12 +101,19 @@ class TaskQueue:
         with self._active_lock:
             return len(self._active_runs)
 
+    def _active_count_for_store(self, target_store: ScanStore) -> int:
+        with self._active_lock:
+            return sum(1 for _, _, st in self._active_runs.values() if st is target_store)
+
     def available_slots(self) -> int:
         return max(0, self.max_concurrent_runs - self.active_run_count())
 
     def is_run_active(self, run_id: str) -> bool:
         with self._active_lock:
             return run_id in self._active_runs
+
+    def queued_run_count(self) -> int:
+        return sum(st.queued_run_count() for st, _ in self._stores())
 
     def notify_new_work(self) -> None:
         self.wakeup.set()
@@ -85,7 +123,7 @@ class TaskQueue:
         RUN_CAPACITY.set(self.max_concurrent_runs)
         MODEL_CAPACITY.set(self.model_concurrency_limit)
         RUN_AVAILABLE_SLOTS.set(self.available_slots())
-        RUNS_QUEUED.set(self.store.queued_run_count())
+        RUNS_QUEUED.set(self.queued_run_count())
 
     def start(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -99,8 +137,9 @@ class TaskQueue:
 
         self.stopping.clear()
         PIPELINE_STOPPING.clear()
-        self.store.rebase_run_paths(self.data_dir)
-        self.store.recover_interrupted_runs()
+        for target_store, runs_subdir in self._stores():
+            target_store.rebase_run_paths(self.data_dir, runs_subdir=runs_subdir)
+            target_store.recover_interrupted_runs()
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_concurrent_runs,
             thread_name_prefix="pdf-worker",
@@ -145,6 +184,27 @@ class TaskQueue:
             self.lock_file.close()
             self.lock_file = None
 
+    def _run_periodic_maintenance(self) -> None:
+        now = time.monotonic()
+        if now - self._last_cleanup_tick < 300.0:
+            return
+        self._last_cleanup_tick = now
+        if self.guest_store is not None:
+            try:
+                removed_dirs = self.guest_store.purge_expired_guest_runs(self.guest_ttl_seconds)
+                guest_root = (self.data_dir / self.guest_runs_subdir).resolve()
+                for raw_dir in removed_dirs:
+                    target = Path(raw_dir).resolve()
+                    if target.parent == guest_root:
+                        shutil.rmtree(target, ignore_errors=True)
+            except Exception:
+                logger.exception("Guest cleanup error", extra={"event": "guest_cleanup_error"})
+        if self.store is not None:
+            try:
+                self.store.purge_expired_auth_sessions()
+            except Exception:
+                logger.exception("Session cleanup error", extra={"event": "session_cleanup_error"})
+
     def _run(self) -> None:
         owns_executor = False
         if self._executor is None:
@@ -159,11 +219,23 @@ class TaskQueue:
                     self.wakeup.clear()
                     self._sync_slot_metrics()
                     while not self.stopping.is_set() and self.available_slots() > 0:
-                        claimed = self.store.claim_next_queued_attempt(self.max_concurrent_runs)
-                        if claimed is None:
+                        claimed_any = False
+                        for target_store, runs_subdir in self._stores():
+                            if self.stopping.is_set() or self.available_slots() <= 0:
+                                break
+                            other_active = self.active_run_count() - self._active_count_for_store(target_store)
+                            store_cap = max(0, self.max_concurrent_runs - other_active)
+                            if store_cap <= 0:
+                                continue
+                            claimed = target_store.claim_next_queued_attempt(store_cap)
+                            if claimed is not None:
+                                run_id, attempt_id = claimed
+                                self._dispatch_attempt(target_store, runs_subdir, run_id, attempt_id)
+                                claimed_any = True
+                                break
+                        if not claimed_any:
                             break
-                        run_id, attempt_id = claimed
-                        self._dispatch_attempt(run_id, attempt_id)
+                    self._run_periodic_maintenance()
                     self._sync_slot_metrics()
                     self.wakeup.wait(2.0)
                 except Exception:
@@ -174,15 +246,19 @@ class TaskQueue:
                 self._executor.shutdown(wait=True, cancel_futures=True)
                 self._executor = None
 
-    def _dispatch_attempt(self, run_id: str, attempt_id: int) -> None:
+    def _dispatch_attempt(
+        self, target_store: ScanStore, runs_subdir: str, run_id: str, attempt_id: int
+    ) -> None:
         executor = self._executor
         if executor is None:
-            self.store.finish_attempt(run_id, attempt_id, interrupted=True)
+            target_store.finish_attempt(run_id, attempt_id, interrupted=True)
             return
 
         with self._active_lock:
-            future = executor.submit(self._execute_run, run_id, attempt_id)
-            self._active_runs[run_id] = (attempt_id, future)
+            future = executor.submit(
+                self._execute_run, target_store, runs_subdir, run_id, attempt_id
+            )
+            self._active_runs[run_id] = (attempt_id, future, target_store)
         self._sync_slot_metrics()
 
         def on_done(done: Future[None]) -> None:
@@ -200,47 +276,59 @@ class TaskQueue:
 
         future.add_done_callback(on_done)
 
-    def _safe_delete_run_dir(self, deleted_path: str) -> None:
+    def _safe_delete_run_dir(self, deleted_path: str, runs_subdir: str) -> None:
         resolved = Path(deleted_path).resolve()
-        if resolved.parent == (self.data_dir / "runs").resolve():
+        if resolved.parent == (self.data_dir / runs_subdir).resolve():
             shutil.rmtree(resolved, ignore_errors=True)
 
-    def _schedule_deferred_deletion(self, run_id: str) -> None:
+    def _schedule_deferred_deletion(
+        self, target_store: ScanStore, runs_subdir: str, run_id: str
+    ) -> None:
         """Delete run rows/files asynchronously once detached Stage 1 / extraction finish."""
         def cleanup() -> None:
             wait_for_stage1(run_id, timeout=60.0)
             wait_for_extractions(run_id, timeout=60.0)
-            deleted = self.store.finalize_requested_deletion(run_id)
+            run_row = target_store.get_run(run_id)
+            doc_id = run_row.get("document_id") if run_row else None
+            deleted = target_store.finalize_requested_deletion(run_id)
             if deleted:
-                self._safe_delete_run_dir(deleted)
+                self._safe_delete_run_dir(deleted, runs_subdir)
+                if doc_id:
+                    target_store.finalize_orphan_document(str(doc_id))
 
         threading.Thread(target=cleanup, name=f"delete-run-{run_id[:8]}", daemon=True).start()
 
-    def _execute_run(self, run_id: str, attempt_id: int) -> None:
+    def _execute_run(
+        self, target_store: ScanStore, runs_subdir: str, run_id: str, attempt_id: int
+    ) -> None:
         started = time.perf_counter()
         failure: str | None = None
+
+        def on_record_for_store(r_id: str, rec_id: str) -> None:
+            self._invoke_on_record(target_store, r_id, rec_id)
+
         try:
             try:
-                process_pdf_run(self.store, run_id, self.on_record, attempt_id=attempt_id)
+                process_pdf_run(target_store, run_id, on_record_for_store, attempt_id=attempt_id)
             except TypeError:
-                process_pdf_run(self.store, run_id, self.on_record)
+                process_pdf_run(target_store, run_id, on_record_for_store)
         except Exception as exc:
             logger.exception("PDF run failed", extra={"event": "run_failed", "run_id": run_id})
             failure = f"{type(exc).__name__}: {exc}"
 
         try:
             # 1) Wait for automatic field extractions belonging to this run.
-            run = self.store.get_run(run_id)
+            run = target_store.get_run(run_id)
             if failure is None and run and run["status"] == "extracting" and not self.stopping.is_set():
                 while not self.stopping.is_set():
-                    if self.store.cancellation_requested(run_id, attempt_id=attempt_id):
+                    if target_store.cancellation_requested(run_id, attempt_id=attempt_id):
                         cancel_queued_extractions(run_id)
                         break
-                    for record_id in self.store.unstarted_extractions(run_id):
-                        if self.store.cancellation_requested(run_id, attempt_id=attempt_id):
+                    for record_id in target_store.unstarted_extractions(run_id):
+                        if target_store.cancellation_requested(run_id, attempt_id=attempt_id):
                             break
-                        self.on_record(run_id, record_id)
-                    if self.store.pending_auto_extraction_count(run_id) == 0:
+                        on_record_for_store(run_id, record_id)
+                    if target_store.pending_auto_extraction_count(run_id) == 0:
                         break
                     time.sleep(0.25)
 
@@ -248,22 +336,21 @@ class TaskQueue:
             # inside the K-bounded Stage 1 executor while the next queued PDF starts immediately.
 
             # 3) Atomically write final status and close the attempt record.
-            final_status = self.store.finish_attempt(
+            final_status = target_store.finish_attempt(
                 run_id,
                 attempt_id,
                 failure=failure,
                 interrupted=self.stopping.is_set(),
             )
             while final_status is None and not self.stopping.is_set():
-                # An automatic record arrived just before finish_attempt; drain it cleanly.
-                if self.store.cancellation_requested(run_id, attempt_id=attempt_id):
+                if target_store.cancellation_requested(run_id, attempt_id=attempt_id):
                     cancel_queued_extractions(run_id)
-                    final_status = self.store.finish_attempt(run_id, attempt_id)
+                    final_status = target_store.finish_attempt(run_id, attempt_id)
                     break
-                for record_id in self.store.unstarted_extractions(run_id):
-                    self.on_record(run_id, record_id)
+                for record_id in target_store.unstarted_extractions(run_id):
+                    on_record_for_store(run_id, record_id)
                 time.sleep(0.25)
-                final_status = self.store.finish_attempt(
+                final_status = target_store.finish_attempt(
                     run_id, attempt_id, failure=failure, interrupted=self.stopping.is_set(),
                 )
 
@@ -280,39 +367,44 @@ class TaskQueue:
 
             # 4) Execute deferred directory deletion only after all background work exits.
             if not self.stopping.is_set():
-                current = self.store.get_run(run_id)
+                current = target_store.get_run(run_id)
                 if current and current.get("delete_when_done"):
                     cancel_queued_extractions(run_id)
+                    doc_id = current.get("document_id")
                     if stage1_pending(run_id) > 0 or extraction_pending(run_id):
-                        self._schedule_deferred_deletion(run_id)
+                        self._schedule_deferred_deletion(target_store, runs_subdir, run_id)
                     else:
-                        deleted = self.store.finalize_requested_deletion(run_id)
+                        deleted = target_store.finalize_requested_deletion(run_id)
                         if deleted:
-                            self._safe_delete_run_dir(deleted)
+                            self._safe_delete_run_dir(deleted, runs_subdir)
+                            if doc_id:
+                                target_store.finalize_orphan_document(str(doc_id))
         except Exception:
             logger.exception("Run finalization error", extra={"event": "run_finalization_error", "run_id": run_id})
-            self.store.finish_attempt(run_id, attempt_id, failure="后台收尾失败", interrupted=self.stopping.is_set())
+            target_store.finish_attempt(
+                run_id, attempt_id, failure="后台收尾失败", interrupted=self.stopping.is_set()
+            )
 
     def _run_prescan(self) -> None:
         while not self.stopping.is_set():
             try:
                 self.prescan_wakeup.clear()
-                # Yield briefly so a queued PDF with a free execution slot is claimed first.
                 if self.available_slots() > 0:
                     time.sleep(0.05)
-                pending = self.store.queued_prescans()
-                if not pending:
-                    self.prescan_wakeup.wait(2.0)
-                    continue
-                for run_id, pdf_path, run_dir in pending:
-                    if self.stopping.is_set():
-                        break
-                    # Only prescan runs that are actually waiting behind full slots.
-                    if self.available_slots() > 0:
-                        break
-                    if self.store.cancellation_requested(run_id):
+                any_pending = False
+                for target_store, _ in self._stores():
+                    pending = target_store.queued_prescans()
+                    if not pending:
                         continue
-                    prescan_pdf_markers(pdf_path, run_dir / "spire_markers.json", self.store, run_id)
+                    any_pending = True
+                    for run_id, pdf_path, run_dir in pending:
+                        if self.stopping.is_set() or self.available_slots() > 0:
+                            break
+                        if target_store.cancellation_requested(run_id):
+                            continue
+                        prescan_pdf_markers(pdf_path, run_dir / "spire_markers.json", target_store, run_id)
+                if not any_pending:
+                    self.prescan_wakeup.wait(2.0)
             except Exception:
                 logger.exception("Prescan worker error", extra={"event": "prescan_error"})
                 self.prescan_wakeup.wait(1.0)

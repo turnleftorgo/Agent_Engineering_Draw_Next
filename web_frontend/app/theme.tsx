@@ -32,22 +32,9 @@ function readClientTheme(): ThemeMode {
 
 function subscribeTheme(callback: () => void) {
   listeners.add(callback);
-  const onStorage = (event: StorageEvent) => {
-    if (event.key !== THEME_STORAGE_KEY) return;
-    const next: ThemeMode = event.newValue === 'dark' ? 'dark' : 'light';
-    if (typeof document !== 'undefined') {
-      document.documentElement.setAttribute('data-theme', next);
-    }
-    notifyListeners();
-  };
-  if (typeof window !== 'undefined') {
-    window.addEventListener('storage', onStorage);
-  }
+  // Avoid syncing theme across tabs that may hold different portal sessions.
   return () => {
     listeners.delete(callback);
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('storage', onStorage);
-    }
   };
 }
 
@@ -55,10 +42,15 @@ function getServerTheme(): ThemeMode {
   return 'light';
 }
 
-export function setAppTheme(next: ThemeMode) {
+export function applySessionTheme(next: ThemeMode) {
   if (typeof document !== 'undefined') {
     document.documentElement.setAttribute('data-theme', next);
   }
+  notifyListeners();
+}
+
+export function setAppTheme(next: ThemeMode) {
+  applySessionTheme(next);
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, next);
@@ -66,7 +58,6 @@ export function setAppTheme(next: ThemeMode) {
       // Ignore storage write errors.
     }
   }
-  notifyListeners();
 }
 
 export function useAppTheme(): [ThemeMode, (next: ThemeMode) => void] {

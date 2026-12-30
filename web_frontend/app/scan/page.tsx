@@ -15,8 +15,20 @@ import {
   useState,
 } from 'react';
 import { BrandMark, ThemeIconToggle, ThemeSwitch } from '../theme';
+import { IdentityBadge, useSession } from '../session';
 import { requireOk, UiError, uiErrorMessage } from './ui-errors';
 import { MANUAL_STATUS_LABELS, mergeRecordUpdate, MIN_MANUAL_EDGE, newManualKey, validManualBox } from './manual-audit';
+import {
+  type ConflictPayload,
+  fieldVersion,
+  metadataVersion,
+  parseConflictPayload,
+  snapshotIsCurrent,
+  versionedWrite,
+} from './collaboration';
+import { useRunSync } from './run-sync';
+import { HistoryPopover } from './history-popover';
+import { ChangeLogDrawer } from './change-log-drawer';
 import {
   formatQueueWaitSummary,
   formatWaitDuration,
@@ -77,6 +89,8 @@ type InspectionRecord = {
   extraction_error: string | null;
   recovery_status?: string | null;
   user_edited_fields?: string[];
+  row_version?: number;
+  field_versions?: Partial<Record<string, number>>;
 };
 
 type PageSummary = {
@@ -115,6 +129,15 @@ type ScanProgress = {
 
 type ScanRun = {
   id: string;
+  document_id?: string | null;
+  is_shared?: boolean;
+  can_edit?: boolean;
+  shared_user_count?: number;
+  data_version?: number;
+  metadata_versions?: Partial<Record<string, number>>;
+  verification_status?: 'unverified' | 'partial' | 'verified';
+  verified_by?: string | null;
+  verified_at?: string | null;
   pdf_name: string;
   status: 'queued' | 'rendering' | 'processing' | 'extracting' | 'completed' | 'partial_failed' | 'failed' | 'interrupted' | 'cancelling' | 'cancelled';
   queue_position?: number | null;
@@ -169,13 +192,14 @@ type RefiningFrame = {
   roundNumber?: number;
 };
 
-const API_BASE = process.env.NEXT_PUBLIC_CLAW_VIEW_API ?? '';
-const ACTIVE_RUN_STORAGE_KEY = 'claw-view.active-run.v1';
 const DRAWING_STAGE_PAD_X = 16;
 const DRAWING_STAGE_PAD_Y = 16;
-const apiUrl = (path: string) => `${API_BASE}${path}`;
 
-type ActiveRunPointer = { run_id: string; backend_instance_id: string };
+const VERIFICATION_LABELS: Record<'unverified' | 'partial' | 'verified', string> = {
+  unverified: '未校驗',
+  partial: '部分校驗',
+  verified: '已校驗',
+};
 
 const RUN_STATUS_LABELS: Record<ScanRun['status'], string> = {
   queued: '正在排隊',
@@ -217,9 +241,68 @@ function InspectionProgress({ run }: { run: ScanRun }) {
   );
 }
 
-function EditableCell({ value, onSave, className = '', aiFilling = false }: {
+function EditConflictModal({
+  currentValue,
+  draftValue,
+  saving,
+  onUseLatest,
+  onOverwrite,
+}: {
+  currentValue: string;
+  draftValue: string;
+  saving: boolean;
+  onUseLatest: () => void;
+  onOverwrite: () => void;
+}) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !saving) onUseLatest();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [onUseLatest, saving]);
+
+  return createPortal(
+    <div
+      className="conflict-backdrop"
+      role="presentation"
+      onClick={(event) => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget && !saving) onUseLatest();
+      }}
+    >
+      <div className="conflict-dialog" role="dialog" aria-modal="true" aria-label="欄位版本衝突">
+        <h3>此欄位已被其他使用者更新</h3>
+        <p>其他工作台剛儲存了此欄位的新數值，請確認要採用最新數值或以您的輸入覆蓋：</p>
+        <dl className="conflict-compare">
+          <div>
+            <dt>目前最新數值</dt>
+            <dd>{currentValue || '（空白）'}</dd>
+          </div>
+          <div>
+            <dt>您輸入的數值</dt>
+            <dd>{draftValue || '（空白）'}</dd>
+          </div>
+        </dl>
+        <div className="conflict-actions">
+          <button type="button" className="btn-hairline" disabled={saving} onClick={onUseLatest}>
+            使用最新數值
+          </button>
+          <button type="button" className="btn-solid" disabled={saving} onClick={onOverwrite}>
+            {saving ? '覆蓋儲存中…' : '確認覆蓋'}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function EditableCell({ value, version = 0, onSave, onConflictResolved, className = '', aiFilling = false }: {
   value: string | number | null | undefined;
-  onSave: (value: string) => Promise<void>;
+  version?: number;
+  onSave: (value: string, expectedVersion: number) => Promise<void>;
+  onConflictResolved?: () => void;
   className?: string;
   aiFilling?: boolean;
 }) {
@@ -228,59 +311,99 @@ function EditableCell({ value, onSave, className = '', aiFilling = false }: {
   const [draft, setDraft] = useState(displayValue);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [conflict, setConflict] = useState<ConflictPayload | null>(null);
+  const baseVersionRef = useRef(version);
   const initialDraftRef = useRef(displayValue);
   const skipBlurSave = useRef(false);
   const showSkeleton = !saving && !displayValue && aiFilling;
-  const save = async () => {
-    if (draft === initialDraftRef.current) {
-      setEditing(false);
-      return;
-    }
+
+  const commitSave = async (expectedVersion: number) => {
     setSaving(true);
     setError('');
     try {
-      await onSave(draft);
+      await onSave(draft, expectedVersion);
+      setConflict(null);
       setEditing(false);
     } catch (saveError) {
+      if (saveError instanceof UiError && saveError.status === 409) {
+        const parsed = parseConflictPayload(saveError.data);
+        if (parsed) {
+          setConflict(parsed);
+          setError(parsed.detail);
+          return;
+        }
+      }
       setError(uiErrorMessage(saveError, '儲存失敗'));
     } finally {
       setSaving(false);
     }
   };
-  return editing ? (
-    <input
-      className={`editable-cell-input ${className}`}
-      value={draft}
-      autoFocus
-      disabled={saving}
-      aria-label="編輯儲存格"
-      onClick={(event) => event.stopPropagation()}
-      onChange={(event) => setDraft(event.target.value)}
-      onBlur={() => {
-        if (skipBlurSave.current) { skipBlurSave.current = false; return; }
-        if (!saving) void save();
-      }}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter') event.currentTarget.blur();
-        if (event.key === 'Escape') { skipBlurSave.current = true; setDraft(displayValue); setEditing(false); }
-      }}
-      title={error || undefined}
-    />
-  ) : (
-    <button
-      type="button"
-      className={`editable-cell-value ${showSkeleton ? 'is-ai-skeleton' : ''} ${className}`}
-      aria-label={!saving && !displayValue ? (error || '點選以編輯') : undefined}
-      onClick={(event) => {
-        event.stopPropagation();
-        skipBlurSave.current = false;
-        initialDraftRef.current = displayValue;
-        setDraft(displayValue);
-        setError('');
-        setEditing(true);
-      }}
-      title={error || '點選以編輯'}
-    >{saving ? '儲存中…' : showSkeleton ? <span className="editable-cell-skeleton" aria-hidden="true" /> : displayValue}</button>
+
+  const save = async () => {
+    if (draft === initialDraftRef.current) {
+      setEditing(false);
+      return;
+    }
+    await commitSave(baseVersionRef.current);
+  };
+
+  return (
+    <>
+      {editing ? (
+        <input
+          className={`editable-cell-input ${error ? 'has-save-error' : ''} ${className}`}
+          value={draft}
+          autoFocus
+          disabled={saving}
+          aria-label="編輯儲存格"
+          onClick={(event) => event.stopPropagation()}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => {
+            if (skipBlurSave.current || conflict) { skipBlurSave.current = false; return; }
+            if (!saving) void save();
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing) event.currentTarget.blur();
+            if (event.key === 'Escape') { skipBlurSave.current = true; setDraft(displayValue); setEditing(false); setError(''); }
+          }}
+          title={error || undefined}
+        />
+      ) : (
+        <button
+          type="button"
+          className={`editable-cell-value ${showSkeleton ? 'is-ai-skeleton' : ''} ${error ? 'has-save-error' : ''} ${className}`}
+          aria-label={!saving && !displayValue ? (error || '點選以編輯') : undefined}
+          onClick={(event) => {
+            event.stopPropagation();
+            skipBlurSave.current = false;
+            initialDraftRef.current = displayValue;
+            baseVersionRef.current = version;
+            setDraft(displayValue);
+            setError('');
+            setConflict(null);
+            setEditing(true);
+          }}
+          title={error || '點選以編輯'}
+        >{saving ? '儲存中…' : showSkeleton ? <span className="editable-cell-skeleton" aria-hidden="true" /> : displayValue}</button>
+      )}
+      {conflict && (
+        <EditConflictModal
+          currentValue={conflict.current_value ?? displayValue}
+          draftValue={draft}
+          saving={saving}
+          onUseLatest={() => {
+            setConflict(null);
+            setEditing(false);
+            setError('');
+            onConflictResolved?.();
+          }}
+          onOverwrite={() => {
+            baseVersionRef.current = conflict.current_version;
+            void commitSave(conflict.current_version);
+          }}
+        />
+      )}
+    </>
   );
 }
 
@@ -289,6 +412,7 @@ function CropPreview({ record, anchor, onClose }: {
   anchor: HTMLElement;
   onClose: () => void;
 }) {
+  const { resource } = useSession();
   const previewRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
@@ -420,9 +544,10 @@ function CropPreview({ record, anchor, onClose }: {
       >
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
+          crossOrigin="use-credentials"
           ref={imageRef}
           className={`crop-preview-image zoomable-surface ${isMaxZoomIndex(zoomIndex) ? 'is-zoom-out' : 'is-zoom-in'}`}
-          src={`${apiUrl(record.crop_url)}?v=${record.crop_version}-${encodeURIComponent(record.updated_at)}`}
+          src={resource(`${record.crop_url}?v=${record.crop_version}-${encodeURIComponent(record.updated_at)}`)}
           alt={`FAI ${record.fai ?? '—'} 目前的完整截圖`}
           draggable={false}
           style={isZoomed ? {
@@ -783,6 +908,7 @@ function InteractiveDrawing({
     >
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
+        crossOrigin="use-credentials"
         className="drawing-source-image"
         src={imageUrl}
         alt={alt}
@@ -969,7 +1095,7 @@ function AuditCropCanvas({ imageUrl, bbox, markerBox, pageWidth, pageHeight, lab
   return (
     <div ref={wrapRef} className={`audit-crop-canvas-wrap zoom-scroll-viewport ${isZoomed ? 'is-zoomed' : ''}`}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img ref={imageRef} className="audit-crop-source" src={imageUrl} alt="" aria-hidden="true" draggable={false} onLoad={() => setImageReady(true)} />
+      <img crossOrigin="use-credentials" ref={imageRef} className="audit-crop-source" src={imageUrl} alt="" aria-hidden="true" draggable={false} onLoad={() => setImageReady(true)} />
       <canvas
         ref={canvasRef}
         className={`audit-crop-canvas zoomable-surface ${isMaxZoomIndex(zoomIndex) ? 'is-zoom-out' : 'is-zoom-in'}`}
@@ -1001,6 +1127,7 @@ function AuditPanel({
   pageImageUrl,
   bbox,
   onUpdateField,
+  onConflictResolved,
   onRetry,
   retrying,
   error,
@@ -1008,7 +1135,8 @@ function AuditPanel({
   record: InspectionRecord;
   pageImageUrl: string;
   bbox: Box;
-  onUpdateField: (field: EditableField, value: string) => Promise<void>;
+  onUpdateField: (field: EditableField, value: string, expectedVersion: number) => Promise<void>;
+  onConflictResolved?: () => void;
   onRetry?: () => void;
   retrying: boolean;
   error: string;
@@ -1051,7 +1179,7 @@ function AuditPanel({
           return <div key={label} className={`audit-field audit-field-${field ?? 'page'} ${modelFilling ? 'is-model-filling' : ''}`}>
             <span>{label}</span>
             {field
-              ? <EditableCell value={value} aiFilling={modelFilling} onSave={(next) => onUpdateField(field, next)} />
+              ? <EditableCell value={value} version={fieldVersion(record, field)} aiFilling={modelFilling} onConflictResolved={onConflictResolved} onSave={(next, ver) => onUpdateField(field, next, ver)} />
               : <strong>{value}</strong>}
           </div>;
         })}
@@ -1166,10 +1294,34 @@ function CropHistoryControls({
 }
 
 export default function ScanPage() {
+  const { activeRunIdRef } = useSession();
+  const [workspaceKey, setWorkspaceKey] = useState(0);
+
+  const openRun = useCallback(
+    (runId: string | null) => {
+      activeRunIdRef.current = runId;
+      setWorkspaceKey((key) => key + 1);
+    },
+    [activeRunIdRef],
+  );
+
+  return <ScanWorkbench key={workspaceKey} onOpenRun={openRun} />;
+}
+
+function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => void }) {
+  const { identity, request, resource, activeRunIdRef } = useSession();
   const inputRef = useRef<HTMLInputElement>(null);
-  const activeRunIdRef = useRef<string | null>(null);
   const [run, setRun] = useState<ScanRun | null>(null);
   const [isRestoring, setIsRestoring] = useState(true);
+  const [savingCount, setSavingCount] = useState(0);
+  const [saveState, setSaveState] = useState<'idle' | 'saved' | 'error'>('idle');
+  const [sharedNoticeDismissed, setSharedNoticeDismissed] = useState(false);
+  const [sharedBannerMessage, setSharedBannerMessage] = useState('');
+  const [verifying, setVerifying] = useState(false);
+  const [changeLogOpen, setChangeLogOpen] = useState(false);
+  const readSeqRef = useRef(0);
+  const acceptedSeqRef = useRef(0);
+  const latestDataVersionRef = useRef(0);
   const [auditMode, setAuditMode] = useState(false);
   const [hoveredAuditId, setHoveredAuditId] = useState<string | null>(null);
   const [lockedAuditId, setLockedAuditId] = useState<string | null>(null);
@@ -1295,149 +1447,111 @@ export default function ScanPage() {
 
   const refreshRun = useCallback(async (runId: string) => {
     const requestSeq = mutationSeqRef.current;
-    const response = await fetch(apiUrl(`/api/runs/${runId}`), { cache: 'no-store' });
+    const readNumber = ++readSeqRef.current;
+    const response = await request(`/api/runs/${runId}`);
+    if (activeRunIdRef.current !== runId) return;
+    if (response.status === 403 || response.status === 404 || response.status === 410) {
+      activeRunIdRef.current = null;
+      setRun(null);
+      setSelectedId(null);
+      setError(response.status === 403 ? '沒有權限存取未上傳的他人圖紙' : '掃描任務不存在');
+      return;
+    }
     await requireOk(response);
     const next = await response.json() as ScanRun;
-    if (activeRunIdRef.current === runId && mutationSeqRef.current === requestSeq) {
-      setRun((current) => {
-        if (!current || current.id !== next.id) return next;
-        const localById = new Map(current.records.map((item) => [item.id, item]));
-        return {
-          ...next,
-          records: next.records.map((incoming) => {
-            const local = localById.get(incoming.id);
-            if (local && (local.crop_version ?? 0) > (incoming.crop_version ?? 0)) {
-              return {
-                ...incoming,
-                effective_bbox: local.effective_bbox,
-                user_override: local.user_override,
-                crop_version: local.crop_version,
-                crop_history_count: local.crop_history_count,
-                crop_history_index: local.crop_history_index,
-                updated_at: local.updated_at,
-              };
-            }
-            return incoming;
-          }),
-        };
-      });
-      setViewPage((current) => current || next.current_page || 1);
+    if (activeRunIdRef.current !== runId || mutationSeqRef.current !== requestSeq) return;
+    const incomingVer = Number(next.data_version ?? 1);
+    if (!snapshotIsCurrent(incomingVer, latestDataVersionRef.current, readNumber, acceptedSeqRef.current)) {
+      return;
     }
-  }, []);
+    latestDataVersionRef.current = incomingVer;
+    acceptedSeqRef.current = readNumber;
+    setRun((current) => {
+      if (!current || current.id !== next.id) return next;
+      const localById = new Map(current.records.map((item) => [item.id, item]));
+      return {
+        ...next,
+        records: next.records.map((incoming) => {
+          const local = localById.get(incoming.id);
+          if (local && (local.crop_version ?? 0) > (incoming.crop_version ?? 0)) {
+            return {
+              ...incoming,
+              effective_bbox: local.effective_bbox,
+              user_override: local.user_override,
+              crop_version: local.crop_version,
+              crop_history_count: local.crop_history_count,
+              crop_history_index: local.crop_history_index,
+              updated_at: local.updated_at,
+            };
+          }
+          return incoming;
+        }),
+      };
+    });
+    setViewPage((current) => current || next.current_page || 1);
+  }, [activeRunIdRef, request]);
 
   useEffect(() => {
     let cancelled = false;
-    const parsePointer = (): ActiveRunPointer | null => {
+    const queryRunId = (() => {
       try {
-        const queryRunId = new URLSearchParams(window.location.search).get('run_id')?.trim();
-        if (queryRunId) {
-          return { run_id: queryRunId, backend_instance_id: '' };
-        }
+        const val = new URLSearchParams(window.location.search).get('run_id')?.trim();
+        return val && /^[A-Za-z0-9_-]{1,64}$/.test(val) ? val : null;
       } catch {
-        // Ignore malformed URL search params.
+        return null;
       }
-      for (const storage of [window.sessionStorage, window.localStorage]) {
-        try {
-          const value = JSON.parse(storage.getItem(ACTIVE_RUN_STORAGE_KEY) ?? 'null') as ActiveRunPointer | null;
-          if (value?.run_id) {
-            return { run_id: value.run_id, backend_instance_id: value.backend_instance_id ?? '' };
-          }
-        } catch {
-          storage.removeItem(ACTIVE_RUN_STORAGE_KEY);
-        }
+    })();
+    if (queryRunId) {
+      activeRunIdRef.current = queryRunId;
+      try {
+        const cleaned = new URL(window.location.href);
+        cleaned.searchParams.delete('run_id');
+        window.history.replaceState(window.history.state, '', cleaned.pathname + cleaned.search);
+      } catch {
+        // Ignore history errors.
       }
-      return null;
-    };
-    const persistPointer = (value: ActiveRunPointer) => {
-      const encoded = JSON.stringify(value);
-      window.sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, encoded);
-      window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, encoded);
-    };
-    const clearPointer = () => {
-      window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
-      window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
-    };
-    const pointer = parsePointer();
-    activeRunIdRef.current = pointer?.run_id ?? null;
+    }
+    const targetRunId = activeRunIdRef.current;
 
     const restore = async () => {
-      let delay = 500;
-      while (!cancelled) {
-        try {
-          const healthResponse = await fetch(apiUrl('/api/health'), { cache: 'no-store' });
-          if (!healthResponse.ok) throw new Error(`health: ${healthResponse.status}`);
-          const health = await healthResponse.json() as { backend_instance_id: string };
-          if (cancelled) return;
-          if (!pointer) {
-            setIsRestoring(false);
-            return;
-          }
-          if (pointer.backend_instance_id !== health.backend_instance_id) {
-            persistPointer({
-              ...pointer, backend_instance_id: health.backend_instance_id,
-            });
-          }
-          try {
-            await refreshRun(pointer.run_id);
-            if (!cancelled) setIsRestoring(false);
-            return;
-          } catch (restoreError) {
-            const status = restoreError instanceof UiError ? restoreError.status : undefined;
-            if (status === 404 || status === 410) {
-              clearPointer();
-              activeRunIdRef.current = null;
-              setRun(null);
-              setSelectedId(null);
-              setIsRestoring(false);
-              return;
-            }
-            throw restoreError;
-          }
-        } catch {
-          if (!pointer) {
-            if (!cancelled) setIsRestoring(false);
-            return;
-          }
-          await new Promise((resolve) => window.setTimeout(resolve, delay));
-          delay = Math.min(delay * 2, 8000);
+      if (!targetRunId) {
+        if (!cancelled) setIsRestoring(false);
+        return;
+      }
+      try {
+        await refreshRun(targetRunId);
+      } catch (restoreError) {
+        if (!cancelled) {
+          setError(uiErrorMessage(restoreError, '暫時無法讀取圖紙，請從歷史紀錄重新開啟'));
         }
+      } finally {
+        if (!cancelled) setIsRestoring(false);
       }
     };
     void restore();
     return () => { cancelled = true; };
-  }, [refreshRun]);
+  }, [activeRunIdRef, refreshRun]);
 
-  useEffect(() => {
-    if (isRestoring || !run || run.status === 'interrupted' || run.status === 'cancelled') return;
-    const extractionActive = run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing');
-    const refinementActive = run.progress.pages.some((page) => page.active_refinements?.length);
-    const metadataActive = Boolean(run.progress.metadata_extracting_fields?.length);
-    if ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && !extractionActive && !refinementActive && !run.progress.stage1_pending && !metadataActive) return;
-    let cancelled = false;
-    let timer = 0;
-    let delay = 900;
-    const poll = async () => {
-      try {
-        await refreshRun(run.id);
-        delay = 900;
-      } catch (pollError) {
-        if (activeRunIdRef.current !== run.id) return;
-        const status = pollError instanceof UiError ? pollError.status : undefined;
-        if (status === 404 || status === 410) {
-          window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
-          window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
-          activeRunIdRef.current = null;
-          setRun(null);
-          setSelectedId(null);
-          return;
-        }
-        delay = Math.min(delay * 2, 8000);
-      }
-      if (!cancelled) timer = window.setTimeout(() => void poll(), delay);
-    };
-    timer = window.setTimeout(() => void poll(), delay);
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [isRestoring, refreshRun, run]);
+  const isRunBusy = Boolean(
+    !isRestoring &&
+    run &&
+    run.status !== 'interrupted' &&
+    run.status !== 'cancelled' &&
+    (
+      ['queued', 'rendering', 'processing', 'extracting', 'cancelling'].includes(run.status) ||
+      run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing') ||
+      run.progress.pages.some((page) => page.active_refinements?.length) ||
+      Boolean(run.progress.stage1_pending) ||
+      Boolean(run.progress.metadata_extracting_fields?.length)
+    ),
+  );
+  const sseReconnecting = useRunSync(
+    isRestoring ? undefined : run?.id,
+    Number(run?.data_version ?? 1),
+    isRunBusy,
+    Boolean(run?.is_shared),
+    refreshRun,
+  );
 
   const uploadPdf = async (file?: File) => {
     if (!file) return;
@@ -1447,6 +1561,7 @@ export default function ScanPage() {
     }
     setUploading(true);
     setError('');
+    setSharedBannerMessage('');
     closePreview();
     closeRowContextMenu();
     setAuditMode(false);
@@ -1457,14 +1572,15 @@ export default function ScanPage() {
     setAuditError('');
     setSelectedId(null);
     setPageFrameRequested(false);
+    setSaveState('idle');
+    setSharedNoticeDismissed(false);
     resetDrawingZoom();
     try {
       const body = new FormData();
       body.append('pdf', file);
-      const response = await fetch(apiUrl('/api/runs'), { method: 'POST', body });
+      const response = await request('/api/runs', { method: 'POST', body });
       await requireOk(response);
-      const created = await response.json() as { run_id: string; backend_instance_id: string };
-      const pointer: ActiveRunPointer = { run_id: created.run_id, backend_instance_id: created.backend_instance_id };
+      const created = await response.json() as { run_id: string; restored?: boolean; is_shared?: boolean };
       if (activeRunIdRef.current !== created.run_id) {
         setManualPendingRecords([]);
         manualEditsRef.current = {};
@@ -1472,12 +1588,14 @@ export default function ScanPage() {
       }
       setManualDrawMode(false);
       activeRunIdRef.current = created.run_id;
-      const encodedPointer = JSON.stringify(pointer);
-      window.sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, encodedPointer);
-      window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, encodedPointer);
+      latestDataVersionRef.current = 0;
+      acceptedSeqRef.current = 0;
       setViewPage(1);
       setRun(null);
       setIsRestoring(false);
+      if (created.restored && created.is_shared) {
+        setSharedBannerMessage('已比對到相同圖紙，直接載入最新校驗結果。');
+      }
       await refreshRun(created.run_id);
     } catch (uploadError) {
       setError(uiErrorMessage(uploadError, 'PDF 上傳失敗'));
@@ -1492,8 +1610,13 @@ export default function ScanPage() {
     setCancelling(true);
     setError('');
     try {
-      const response = await fetch(apiUrl(`/api/runs/${runId}/cancel`), { method: 'POST' });
+      const response = await request(`/api/runs/${runId}/cancel`, { method: 'POST' });
       await requireOk(response);
+      const result = await response.json() as { status: string; detail?: string };
+      if (result.status === 'detached') {
+        setSharedBannerMessage(result.detail ?? '其他使用者正共用此辨識任務，已退出等待，後台將繼續處理');
+        return;
+      }
       await refreshRun(runId);
     } catch (cancelError) {
       if (activeRunIdRef.current === runId) setError(uiErrorMessage(cancelError, '取消任務失敗'));
@@ -1507,7 +1630,7 @@ export default function ScanPage() {
     const runId = run.id;
     setError('');
     try {
-      const response = await fetch(apiUrl(`/api/runs/${runId}/resume`), { method: 'POST' });
+      const response = await request(`/api/runs/${runId}/resume`, { method: 'POST' });
       await requireOk(response);
       await refreshRun(runId);
     } catch (resumeError) {
@@ -1515,7 +1638,46 @@ export default function ScanPage() {
     }
   };
 
-  const updateRecordField = async (recordId: string, field: EditableField, value: string) => {
+  const toggleVerification = async () => {
+    if (!run || !run.is_shared || verifying) return;
+    const nextStatus = run.verification_status === 'verified' ? 'partial' : 'verified';
+    setVerifying(true);
+    setEditError('');
+    try {
+      const response = await request(`/api/runs/${run.id}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      await requireOk(response);
+      const updated = await response.json() as {
+        verification_status: 'unverified' | 'partial' | 'verified';
+        verified_by: string | null;
+        verified_at: string | null;
+        data_version: number;
+      };
+      latestDataVersionRef.current = Math.max(latestDataVersionRef.current, updated.data_version);
+      setRun((current) => current?.id === run.id ? {
+        ...current,
+        verification_status: updated.verification_status,
+        verified_by: updated.verified_by,
+        verified_at: updated.verified_at,
+        data_version: updated.data_version,
+      } : current);
+      setSaveState('saved');
+    } catch (verifyError) {
+      setEditError(uiErrorMessage(verifyError, '更新校驗狀態失敗'));
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const updateRecordField = async (
+    recordId: string,
+    field: EditableField,
+    value: string,
+    expectedVersion?: number,
+  ) => {
     if (!run) return;
     if (manualPendingRecords.some((record) => record.id === recordId)) {
       manualEditsRef.current[recordId] = { ...manualEditsRef.current[recordId], [field]: value || null };
@@ -1526,34 +1688,95 @@ export default function ScanPage() {
       } : record));
       return;
     }
-    const response = await fetch(apiUrl(`/api/runs/${run.id}/records/${recordId}`), {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ field, value: value === '' ? null : value }),
-    });
-    await requireOk(response);
-    const updated = await response.json() as InspectionRecord;
-    if (activeRunIdRef.current !== run.id) return;
-    mutationSeqRef.current += 1;
-    setRun((current) => current?.id === run.id ? {
-      ...current,
-      records: mergeRecordUpdate(current.records, updated),
-    } : current);
+    setSavingCount((count) => count + 1);
+    setEditError('');
+    try {
+      const response = await request(
+        `/api/runs/${run.id}/records/${recordId}`,
+        versionedWrite(
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              field,
+              value: value === '' ? null : value,
+              expected_version: expectedVersion,
+            }),
+          },
+          expectedVersion,
+        ),
+      );
+      await requireOk(response);
+      const updated = await response.json() as InspectionRecord & { data_version?: number };
+      if (activeRunIdRef.current !== run.id) return;
+      mutationSeqRef.current += 1;
+      if (typeof updated.data_version === 'number') {
+        latestDataVersionRef.current = Math.max(latestDataVersionRef.current, updated.data_version);
+      }
+      setRun((current) => current?.id === run.id ? {
+        ...current,
+        data_version: updated.data_version ?? current.data_version,
+        verification_status:
+          current.verification_status === 'verified' ? 'partial' : current.verification_status,
+        records: mergeRecordUpdate(current.records, updated),
+      } : current);
+      setSaveState('saved');
+    } catch (saveError) {
+      setSaveState('error');
+      throw saveError;
+    } finally {
+      setSavingCount((count) => Math.max(0, count - 1));
+    }
   };
 
-  const updateMetadata = async (field: 'project' | 'revision' | 'author' | 'drawing_date', value: string) => {
+  const updateMetadata = async (
+    field: 'project' | 'revision' | 'author' | 'drawing_date',
+    value: string,
+    expectedVersion?: number,
+  ) => {
     if (!run) return;
-    const response = await fetch(apiUrl(`/api/runs/${run.id}/metadata`), {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ field, value: value === '' ? null : value }),
-    });
-    await requireOk(response);
-    setRun((current) => current ? {
-      ...current,
-      [field]: value || null,
-      records: current.records.map((record) => ({ ...record, [field]: value || null })),
-    } : current);
+    setSavingCount((count) => count + 1);
+    setEditError('');
+    try {
+      const response = await request(
+        `/api/runs/${run.id}/metadata`,
+        versionedWrite(
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              field,
+              value: value === '' ? null : value,
+              expected_version: expectedVersion,
+            }),
+          },
+          expectedVersion,
+        ),
+      );
+      await requireOk(response);
+      const updated = await response.json() as {
+        metadata_versions?: Partial<Record<string, number>>;
+        data_version?: number;
+      };
+      if (typeof updated.data_version === 'number') {
+        latestDataVersionRef.current = Math.max(latestDataVersionRef.current, updated.data_version);
+      }
+      setRun((current) => current ? {
+        ...current,
+        [field]: value || null,
+        metadata_versions: updated.metadata_versions ?? current.metadata_versions,
+        data_version: updated.data_version ?? current.data_version,
+        verification_status:
+          current.verification_status === 'verified' ? 'partial' : current.verification_status,
+        records: current.records.map((record) => ({ ...record, [field]: value || null })),
+      } : current);
+      setSaveState('saved');
+    } catch (saveError) {
+      setSaveState('error');
+      throw saveError;
+    } finally {
+      setSavingCount((count) => Math.max(0, count - 1));
+    }
   };
 
   const deleteRecord = useCallback(async (record: InspectionRecord) => {
@@ -1563,9 +1786,10 @@ export default function ScanPage() {
     setEditError('');
     mutationSeqRef.current += 1;
     try {
-      const response = await fetch(apiUrl(`/api/runs/${runId}/records/${record.id}`), {
-        method: 'DELETE',
-      });
+      const response = await request(
+        `/api/runs/${runId}/records/${record.id}`,
+        versionedWrite({ method: 'DELETE' }, record.row_version),
+      );
       await requireOk(response);
       if (activeRunIdRef.current !== runId) return;
       mutationSeqRef.current += 1;
@@ -1586,26 +1810,28 @@ export default function ScanPage() {
         setLockedAuditId(null);
       }
       setAuditDraft((current) => current?.recordId === record.id ? null : current);
+      setSaveState('saved');
       void refreshRun(runId).catch(() => undefined);
     } catch (deleteError) {
       const status = deleteError instanceof UiError ? deleteError.status : undefined;
       setRowContextMenu(null);
-      if (status === 404 && activeRunIdRef.current === runId) {
+      if ((status === 404 || status === 409) && activeRunIdRef.current === runId) {
         mutationSeqRef.current += 1;
         void refreshRun(runId).catch(() => undefined);
       }
+      setSaveState('error');
       setEditError(uiErrorMessage(deleteError, '刪除檢驗記錄失敗'));
     } finally {
       setDeletingRecordId((current) => current === record.id ? null : current);
     }
-  }, [closePreview, deletingRecordId, hoveredAuditId, previewRecordId, refreshRun, resetDrawingZoom, run, selectedId]);
+  }, [activeRunIdRef, closePreview, deletingRecordId, hoveredAuditId, previewRecordId, refreshRun, request, resetDrawingZoom, run, selectedId]);
 
   const exportExcel = async () => {
     if (!run || exporting) return;
     setExporting(true);
     setEditError('');
     try {
-      const response = await fetch(apiUrl(`/api/runs/${run.id}/export.xlsx`));
+      const response = await request(`/api/runs/${run.id}/export.xlsx`);
       await requireOk(response);
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
@@ -1627,7 +1853,7 @@ export default function ScanPage() {
     setExportingImages(true);
     setEditError('');
     try {
-      const response = await fetch(apiUrl(`/api/runs/${run.id}/export-images.zip`));
+      const response = await request(`/api/runs/${run.id}/export-images.zip`);
       await requireOk(response);
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
@@ -1712,22 +1938,40 @@ export default function ScanPage() {
     if (!run) return null;
     const runId = run.id;
     setEditError('');
+    setSavingCount((count) => count + 1);
     mutationSeqRef.current += 1;
-    const response = await fetch(apiUrl(`/api/runs/${runId}/records/${record.id}/crop`), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bbox }),
-    });
-    await requireOk(response);
-    const updated = await response.json() as InspectionRecord;
-    if (activeRunIdRef.current !== runId) return null;
-    mutationSeqRef.current += 1;
-    setRun((current) => current && current.id === runId ? {
-      ...current,
-      records: current.records.map((item) => item.id === updated.id ? updated : item),
-    } : current);
-    return updated;
-  }, [run]);
+    try {
+      const response = await request(
+        `/api/runs/${runId}/records/${record.id}/crop`,
+        versionedWrite(
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ bbox, expected_row_version: record.row_version }),
+          },
+          record.row_version,
+        ),
+      );
+      await requireOk(response);
+      const updated = await response.json() as InspectionRecord;
+      if (activeRunIdRef.current !== runId) return null;
+      mutationSeqRef.current += 1;
+      setRun((current) => current && current.id === runId ? {
+        ...current,
+        records: current.records.map((item) => item.id === updated.id ? updated : item),
+      } : current);
+      setSaveState('saved');
+      return updated;
+    } catch (cropError) {
+      setSaveState('error');
+      if (cropError instanceof UiError && cropError.status === 409) {
+        void refreshRun(runId).catch(() => undefined);
+      }
+      throw cropError;
+    } finally {
+      setSavingCount((count) => Math.max(0, count - 1));
+    }
+  }, [activeRunIdRef, refreshRun, request, run]);
 
   const switchCropHistory = useCallback(async (record: InspectionRecord, targetIndex: number) => {
     if (!run || switchingCrop) return;
@@ -1737,20 +1981,27 @@ export default function ScanPage() {
     else setEditError('');
     mutationSeqRef.current += 1;
     try {
-      const response = await fetch(
-        apiUrl(`/api/runs/${runId}/records/${record.id}/crop/history`),
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ index: targetIndex }),
-        },
+      const response = await request(
+        `/api/runs/${runId}/records/${record.id}/crop/history`,
+        versionedWrite(
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ index: targetIndex, expected_row_version: record.row_version }),
+          },
+          record.row_version,
+        ),
       );
       await requireOk(response);
-      const updated = await response.json() as InspectionRecord;
+      const updated = await response.json() as InspectionRecord & { data_version?: number };
       if (activeRunIdRef.current !== runId) return;
       mutationSeqRef.current += 1;
+      if (typeof updated.data_version === 'number') {
+        latestDataVersionRef.current = Math.max(latestDataVersionRef.current, updated.data_version);
+      }
       setRun((current) => current && current.id === runId ? {
         ...current,
+        data_version: updated.data_version ?? current.data_version,
         records: current.records.map((item) => item.id === updated.id ? updated : item),
       } : current);
       if (auditMode) {
@@ -1760,14 +2011,19 @@ export default function ScanPage() {
             : current,
         );
       }
+      setSaveState('saved');
     } catch (switchError) {
+      if (switchError instanceof UiError && switchError.status === 409) {
+        void refreshRun(runId).catch(() => undefined);
+      }
+      setSaveState('error');
       const message = uiErrorMessage(switchError, '切換框選歷史失敗，請再試一次');
       if (auditMode) setAuditError(message);
       else setEditError(message);
     } finally {
       setSwitchingCrop(false);
     }
-  }, [auditMode, run, switchingCrop]);
+  }, [activeRunIdRef, auditMode, refreshRun, request, run, switchingCrop]);
 
   const selectRecord = (record: InspectionRecord, fromTable = false) => {
     closePreview();
@@ -1921,7 +2177,7 @@ export default function ScanPage() {
       hundred_percent: null, dc: null, points: null, page_width: pageWidth, page_height: pageHeight,
       model_bbox: pageBox, marker_bbox: null, effective_bbox: pageBox, user_override: false,
       crop_version: 0, crop_history_count: 1, crop_history_index: 0,
-      crop_url: '', page_url: apiUrl(`/api/runs/${run.id}/pages/${currentPage}`), updated_at: new Date().toISOString(),
+      crop_url: '', page_url: resource(`/api/runs/${run.id}/pages/${currentPage}`), updated_at: new Date().toISOString(),
       extraction_status: 'processing', extraction_error: null,
       ...carriedEdits,
       user_edited_fields: Object.keys(carriedEdits),
@@ -1939,7 +2195,7 @@ export default function ScanPage() {
     mutationSeqRef.current += 1;
     let saved = false;
     try {
-      const response = await fetch(apiUrl(`/api/runs/${run.id}/pages/${currentPage}/audit/detect`), {
+      const response = await request(`/api/runs/${run.id}/pages/${currentPage}/audit/detect`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bbox, module_index: null, candidate_key: pending.candidate_key }),
       });
@@ -1954,7 +2210,7 @@ export default function ScanPage() {
         const field = Object.keys(edits)[0] as EditableField | undefined;
         if (!field) break;
         const value = edits[field];
-        const update = await fetch(apiUrl(`/api/runs/${run.id}/records/${record.id}`), {
+        const update = await request(`/api/runs/${run.id}/records/${record.id}`, {
           method: 'PATCH', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ field, value }),
         });
@@ -1975,6 +2231,7 @@ export default function ScanPage() {
         setSelectedId(record.id);
         setAuditError('');
       }
+      setSaveState('saved');
     } catch (detectError) {
       if (activeRunIdRef.current !== run.id) return;
       const message = uiErrorMessage(detectError, saved
@@ -1992,7 +2249,7 @@ export default function ScanPage() {
     setAuditError('');
     mutationSeqRef.current += 1;
     try {
-      const response = await fetch(apiUrl(`/api/runs/${run.id}/records/${record.id}/extraction/retry`), {
+      const response = await request(`/api/runs/${run.id}/records/${record.id}/extraction/retry`, {
         method: 'POST',
       });
       await requireOk(response);
@@ -2095,13 +2352,34 @@ export default function ScanPage() {
           >工作台 · 審核模式</button>
           <Link className="app-strip-tab" href="/compare">版本比較</Link>
         </div>
-        <ThemeSwitch compact />
+        <div className="app-strip-right">
+          <IdentityBadge compact />
+          <ThemeSwitch compact />
+        </div>
       </nav>
       <header className="scan-header">
         <div className="scan-brand-group">
           <Link className="brand" href="/" aria-label="Claw View 首頁"><BrandMark size={19} /><span>Claw View</span></Link>
           <span className="scan-breadcrumb-sep" aria-hidden="true">/</span>
           <span className="scan-breadcrumb-file" title={run?.pdf_name}>{run?.pdf_name ?? '尚未選擇圖紙'}</span>
+          <HistoryPopover
+            activeRunId={run?.id}
+            onSelectRun={(targetId) => onOpenRun(targetId)}
+            onRemovedActive={() => onOpenRun(null)}
+          />
+          {run && (
+            <span className={`scan-save-indicator is-${savingCount > 0 ? 'saving' : saveState}`} aria-live="polite">
+              {savingCount > 0
+                ? '儲存中…'
+                : saveState === 'error'
+                  ? '儲存失敗'
+                  : saveState === 'saved'
+                    ? '✓ 已儲存'
+                    : sseReconnecting && run.is_shared
+                      ? '重新連線中…'
+                      : ''}
+            </span>
+          )}
         </div>
         <div className="scan-progress" aria-live="polite">
           <div className="scan-run-state">
@@ -2129,6 +2407,27 @@ export default function ScanPage() {
           {!isRestoring && run && <InspectionProgress run={run} />}
         </div>
         <div className="scan-header-actions">
+          {run && run.is_shared && (
+            <button
+              type="button"
+              className={`verify-toggle-btn is-${run.verification_status ?? 'unverified'}`}
+              disabled={verifying}
+              onClick={() => void toggleVerification()}
+              title={run.verification_status === 'verified' ? '點擊取消已校驗標記' : '標記目前版本已校驗完成'}
+            >
+              {run.verification_status === 'verified' ? '✓ 已校驗' : VERIFICATION_LABELS[run.verification_status ?? 'unverified']}
+            </button>
+          )}
+          {run && run.is_shared && identity.is_admin && (
+            <button
+              type="button"
+              className="scan-admin-changes-btn"
+              onClick={() => setChangeLogOpen(true)}
+              title="查看人工修改紀錄、還原變更或管理圖紙"
+            >
+              變更紀錄
+            </button>
+          )}
           <button className={`audit-mode-toggle ${auditMode ? 'is-active' : ''}`} type="button" aria-pressed={auditMode} disabled={!run || uploading || isRestoring} onClick={toggleAuditMode}>{auditMode ? '退出審核模式' : '審核模式'}</button>
           {run && ['interrupted', 'cancelled', 'partial_failed', 'failed'].includes(run.status) &&
             <button className="upload-compact" type="button" disabled={uploading || isRestoring} onClick={() => void resumeRun()}>繼續處理</button>}
@@ -2140,24 +2439,40 @@ export default function ScanPage() {
         </div>
         <input ref={inputRef} className="visually-hidden" type="file" accept="application/pdf,.pdf" onChange={(event: ChangeEvent<HTMLInputElement>) => void uploadPdf(event.target.files?.[0])} />
       </header>
+      {((run?.is_shared && !sharedNoticeDismissed) || sharedBannerMessage) && (
+        <div className="scan-shared-notice" role="status">
+          <span>{sharedBannerMessage || '此圖紙的修改將即時同步更新，其他開啟相同圖紙的成員將看到最新校驗結果。'}</span>
+          <button
+            type="button"
+            aria-label="關閉提示"
+            onClick={() => {
+              setSharedNoticeDismissed(true);
+              setSharedBannerMessage('');
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
       <section
         className="scan-workspace"
         style={{ gridTemplateColumns: `calc(${leftWidth}% - 4px) 8px minmax(0, 1fr)` }}
       >
         <aside className={`inspection-panel ${auditMode ? 'is-audit-mode' : ''}`}>
           <div className={`inspection-metadata ${isMetadataAiFilling ? 'is-ai-filling' : ''}`} aria-label="圖紙資料">
-            <div><span>PROJECT</span><EditableCell value={documentRecord?.project} aiFilling={metadataAiFilling('project', documentRecord?.project)} onSave={(value) => updateMetadata('project', value)} /></div>
-            <div><span>REVISION</span><EditableCell value={documentRecord?.revision} aiFilling={metadataAiFilling('revision', documentRecord?.revision)} onSave={(value) => updateMetadata('revision', value)} /></div>
-            <div><span>AUTHOR</span><EditableCell value={documentRecord?.author} aiFilling={metadataAiFilling('author', documentRecord?.author)} onSave={(value) => updateMetadata('author', value)} /></div>
-            <div><span>DATE</span><EditableCell value={documentRecord?.drawing_date} aiFilling={metadataAiFilling('drawing_date', documentRecord?.drawing_date)} onSave={(value) => updateMetadata('drawing_date', value)} /></div>
+            <div><span>PROJECT</span><EditableCell value={documentRecord?.project} version={metadataVersion(run, 'project')} aiFilling={metadataAiFilling('project', documentRecord?.project)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateMetadata('project', value, ver)} /></div>
+            <div><span>REVISION</span><EditableCell value={documentRecord?.revision} version={metadataVersion(run, 'revision')} aiFilling={metadataAiFilling('revision', documentRecord?.revision)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateMetadata('revision', value, ver)} /></div>
+            <div><span>AUTHOR</span><EditableCell value={documentRecord?.author} version={metadataVersion(run, 'author')} aiFilling={metadataAiFilling('author', documentRecord?.author)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateMetadata('author', value, ver)} /></div>
+            <div><span>DATE</span><EditableCell value={documentRecord?.drawing_date} version={metadataVersion(run, 'drawing_date')} aiFilling={metadataAiFilling('drawing_date', documentRecord?.drawing_date)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateMetadata('drawing_date', value, ver)} /></div>
           </div>
           {auditMode ? (
             activeAuditRecord && activeAuditBox && run ? (
               <AuditPanel
                 record={activeAuditRecord}
-                pageImageUrl={apiUrl(`/api/runs/${run.id}/pages/${activeAuditRecord.page_index}`)}
+                pageImageUrl={resource(`/api/runs/${run.id}/pages/${activeAuditRecord.page_index}`)}
                 bbox={activeAuditBox}
-                onUpdateField={(field, value) => updateRecordField(activeAuditRecord.id, field, value)}
+                onUpdateField={(field, value, ver) => updateRecordField(activeAuditRecord.id, field, value, ver)}
+                onConflictResolved={() => { if (run) void refreshRun(run.id); }}
                 onRetry={retryLockedRecord}
                 retrying={retryingId === activeAuditRecord.id}
                 error={auditError}
@@ -2223,14 +2538,14 @@ export default function ScanPage() {
                       setRowContextMenu({ x: event.clientX, y: event.clientY, recordId: record.id });
                     }}
                   >{index + 1}</td>
-                  <td className="col-nowrap"><EditableCell value={record.module} onSave={(value) => updateRecordField(record.id, 'module', value)} /></td>
+                  <td className="col-nowrap"><EditableCell value={record.module} version={fieldVersion(record, 'module')} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'module', value, ver)} /></td>
                   <td className="col-center col-num col-muted">p.{record.page_index}</td>
-                  <td className="fai-value col-center col-num"><EditableCell value={record.fai} aiFilling={fieldAiFilling('fai', record.fai)} onSave={(value) => updateRecordField(record.id, 'fai', value)} /></td>
-                  <td className="col-center col-num"><EditableCell value={record.spc} aiFilling={fieldAiFilling('spc', record.spc)} onSave={(value) => updateRecordField(record.id, 'spc', value)} /></td>
-                  <td className="description-cell"><EditableCell value={record.description} aiFilling={fieldAiFilling('description', record.description)} onSave={(value) => updateRecordField(record.id, 'description', value)} /></td>
-                  <td className="col-right col-num"><EditableCell value={record.nominal} aiFilling={fieldAiFilling('nominal', record.nominal)} onSave={(value) => updateRecordField(record.id, 'nominal', value)} /></td>
-                  <td className="col-right col-num"><EditableCell value={record.usl} aiFilling={fieldAiFilling('usl', record.usl)} onSave={(value) => updateRecordField(record.id, 'usl', value)} /></td>
-                  <td className="col-right col-num"><EditableCell value={record.lsl} aiFilling={fieldAiFilling('lsl', record.lsl)} onSave={(value) => updateRecordField(record.id, 'lsl', value)} /></td>
+                  <td className="fai-value col-center col-num"><EditableCell value={record.fai} version={fieldVersion(record, 'fai')} aiFilling={fieldAiFilling('fai', record.fai)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'fai', value, ver)} /></td>
+                  <td className="col-center col-num"><EditableCell value={record.spc} version={fieldVersion(record, 'spc')} aiFilling={fieldAiFilling('spc', record.spc)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'spc', value, ver)} /></td>
+                  <td className="description-cell"><EditableCell value={record.description} version={fieldVersion(record, 'description')} aiFilling={fieldAiFilling('description', record.description)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'description', value, ver)} /></td>
+                  <td className="col-right col-num"><EditableCell value={record.nominal} version={fieldVersion(record, 'nominal')} aiFilling={fieldAiFilling('nominal', record.nominal)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'nominal', value, ver)} /></td>
+                  <td className="col-right col-num"><EditableCell value={record.usl} version={fieldVersion(record, 'usl')} aiFilling={fieldAiFilling('usl', record.usl)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'usl', value, ver)} /></td>
+                  <td className="col-right col-num"><EditableCell value={record.lsl} version={fieldVersion(record, 'lsl')} aiFilling={fieldAiFilling('lsl', record.lsl)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'lsl', value, ver)} /></td>
                   <td className="thumbnail-cell">
                     <button
                       type="button"
@@ -2244,12 +2559,12 @@ export default function ScanPage() {
                       }}
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={`${apiUrl(record.crop_url)}?v=${record.crop_version}-${encodeURIComponent(record.updated_at)}`} alt={`FAI ${record.fai ?? ''} 截圖`} />
+                      <img crossOrigin="use-credentials" src={resource(`${record.crop_url}?v=${record.crop_version}-${encodeURIComponent(record.updated_at)}`)} alt={`FAI ${record.fai ?? ''} 截圖`} />
                     </button>
                   </td>
-                  <td className="col-center col-nowrap"><EditableCell value={record.hundred_percent} aiFilling={fieldAiFilling('hundred_percent', record.hundred_percent)} onSave={(value) => updateRecordField(record.id, 'hundred_percent', value)} /></td>
-                  <td className="col-center col-nowrap"><EditableCell value={record.dc} aiFilling={fieldAiFilling('dc', record.dc)} onSave={(value) => updateRecordField(record.id, 'dc', value)} /></td>
-                  <td className="col-center col-num"><EditableCell value={record.points} aiFilling={fieldAiFilling('points', record.points)} onSave={(value) => updateRecordField(record.id, 'points', value)} /></td>
+                  <td className="col-center col-nowrap"><EditableCell value={record.hundred_percent} version={fieldVersion(record, 'hundred_percent')} aiFilling={fieldAiFilling('hundred_percent', record.hundred_percent)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'hundred_percent', value, ver)} /></td>
+                  <td className="col-center col-nowrap"><EditableCell value={record.dc} version={fieldVersion(record, 'dc')} aiFilling={fieldAiFilling('dc', record.dc)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'dc', value, ver)} /></td>
+                  <td className="col-center col-num"><EditableCell value={record.points} version={fieldVersion(record, 'points')} aiFilling={fieldAiFilling('points', record.points)} onConflictResolved={() => { if (run) void refreshRun(run.id); }} onSave={(value, ver) => updateRecordField(record.id, 'points', value, ver)} /></td>
                 </tr>
                 );
               })}
@@ -2324,7 +2639,16 @@ export default function ScanPage() {
           {isRestoring ? (
             <div className="viewer-message"><span className="loader-ring" /><strong>正在檢查後端並恢復掃描任務</strong></div>
           ) : !run ? (
-            <button className="pdf-dropzone" type="button" onClick={() => inputRef.current?.click()}><span className="dropzone-symbol">＋</span><strong>拖曳 PDF 到這裡</strong><small>或從本機選擇工程圖紙</small></button>
+            <button className="pdf-dropzone" type="button" onClick={() => inputRef.current?.click()}>
+              <span className="dropzone-symbol">＋</span>
+              <strong>拖曳 PDF 到這裡</strong>
+              <small>或從本機選擇工程圖紙</small>
+              <small className="dropzone-mode-hint">
+                {identity.is_guest
+                  ? '訪客模式僅於本次工作階段暫時處理'
+                  : '上傳相同圖紙將自動載入最新校驗結果'}
+              </small>
+            </button>
           ) : run.status === 'queued' && queueSummary ? (
             <div className="viewer-message viewer-queue-message">
               <span className="loader-ring" />
@@ -2340,7 +2664,7 @@ export default function ScanPage() {
                   <div className={`drawing-stage ${isDrawingZoomed ? 'is-zoomed' : ''}`}>
                     <InteractiveDrawing
                       key={`page-${run.id}-${currentPage}`}
-                      imageUrl={apiUrl(`/api/runs/${run.id}/pages/${currentPage}`)}
+                      imageUrl={resource(`/api/runs/${run.id}/pages/${currentPage}`)}
                       alt={`PDF 第 ${currentPage} 頁`}
                       coordinateWidth={pageCoordWidth}
                       coordinateHeight={pageCoordHeight}
@@ -2415,6 +2739,22 @@ export default function ScanPage() {
           title={`No. ${rowContextEntry.rowNumber} · FAI ${rowContextEntry.record.fai ?? '—'}`}
           items={rowContextMenuItems}
           onClose={closeRowContextMenu}
+        />
+      )}
+      {changeLogOpen && run && identity.is_admin && (
+        <ChangeLogDrawer
+          runId={run.id}
+          documentId={run.document_id ?? null}
+          pdfName={run.pdf_name}
+          onClose={() => setChangeLogOpen(false)}
+          onRestored={async () => {
+            mutationSeqRef.current += 1;
+            await refreshRun(run.id);
+          }}
+          onDocumentDeleted={() => {
+            setChangeLogOpen(false);
+            onOpenRun(null);
+          }}
         />
       )}
     </main>

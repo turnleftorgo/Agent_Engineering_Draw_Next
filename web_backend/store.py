@@ -5,17 +5,34 @@ import json
 import sqlite3
 import time
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .model_settings import CONCURRENCY
+from .postgres import (
+    ADVISORY_NAMESPACE,
+    NOTIFY_CHANNEL,
+    QUEUE_CLAIM_LOCK_ID,
+    DocumentEventHub,
+    PostgresConnection,
+    PostgresRow,
+    create_pool,
+    jsonb_param,
+)
 from .queue_estimator import estimate_queue_wait
+
+Connection = sqlite3.Connection | PostgresConnection
+Row = sqlite3.Row | PostgresRow
 
 
 INSPECTION_SAMPLE_SIZE = 10
 MAX_CROP_HISTORY = 3
 TERMINAL_EXTRACTION_STATUSES = {"completed", "needs_review", "failed"}
+VALID_VERIFICATION_STATUSES = {"unverified", "partial", "verified"}
 
 
 class CropHistoryError(ValueError):
@@ -27,8 +44,65 @@ class CropHistoryError(ValueError):
         self.detail = detail
 
 
+class VersionConflictError(ValueError):
+    """Optimistic concurrency conflict error carrying the current DB state."""
+
+    def __init__(
+        self,
+        *,
+        field: str,
+        current_value: Any,
+        current_version: int,
+        data_version: int,
+        detail: str = "此欄位已被其他使用者更新",
+    ) -> None:
+        super().__init__(detail)
+        self.field = field
+        self.current_value = current_value
+        self.current_version = int(current_version)
+        self.data_version = int(data_version)
+        self.detail = detail
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": "version_conflict",
+            "detail": self.detail,
+            "field": self.field,
+            "current_value": self.current_value,
+            "current_version": self.current_version,
+            "data_version": self.data_version,
+        }
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _utc_now_dt() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso_ts(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc).isoformat()
+        return value.astimezone(timezone.utc).isoformat()
+    return str(value)
+
+
+def _decode_json(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return default
+    return default
 
 
 def _is_manual_crop(original_path: str) -> bool:
@@ -37,18 +111,114 @@ def _is_manual_crop(original_path: str) -> bool:
 
 
 class ScanStore:
-    """SQLite persistence with nullable columns reserved for future extraction."""
+    """Dual-driver persistence: PostgreSQL central shared DB or isolated SQLite."""
 
-    def __init__(self, database_path: Path, backend_instance_id: str | None = None) -> None:
+    def __init__(
+        self,
+        database_path: Path,
+        backend_instance_id: str | None = None,
+        *,
+        database_url: str | None = None,
+        event_hub: DocumentEventHub | None = None,
+    ) -> None:
         self.database_path = database_path
         self.backend_instance_id = backend_instance_id or uuid.uuid4().hex
-        database_path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize()
+        self.event_hub = event_hub
+        self._transaction: ContextVar[Connection | None] = ContextVar("scan_transaction", default=None)
+        self._pending_notifies: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+            "scan_pending_notifies", default=None
+        )
+        self._pool = create_pool(database_url) if database_url else None
+        self.is_postgres = self._pool is not None
+        if not self.is_postgres:
+            database_path.parent.mkdir(parents=True, exist_ok=True)
+            self._initialize()
 
-    def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        return connection
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.close()
+
+    def _json_param(self, value: Any) -> Any:
+        if value is None:
+            return None
+        return jsonb_param(value) if self.is_postgres else json.dumps(value, ensure_ascii=False)
+
+    def _ts_param(self, value: datetime | str | None) -> Any:
+        if value is None:
+            return None
+        if self.is_postgres:
+            if isinstance(value, datetime):
+                return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            return datetime.fromisoformat(str(value))
+        return _iso_ts(value)
+
+    def _bool_param(self, value: bool) -> Any:
+        return bool(value) if self.is_postgres else int(bool(value))
+
+    @contextmanager
+    def connect(self) -> Iterator[Connection]:
+        active = self._transaction.get()
+        if active is not None:
+            yield active
+        elif self._pool is not None:
+            with self._pool.connection() as connection:
+                yield PostgresConnection(connection)
+        else:
+            connection = sqlite3.connect(self.database_path, timeout=30)
+            connection.row_factory = sqlite3.Row
+            try:
+                with connection:
+                    yield connection
+            finally:
+                connection.close()
+
+    @contextmanager
+    def transaction(
+        self,
+        *,
+        run_id: str | None = None,
+        record_id: str | None = None,
+        advisory_key: int | None = None,
+        snapshot: bool = False,
+    ) -> Iterator[Connection]:
+        """Composable transaction with consistent PostgreSQL lock ordering."""
+        outer = self._transaction.get() is None
+        pending: list[dict[str, Any]] | None = [] if outer else None
+        notify_token = self._pending_notifies.set(pending) if outer else None
+        committed = False
+        try:
+            with self.connect() as db:
+                if outer:
+                    if self.is_postgres:
+                        if snapshot:
+                            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    else:
+                        db.execute("BEGIN" if snapshot else "BEGIN IMMEDIATE")
+                if self.is_postgres:
+                    if advisory_key is not None:
+                        db.execute(
+                            "SELECT pg_advisory_xact_lock(?, ?)",
+                            (ADVISORY_NAMESPACE, int(advisory_key)),
+                        )
+                    if run_id is not None:
+                        db.execute("SELECT id FROM runs WHERE id = ? FOR UPDATE", (run_id,))
+                    elif record_id is not None:
+                        db.execute(
+                            "SELECT id FROM runs WHERE id = (SELECT run_id FROM records WHERE id = ?) FOR UPDATE",
+                            (record_id,),
+                        )
+                tx_token = self._transaction.set(db)
+                try:
+                    yield db
+                finally:
+                    self._transaction.reset(tx_token)
+            committed = True
+        finally:
+            if outer and notify_token is not None:
+                self._pending_notifies.reset(notify_token)
+            if committed and outer and pending and self.event_hub is not None and not self.is_postgres:
+                for payload in pending:
+                    self.event_hub.publish_local(payload)
 
     @staticmethod
     def _match_module(marker: Any, modules: list[dict[str, Any]]) -> int | None:
@@ -190,6 +360,70 @@ class ScanStore:
                     PRIMARY KEY(run_id, page_index),
                     FOREIGN KEY(run_id) REFERENCES runs(id)
                 );
+                CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY,
+                    display_name TEXT,
+                    email TEXT,
+                    groups TEXT NOT NULL DEFAULT '[]',
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS auth_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    context_id TEXT NOT NULL,
+                    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                    display_name TEXT,
+                    email TEXT,
+                    groups TEXT NOT NULL DEFAULT '[]',
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    theme TEXT,
+                    auth_source TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS documents (
+                    id TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL UNIQUE,
+                    file_size INTEGER NOT NULL,
+                    storage_path TEXT NOT NULL,
+                    original_filename TEXT NOT NULL,
+                    current_run_id TEXT,
+                    data_version INTEGER NOT NULL DEFAULT 1,
+                    verification_status TEXT NOT NULL DEFAULT 'unverified',
+                    verified_by TEXT,
+                    verified_at TEXT,
+                    verified_data_version INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS user_documents (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    uploaded_filename TEXT NOT NULL,
+                    upload_count INTEGER NOT NULL DEFAULT 1,
+                    first_uploaded_at TEXT NOT NULL,
+                    last_uploaded_at TEXT NOT NULL,
+                    hidden_at TEXT,
+                    UNIQUE(username, document_id)
+                );
+                CREATE TABLE IF NOT EXISTS change_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id TEXT,
+                    run_id TEXT NOT NULL,
+                    record_id TEXT,
+                    fai TEXT,
+                    actor_username TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    field_name TEXT,
+                    before_value TEXT,
+                    after_value TEXT,
+                    snapshot TEXT,
+                    data_version INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS active_refinements (
                     run_id TEXT NOT NULL,
                     page_index INTEGER NOT NULL,
@@ -219,6 +453,10 @@ class ScanStore:
                 ("recovery_status", "TEXT"),
                 ("user_edited_fields", "TEXT NOT NULL DEFAULT '[]'"),
                 ("active_crop_index", "INTEGER NOT NULL DEFAULT 0"),
+                ("row_version", "INTEGER NOT NULL DEFAULT 1"),
+                ("field_versions", "TEXT NOT NULL DEFAULT '{}'"),
+                ("last_modified_by", "TEXT"),
+                ("last_modified_at", "TEXT"),
             ):
                 if column not in record_columns:
                     db.execute(f"ALTER TABLE records ADD COLUMN {column} {declaration}")
@@ -272,6 +510,13 @@ class ScanStore:
                 ("prescan_status", "TEXT NOT NULL DEFAULT 'pending'"),
                 ("attempt_id", "INTEGER NOT NULL DEFAULT 0"),
                 ("plan_ready", "INTEGER NOT NULL DEFAULT 0"),
+                ("document_id", "TEXT"),
+                ("data_version", "INTEGER NOT NULL DEFAULT 1"),
+                ("metadata_versions", "TEXT NOT NULL DEFAULT '{}'"),
+                ("verification_status", "TEXT NOT NULL DEFAULT 'unverified'"),
+                ("verified_by", "TEXT"),
+                ("verified_at", "TEXT"),
+                ("guest_session_id", "TEXT"),
             ):
                 if column not in run_columns:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {column} {declaration}")
@@ -286,9 +531,11 @@ class ScanStore:
                 )
             db.execute("CREATE INDEX IF NOT EXISTS idx_runs_queue_fifo ON runs(status, created_at, id)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_runs_pdf_sha256 ON runs(pdf_sha256)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_runs_document_id ON runs(document_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_change_logs_run ON change_logs(run_id, id DESC)")
 
     @staticmethod
-    def _backfill_crop_history(db: sqlite3.Connection) -> None:
+    def _backfill_crop_history(db: Connection) -> None:
         """Populate active 3-slot history indices for legacy manually-edited records."""
         legacy_records = db.execute(
             """SELECT id, model_bbox, model_crop_path, user_bbox, user_crop_path,
@@ -336,8 +583,7 @@ class ScanStore:
 
     def recover_interrupted_runs(self) -> None:
         """Fail non-resumable in-flight work after the scheduler lock is acquired."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction() as db:
             now = utc_now()
             db.execute(
                 """UPDATE run_attempts SET finished_at = ?, result = 'interrupted'
@@ -364,13 +610,12 @@ class ScanStore:
                 "DELETE FROM active_refinements WHERE run_id IN (SELECT id FROM runs WHERE status = 'interrupted')"
             )
 
-    def rebase_run_paths(self, data_dir: Path) -> None:
+    def rebase_run_paths(self, data_dir: Path, *, runs_subdir: str = "runs") -> None:
         """Translate saved run paths when the same data directory is mounted elsewhere."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction() as db:
             for run in db.execute("SELECT id, run_dir FROM runs").fetchall():
                 old = Path(run['run_dir'])
-                new = (data_dir / 'runs' / run['id']).resolve()
+                new = (data_dir / runs_subdir / run['id']).resolve()
                 if old == new or not (new / 'source.pdf').is_file():
                     continue
 
@@ -402,14 +647,28 @@ class ScanStore:
                     db.execute("UPDATE page_progress SET overview_path=?,stage2_modules=? WHERE run_id=? AND page_index=?",
                                (translate(page['overview_path']), encoded, run['id'], page['page_index']))
 
-    def create_run(self, run_id: str, pdf_name: str, pdf_path: Path, run_dir: Path, pdf_sha256: str | None = None) -> None:
+    def create_run(
+        self,
+        run_id: str,
+        pdf_name: str,
+        pdf_path: Path,
+        run_dir: Path,
+        pdf_sha256: str | None = None,
+        *,
+        document_id: str | None = None,
+        guest_session_id: str | None = None,
+    ) -> None:
         now = utc_now()
-        with self.connect() as db:
+        with self.transaction() as db:
             db.execute(
                 """INSERT INTO runs
-                (id, pdf_name, pdf_path, run_dir, status, backend_instance_id, created_at, updated_at, pdf_sha256)
-                VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
-                (run_id, pdf_name, str(pdf_path), str(run_dir), self.backend_instance_id, now, now, pdf_sha256),
+                (id, document_id, pdf_name, pdf_path, run_dir, status, backend_instance_id,
+                 created_at, updated_at, pdf_sha256, guest_session_id)
+                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)""",
+                (
+                    run_id, document_id, pdf_name, str(pdf_path), str(run_dir),
+                    self.backend_instance_id, now, now, pdf_sha256, guest_session_id,
+                ),
             )
 
     def latest_matching_pdf(self, digest: str) -> dict[str, Any] | None:
@@ -434,8 +693,7 @@ class ScanStore:
                         saved = hashlib.file_digest(source, "sha256").hexdigest()
                 except OSError:
                     continue
-                with self.connect() as db:
-                    db.execute("BEGIN IMMEDIATE")
+                with self.transaction(run_id=run_id) as db:
                     db.execute(
                         "UPDATE runs SET pdf_sha256 = ? WHERE id = ? AND (pdf_sha256 IS NULL OR pdf_sha256 = '')",
                         (saved, run_id),
@@ -445,8 +703,7 @@ class ScanStore:
         return None
 
     def resume_run(self, run_id: str) -> bool:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             row = db.execute("SELECT status FROM runs WHERE id = ? AND delete_when_done = 0", (run_id,)).fetchone()
             if not row or row['status'] not in {'cancelled', 'interrupted', 'partial_failed', 'failed'}:
                 return False
@@ -489,8 +746,7 @@ class ScanStore:
         self, run_id: str, candidates: list[tuple[int, str]], *, attempt_id: int | None = None,
     ) -> None:
         """Install the full plan before any resume skips or extraction submissions."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             query = "SELECT total_pages FROM runs WHERE id = ? AND status = 'processing'"
             params: list[Any] = [run_id]
             if attempt_id is not None:
@@ -519,7 +775,12 @@ class ScanStore:
                 ((run_id, page, key, 'completed' if (page, key) in completed else 'pending')
                  for page, key in planned_items),
             )
-            db.execute("INSERT OR REPLACE INTO inspection_timing(run_id) VALUES (?)", (run_id,))
+            db.execute(
+                """INSERT INTO inspection_timing(run_id) VALUES (?)
+                   ON CONFLICT(run_id) DO UPDATE SET completed_in_attempt = 0,
+                       sample_tick = NULL, seconds_per_point = NULL""",
+                (run_id,),
+            )
             db.execute(
                 """UPDATE runs SET plan_ready = 1, estimated_points = ?,
                           estimated_pages = total_pages, prescan_status = 'ready'
@@ -543,8 +804,7 @@ class ScanStore:
     ) -> None:
         """Persist prescan estimate without overwriting a finalized scan plan."""
         status = "ready" if estimated_points is not None else "failed"
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             db.execute(
                 """UPDATE runs
                    SET estimated_points = ?, estimated_pages = ?, prescan_status = ?, updated_at = ?
@@ -554,7 +814,7 @@ class ScanStore:
             )
 
     @staticmethod
-    def _start_inspection_point(db: sqlite3.Connection, run_id: str, page_index: int, key: str) -> None:
+    def _start_inspection_point(db: Connection, run_id: str, page_index: int, key: str) -> None:
         # An existing crop on resume goes directly to extraction, without a refinement event.
         db.execute(
             """UPDATE inspection_points SET started_tick = ?, state = 'pending'
@@ -564,7 +824,7 @@ class ScanStore:
         )
 
     @staticmethod
-    def _finish_inspection_point(db: sqlite3.Connection, record: sqlite3.Row) -> None:
+    def _finish_inspection_point(db: Connection, record: Row) -> None:
         identity = (record["run_id"], record["page_index"], record["candidate_key"])
         timing = db.execute(
             """SELECT p.started_tick, t.completed_in_attempt, t.sample_tick
@@ -611,14 +871,17 @@ class ScanStore:
             )
 
     @staticmethod
-    def _inspection_progress(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    def _inspection_progress(db: Connection, run_id: str) -> dict[str, Any] | None:
         row = db.execute(
             """SELECT r.status, t.completed_in_attempt, t.seconds_per_point,
-                      COUNT(p.candidate_key) AS total, COALESCE(SUM(p.state = 'completed'), 0) AS completed,
-                      COALESCE(SUM(p.state = 'failed'), 0) AS failed
+                      COUNT(p.candidate_key) AS total,
+                      COUNT(CASE WHEN p.state = 'completed' THEN 1 END) AS completed,
+                      COUNT(CASE WHEN p.state = 'failed' THEN 1 END) AS failed
                FROM inspection_timing t JOIN runs r ON r.id = t.run_id
                LEFT JOIN inspection_points p ON p.run_id = t.run_id
-               WHERE t.run_id = ? GROUP BY t.run_id""", (run_id,),
+               WHERE t.run_id = ?
+               GROUP BY t.run_id, r.status, t.completed_in_attempt, t.seconds_per_point""",
+            (run_id,),
         ).fetchone()
         if not row:
             return None
@@ -647,7 +910,7 @@ class ScanStore:
                            UNION
                            SELECT id FROM runs
                            WHERE status IN ('rendering', 'processing', 'extracting', 'cancelling')
-                       )"""
+                       ) AS active_runs"""
                 ).fetchone()[0]
             )
 
@@ -684,8 +947,7 @@ class ScanStore:
     def claim_next_queued_attempt(self, max_concurrent_runs: int | None = None) -> tuple[str, int] | None:
         """Atomically claim the oldest queued PDF and register a new attempt slot."""
         capacity = max(1, int(max_concurrent_runs if max_concurrent_runs is not None else CONCURRENCY.max_concurrent_runs))
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(advisory_key=QUEUE_CLAIM_LOCK_ID) as db:
             active_load = int(
                 db.execute("SELECT COUNT(*) FROM run_attempts WHERE finished_at IS NULL").fetchone()[0]
             )
@@ -728,8 +990,7 @@ class ScanStore:
     def record_preprocess_time(
         self, run_id: str, attempt_id: int | None, seconds: float, page_count: int,
     ) -> None:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             if attempt_id is not None:
                 db.execute(
                     """UPDATE run_attempts
@@ -748,8 +1009,7 @@ class ScanStore:
     def record_metadata_time(
         self, run_id: str, seconds: float, *, attempt_id: int | None = None,
     ) -> None:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             if attempt_id is not None:
                 db.execute(
                     """UPDATE run_attempts
@@ -768,7 +1028,7 @@ class ScanStore:
                 )
 
     @staticmethod
-    def _pending_auto_extraction_count(db: sqlite3.Connection, run_id: str) -> int:
+    def _pending_auto_extraction_count(db: Connection, run_id: str) -> int:
         rows = db.execute(
             """SELECT model_crop_path, user_crop_path
                FROM records
@@ -794,8 +1054,7 @@ class ScanStore:
         interrupted: bool = False,
     ) -> str | None:
         """Atomically write terminal run state and close the attempt slot."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             run = db.execute(
                 "SELECT status, error FROM runs WHERE id = ? AND attempt_id = ?",
                 (run_id, attempt_id),
@@ -846,20 +1105,23 @@ class ScanStore:
                            seconds_per_point,
                            (SELECT seconds_per_point FROM inspection_timing WHERE run_id = ?)
                        ),
-                       completed_points = MAX(
-                           completed_points,
-                           COALESCE((SELECT completed_in_attempt FROM inspection_timing WHERE run_id = ?), 0)
-                       )
+                       completed_points = CASE
+                           WHEN completed_points > COALESCE((SELECT completed_in_attempt FROM inspection_timing WHERE run_id = ?), 0)
+                           THEN completed_points
+                           ELSE COALESCE((SELECT completed_in_attempt FROM inspection_timing WHERE run_id = ?), 0)
+                       END
                    WHERE run_id = ? AND attempt_id = ? AND finished_at IS NULL""",
-                (now, final_status, run_id, run_id, run_id, attempt_id),
+                (now, final_status, run_id, run_id, run_id, run_id, attempt_id),
             )
+            doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=False)
+            self._emit_change(db, run_id, doc_id, data_version, "run_status_changed")
             return final_status
 
     def extraction_counts(self, run_id: str) -> tuple[int, int]:
         with self.connect() as db:
             row = db.execute(
-                """SELECT COALESCE(SUM(extraction_status IN ('queued','processing')), 0),
-                          COALESCE(SUM(extraction_status = 'failed'), 0)
+                """SELECT COUNT(CASE WHEN extraction_status IN ('queued','processing') THEN 1 END),
+                          COUNT(CASE WHEN extraction_status = 'failed' THEN 1 END)
                    FROM records WHERE run_id = ?""",
                 (run_id,),
             ).fetchone()
@@ -886,8 +1148,7 @@ class ScanStore:
         if attempt_id is not None:
             where += " AND attempt_id = ?"
             params.append(attempt_id)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             cursor = db.execute(f"UPDATE runs SET {assignments} WHERE {where}", params)
             if cursor.rowcount and "total_pages" in values:
                 if attempt_id is not None:
@@ -914,8 +1175,7 @@ class ScanStore:
 
     def request_cancellation(self, run_id: str, *, has_background_stage1: bool = False) -> str | None:
         """Atomically claim cancellation and prevent queued/in-flight extraction writes."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             row = db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
             if not row:
                 return None
@@ -959,8 +1219,7 @@ class ScanStore:
             return row["status"] in {"cancelling", "cancelled"} or bool(row["delete_when_done"])
 
     def finish_cancellation(self, run_id: str, *, attempt_id: int | None = None) -> None:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             if attempt_id is not None:
                 db.execute(
                     "UPDATE runs SET status = 'cancelled', updated_at = ? WHERE id = ? AND attempt_id = ? AND status = 'cancelling'",
@@ -976,29 +1235,29 @@ class ScanStore:
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
             row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
-        return dict(row) if row else None
+        return self._serialize_run(dict(row)) if row else None
 
     def get_run_snapshot(
         self, run_id: str, *, max_concurrent_runs: int | None = None,
     ) -> dict[str, Any] | None:
-        """Read the table, progress, and queue wait at the same committed SQLite version."""
+        """Read the table, progress, and queue wait at the same committed DB snapshot."""
         capacity = max(1, int(max_concurrent_runs if max_concurrent_runs is not None else CONCURRENCY.max_concurrent_runs))
-        with self.connect() as db:
-            db.execute("BEGIN")
+        with self.transaction(snapshot=True) as db:
             row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             if row is None:
                 return None
             progress = self._get_progress(db, run_id)
             progress["pending_auto_extractions"] = self._pending_auto_extraction_count(db, run_id)
+            serialized = self._serialize_run(dict(row))
             return {
-                **dict(row),
+                **serialized,
                 "records": self._list_records(db, run_id),
                 "progress": progress,
                 "queue_wait": estimate_queue_wait(db, run_id, capacity) if row["status"] == "queued" else None,
             }
 
     @staticmethod
-    def _delete_run_rows(db: sqlite3.Connection, run_id: str) -> str | None:
+    def _delete_run_rows(db: Connection, run_id: str) -> str | None:
         row = db.execute("SELECT run_dir FROM runs WHERE id = ?", (run_id,)).fetchone()
         if not row:
             return None
@@ -1008,7 +1267,7 @@ class ScanStore:
             (run_id,),
         )
         for table in (
-            "records", "active_refinements", "page_progress",
+            "change_logs", "records", "active_refinements", "page_progress",
             "inspection_points", "inspection_timing", "deleted_candidates", "run_attempts",
         ):
             db.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
@@ -1017,8 +1276,7 @@ class ScanStore:
 
     def request_run_deletion(self, run_id: str, *, defer: bool = False) -> tuple[str | None, bool]:
         """Delete a terminal run or defer cleanup until active work exits."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             row = db.execute(
                 "SELECT run_dir, status FROM runs WHERE id = ?", (run_id,)
             ).fetchone()
@@ -1041,8 +1299,7 @@ class ScanStore:
             return self._delete_run_rows(db, run_id), False
 
     def finalize_requested_deletion(self, run_id: str) -> str | None:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             row = db.execute(
                 """SELECT delete_when_done FROM runs
                    WHERE id = ?
@@ -1063,8 +1320,7 @@ class ScanStore:
         candidate_key = str(event["candidate_key"])
         record_id = f"{run_id}-p{page_index}-{candidate_key}"
         now = utc_now()
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             metadata = db.execute(
                 "SELECT project, revision, author, drawing_date, status FROM runs WHERE id = ?",
                 (run_id,),
@@ -1138,8 +1394,7 @@ class ScanStore:
     def update_refinement(self, run_id: str, event: dict[str, Any]) -> None:
         page_index = int(event["page_index"])
         candidate_key = str(event["candidate_key"])
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             if event["type"] == "refinement_finished":
                 db.execute(
                     "DELETE FROM active_refinements WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
@@ -1175,8 +1430,7 @@ class ScanStore:
             )
 
     def save_stage1_progress(self, run_id: str, event: dict[str, Any]) -> None:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             run = db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
             if not run or run[0] in {'cancelling', 'cancelled', 'interrupted'}:
                 return
@@ -1218,7 +1472,7 @@ class ScanStore:
     ) -> None:
         if not page_sizes:
             return
-        with self.connect() as db:
+        with self.transaction(run_id=run_id) as db:
             db.executemany(
                 """INSERT INTO page_progress(run_id, page_index, page_width, page_height)
                    VALUES (?, ?, ?, ?)
@@ -1231,8 +1485,7 @@ class ScanStore:
     def save_stage2_progress(self, run_id: str, event: dict[str, Any]) -> None:
         page_index = int(event["page_index"])
         module_index = str(int(event["module_index"]))
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             row = db.execute(
                 "SELECT stage2_modules FROM page_progress WHERE run_id = ? AND page_index = ?",
                 (run_id, page_index),
@@ -1298,7 +1551,7 @@ class ScanStore:
         with self.connect() as db:
             return self._get_progress(db, run_id)
 
-    def _get_progress(self, db: sqlite3.Connection, run_id: str) -> dict[str, Any]:
+    def _get_progress(self, db: Connection, run_id: str) -> dict[str, Any]:
         run_row = db.execute(
             "SELECT status, total_pages, current_page FROM runs WHERE id = ?",
             (run_id,),
@@ -1360,9 +1613,9 @@ class ScanStore:
             for pt_row in db.execute(
                 """SELECT page_index,
                           COUNT(*) AS total,
-                          COALESCE(SUM(state = 'completed'), 0) AS completed,
-                          COALESCE(SUM(state = 'failed'), 0) AS failed,
-                          COALESCE(SUM(state = 'pending'), 0) AS pending
+                          COUNT(CASE WHEN state = 'completed' THEN 1 END) AS completed,
+                          COUNT(CASE WHEN state = 'failed' THEN 1 END) AS failed,
+                          COUNT(CASE WHEN state = 'pending' THEN 1 END) AS pending
                    FROM inspection_points
                    WHERE run_id = ?
                    GROUP BY page_index""",
@@ -1464,7 +1717,7 @@ class ScanStore:
         with self.connect() as db:
             return self._list_records(db, run_id)
 
-    def _list_records(self, db: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+    def _list_records(self, db: Connection, run_id: str) -> list[dict[str, Any]]:
         rows = db.execute(
             "SELECT * FROM records WHERE run_id = ?", (run_id,)
         ).fetchall()
@@ -1509,19 +1762,53 @@ class ScanStore:
             )
         return self._serialize_record(dict(row), history_count=count)
 
-    def delete_record(self, run_id: str, record_id: str) -> dict[str, Any] | None:
-        """Atomically delete one inspection row and tombstone its candidate key."""
+    def delete_record(
+        self,
+        run_id: str,
+        record_id: str,
+        *,
+        expected_row_version: int | None = None,
+        actor_username: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically delete one inspection row, snapshot for recovery, and tombstone key."""
         now = utc_now()
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             row = db.execute(
-                "SELECT id, page_index, candidate_key, fai FROM records WHERE run_id = ? AND id = ?",
+                "SELECT * FROM records WHERE run_id = ? AND id = ?",
                 (run_id, record_id),
             ).fetchone()
             if not row:
                 return None
+            current_row_version = int(row["row_version"] or 1)
+            if expected_row_version is not None and current_row_version != int(expected_row_version):
+                run_row = db.execute("SELECT data_version FROM runs WHERE id = ?", (run_id,)).fetchone()
+                raise VersionConflictError(
+                    field="row",
+                    current_value=row["fai"],
+                    current_version=current_row_version,
+                    data_version=int(run_row["data_version"] or 1) if run_row else 1,
+                )
             page_index = int(row["page_index"])
             candidate_key = str(row["candidate_key"])
+            revs = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM crop_revisions WHERE record_id = ? ORDER BY id ASC",
+                    (record_id,),
+                ).fetchall()
+            ]
+            pt_row = db.execute(
+                "SELECT * FROM inspection_points WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
+                (run_id, page_index, candidate_key),
+            ).fetchone()
+            raw_record = dict(row)
+            if isinstance(raw_record.get("field_versions"), str):
+                raw_record["field_versions"] = _decode_json(raw_record["field_versions"], {})
+            snapshot_payload = {
+                "record": raw_record,
+                "crop_revisions": revs,
+                "inspection_point": dict(pt_row) if pt_row else None,
+            }
             db.execute("DELETE FROM crop_revisions WHERE record_id = ?", (record_id,))
             db.execute("DELETE FROM records WHERE run_id = ? AND id = ?", (run_id, record_id))
             db.execute(
@@ -1540,20 +1827,46 @@ class ScanStore:
                     (run_id, run_id),
                 )
             db.execute(
-                """INSERT OR REPLACE INTO deleted_candidates(run_id, page_index, candidate_key, deleted_at)
-                   VALUES (?, ?, ?, ?)""",
+                """INSERT INTO deleted_candidates(run_id, page_index, candidate_key, deleted_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(run_id, page_index, candidate_key)
+                   DO UPDATE SET deleted_at = excluded.deleted_at""",
                 (run_id, page_index, candidate_key, now),
             )
-            return dict(row)
+            doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+            if actor_username:
+                self._log_change(
+                    db,
+                    document_id=doc_id,
+                    run_id=run_id,
+                    record_id=record_id,
+                    fai=row["fai"],
+                    actor_username=actor_username,
+                    action="record_delete",
+                    field_name=None,
+                    before_value=row["fai"] or candidate_key,
+                    after_value=None,
+                    snapshot=snapshot_payload,
+                    data_version=data_version,
+                )
+            self._emit_change(db, run_id, doc_id, data_version, "record_deleted")
+            return {
+                "id": row["id"],
+                "page_index": page_index,
+                "candidate_key": candidate_key,
+                "fai": row["fai"],
+                "data_version": data_version,
+            }
 
-    def create_manual_record(self, run_id: str, event: dict[str, Any]) -> str:
+    def create_manual_record(
+        self, run_id: str, event: dict[str, Any], *, actor_username: str | None = None
+    ) -> str:
         """Persist a user-selected region even when the FAI is still unknown."""
         candidate_key = str(event["candidate_key"])
         page_index = int(event["page_index"])
         record_id = f"{run_id}-p{page_index}-{candidate_key}"
         now = utc_now()
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             run = db.execute(
                 "SELECT project, revision, author, drawing_date FROM runs WHERE id = ?",
                 (run_id,),
@@ -1565,17 +1878,17 @@ class ScanStore:
             sequence = db.execute(
                 "SELECT COALESCE(MAX(sequence), 0) + 1 FROM records WHERE run_id = ?", (run_id,)
             ).fetchone()[0]
-            db.execute(
+            cursor = db.execute(
                 """INSERT INTO records (
                     id, run_id, candidate_key, sequence,
                     project, revision, author, drawing_date, module, module_index,
                     page_index, fai, spc, description, nominal, usl, lsl,
                     hundred_percent, dc, points, page_width, page_height,
                     model_bbox, model_crop_path, marker_bbox, source_page_path,
-                    created_at, updated_at
+                    last_modified_by, last_modified_at, created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(run_id, page_index, candidate_key) DO NOTHING""",
                 (
@@ -1589,12 +1902,38 @@ class ScanStore:
                     int(event["page_height"]), json.dumps(event["bbox"]),
                     str(event["crop_path"]),
                     json.dumps(event.get("marker_bbox")) if event.get("marker_bbox") else None,
-                    str(event["source_page_path"]), now, now,
+                    str(event["source_page_path"]), actor_username, now if actor_username else None, now, now,
                 ),
             )
+            if cursor.rowcount:
+                doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+                if actor_username:
+                    self._log_change(
+                        db,
+                        document_id=doc_id,
+                        run_id=run_id,
+                        record_id=record_id,
+                        fai=event.get("fai"),
+                        actor_username=actor_username,
+                        action="manual_create",
+                        field_name=None,
+                        before_value=None,
+                        after_value=event.get("fai") or candidate_key,
+                        snapshot={"bbox": event["bbox"], "page_index": page_index},
+                        data_version=data_version,
+                    )
+                self._emit_change(db, run_id, doc_id, data_version, "record_created")
         return record_id
 
-    def update_record_fields(self, run_id: str, record_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    def update_record_fields(
+        self,
+        run_id: str,
+        record_id: str,
+        fields: dict[str, Any],
+        *,
+        expected_versions: dict[str, int] | None = None,
+        actor_username: str | None = None,
+    ) -> dict[str, Any] | None:
         allowed = {
             "project", "revision", "author", "drawing_date", "module", "fai",
             "spc", "description", "nominal", "usl", "lsl", "hundred_percent",
@@ -1603,40 +1942,147 @@ class ScanStore:
         values = {key: value for key, value in fields.items() if key in allowed}
         if not values:
             raise ValueError("没有可更新的检验字段")
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        now = utc_now()
+        with self.transaction(run_id=run_id) as db:
             row = db.execute(
-                "SELECT user_edited_fields FROM records WHERE run_id = ? AND id = ?",
+                "SELECT * FROM records WHERE run_id = ? AND id = ?",
                 (run_id, record_id),
             ).fetchone()
             if not row:
                 return None
-            edited = set(json.loads(row[0] or "[]"))
+            field_versions = dict(_decode_json(row["field_versions"], {}))
+            if expected_versions:
+                run_row = db.execute("SELECT data_version FROM runs WHERE id = ?", (run_id,)).fetchone()
+                cur_data_ver = int(run_row["data_version"] or 1) if run_row else 1
+                for key, expected in expected_versions.items():
+                    if key not in values:
+                        continue
+                    current_ver = int(field_versions.get(key, 0))
+                    if current_ver != int(expected):
+                        raise VersionConflictError(
+                            field=key,
+                            current_value=row[key],
+                            current_version=current_ver,
+                            data_version=cur_data_ver,
+                        )
+            edited = set(_decode_json(row["user_edited_fields"], []))
+            before_map = {key: row[key] for key in values}
+            for key in values:
+                field_versions[key] = int(field_versions.get(key, 0)) + 1
             edited.update(values)
-            values["user_edited_fields"] = json.dumps(sorted(edited))
-            values["updated_at"] = utc_now()
-            assignments = ", ".join(f"{key} = ?" for key in values)
+            next_row_version = int(row["row_version"] or 1) + 1
+            update_cols: dict[str, Any] = dict(values)
+            update_cols["user_edited_fields"] = json.dumps(sorted(edited))
+            update_cols["field_versions"] = self._json_param(field_versions)
+            update_cols["row_version"] = next_row_version
+            update_cols["updated_at"] = now
+            if actor_username:
+                update_cols["last_modified_by"] = actor_username
+                update_cols["last_modified_at"] = now
+            assignments = ", ".join(f"{key} = ?" for key in update_cols)
             db.execute(
                 f"UPDATE records SET {assignments} WHERE run_id = ? AND id = ?",
-                (*values.values(), run_id, record_id),
+                (*update_cols.values(), run_id, record_id),
             )
-        return self.get_record(run_id, record_id)
+            doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+            if actor_username:
+                for key, new_val in values.items():
+                    self._log_change(
+                        db,
+                        document_id=doc_id,
+                        run_id=run_id,
+                        record_id=record_id,
+                        fai=values.get("fai") if "fai" in values else row["fai"],
+                        actor_username=actor_username,
+                        action="field_update",
+                        field_name=key,
+                        before_value=None if before_map[key] is None else str(before_map[key]),
+                        after_value=None if new_val is None else str(new_val),
+                        snapshot=None,
+                        data_version=data_version,
+                    )
+            self._emit_change(db, run_id, doc_id, data_version, "record_updated")
+            updated = db.execute(
+                "SELECT * FROM records WHERE run_id = ? AND id = ?",
+                (run_id, record_id),
+            ).fetchone()
+            count = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM crop_revisions WHERE record_id = ? AND history_index IS NOT NULL",
+                    (record_id,),
+                ).fetchone()[0]
+            )
+            result = self._serialize_record(dict(updated), history_count=count)
+            result["data_version"] = data_version
+            return result
 
-    def update_run_metadata(self, run_id: str, field: str, value: str | None) -> None:
+    def update_run_metadata(
+        self,
+        run_id: str,
+        field: str,
+        value: str | None,
+        *,
+        expected_version: int | None = None,
+        actor_username: str | None = None,
+    ) -> dict[str, Any]:
         allowed = {"project", "revision", "author", "drawing_date"}
         if field not in allowed:
             raise ValueError("不允许修改该图纸资料字段")
         lock_field = f"{field}_user_set"
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        now = utc_now()
+        with self.transaction(run_id=run_id) as db:
+            run = db.execute(
+                "SELECT project, revision, author, drawing_date, metadata_versions, data_version "
+                "FROM runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if not run:
+                raise KeyError("扫描任务不存在")
+            versions = dict(_decode_json(run["metadata_versions"], {}))
+            current_ver = int(versions.get(field, 0))
+            if expected_version is not None and current_ver != int(expected_version):
+                raise VersionConflictError(
+                    field=field,
+                    current_value=run[field],
+                    current_version=current_ver,
+                    data_version=int(run["data_version"] or 1),
+                )
+            before_val = run[field]
+            next_ver = current_ver + 1
+            versions[field] = next_ver
             db.execute(
-                f"UPDATE runs SET {field} = ?, {lock_field} = 1 WHERE id = ?",
-                (value, run_id),
+                f"UPDATE runs SET {field} = ?, {lock_field} = 1, metadata_versions = ?, updated_at = ? WHERE id = ?",
+                (value, self._json_param(versions), now, run_id),
             )
             db.execute(
                 f"UPDATE records SET {field} = ?, updated_at = ? WHERE run_id = ?",
-                (value, utc_now(), run_id),
+                (value, now, run_id),
             )
+            doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+            if actor_username:
+                self._log_change(
+                    db,
+                    document_id=doc_id,
+                    run_id=run_id,
+                    record_id=None,
+                    fai=None,
+                    actor_username=actor_username,
+                    action="metadata_update",
+                    field_name=field,
+                    before_value=None if before_val is None else str(before_val),
+                    after_value=None if value is None else str(value),
+                    snapshot=None,
+                    data_version=data_version,
+                )
+            self._emit_change(db, run_id, doc_id, data_version, "metadata_updated")
+            return {
+                "status": "ok",
+                "field": field,
+                "value": value,
+                "field_version": next_ver,
+                "metadata_versions": versions,
+                "data_version": data_version,
+            }
 
     def pending_page1_metadata_fields(self, run_id: str) -> list[str]:
         with self.connect() as db:
@@ -1675,8 +2121,7 @@ class ScanStore:
             return []
         now = utc_now()
         filled: list[str] = []
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             run = db.execute(
                 """SELECT status, project, revision, author, drawing_date,
                           project_user_set, revision_user_set, author_user_set, drawing_date_user_set
@@ -1704,13 +2149,16 @@ class ScanStore:
                     (run_id,),
                 ).fetchall()
                 for rec in rows:
-                    edited = set(json.loads(rec["user_edited_fields"] or "[]"))
+                    edited = set(_decode_json(rec["user_edited_fields"], []))
                     if field in edited:
                         continue
                     db.execute(
                         f"UPDATE records SET {field} = ?, updated_at = ? WHERE id = ?",
                         (value, now, rec["id"]),
                     )
+            if filled:
+                doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=False)
+                self._emit_change(db, run_id, doc_id, data_version, "metadata_updated")
         return filled
 
     def consolidate_page1_metadata(
@@ -1734,7 +2182,7 @@ class ScanStore:
         def normalized(value: str) -> str:
             return " ".join(value.split()).casefold()
 
-        with self.connect() as db:
+        with self.transaction(run_id=run_id) as db:
             progress = db.execute(
                 "SELECT stage2_modules FROM page_progress WHERE run_id = ? AND page_index = 1",
                 (run_id,),
@@ -1827,16 +2275,30 @@ class ScanStore:
         bbox: list[int],
         crop_path: Path,
         crop_sha256: str | None = None,
+        *,
+        expected_row_version: int | None = None,
+        actor_username: str | None = None,
     ) -> int:
         now = utc_now()
         serialized = json.dumps(bbox)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(record_id=record_id) as db:
             record = db.execute(
                 "SELECT * FROM records WHERE id = ?", (record_id,)
             ).fetchone()
             if not record:
                 raise CropHistoryError(404, "检验记录不存在")
+            run_id = str(record["run_id"])
+            current_row_version = int(record["row_version"] or 1)
+            if expected_row_version is not None and current_row_version != int(expected_row_version):
+                run_row = db.execute("SELECT data_version FROM runs WHERE id = ?", (run_id,)).fetchone()
+                raise VersionConflictError(
+                    field="crop",
+                    current_value=_decode_json(record["user_bbox"] or record["model_bbox"], None),
+                    current_version=current_row_version,
+                    data_version=int(run_row["data_version"] or 1) if run_row else 1,
+                )
+            prev_bbox = record["user_bbox"] or record["model_bbox"]
+            prev_crop_path = record["user_crop_path"] or record["model_crop_path"]
 
             window = db.execute(
                 """SELECT id, history_index FROM crop_revisions
@@ -1913,29 +2375,77 @@ class ScanStore:
                 else current_status
             )
             next_version = int(record["crop_version"] or 0) + 1
+            next_row_version = current_row_version + 1
             db.execute(
                 """UPDATE records
                    SET user_bbox = ?, user_crop_path = ?, active_crop_index = ?,
-                       crop_version = ?, extraction_status = ?, updated_at = ?
+                       crop_version = ?, row_version = ?, extraction_status = ?,
+                       last_modified_by = COALESCE(?, last_modified_by),
+                       last_modified_at = CASE WHEN ? IS NOT NULL THEN ? ELSE last_modified_at END,
+                       updated_at = ?
                    WHERE id = ?""",
-                (serialized, str(crop_path), next_index, next_version, next_status, now, record_id),
+                (
+                    serialized, str(crop_path), next_index,
+                    next_version, next_row_version, next_status,
+                    actor_username, actor_username, now,
+                    now, record_id,
+                ),
             )
+            doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+            if actor_username:
+                self._log_change(
+                    db,
+                    document_id=doc_id,
+                    run_id=run_id,
+                    record_id=record_id,
+                    fai=record["fai"],
+                    actor_username=actor_username,
+                    action="crop_update",
+                    field_name="crop",
+                    before_value=str(prev_bbox),
+                    after_value=serialized,
+                    snapshot={
+                        "before_bbox": _decode_json(prev_bbox, None),
+                        "before_crop_path": prev_crop_path,
+                        "before_user_bbox": _decode_json(record["user_bbox"], None),
+                        "before_user_crop_path": record["user_crop_path"],
+                        "after_bbox": bbox,
+                        "after_crop_path": str(crop_path),
+                    },
+                    data_version=data_version,
+                )
+            self._emit_change(db, run_id, doc_id, data_version, "crop_updated")
             return next_version
 
     def select_crop_revision(
-        self, run_id: str, record_id: str, target_index: int, run_dir: Path
+        self,
+        run_id: str,
+        record_id: str,
+        target_index: int,
+        run_dir: Path,
+        *,
+        expected_row_version: int | None = None,
+        actor_username: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Atomically switch a record to a revision in its active 3-slot history window."""
         now = utc_now()
         resolved_run_dir = run_dir.resolve()
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(run_id=run_id) as db:
             record = db.execute(
                 "SELECT * FROM records WHERE run_id = ? AND id = ?",
                 (run_id, record_id),
             ).fetchone()
             if not record:
                 raise CropHistoryError(404, "检验记录不存在")
+            current_row_version = int(record["row_version"] or 1)
+            if expected_row_version is not None and current_row_version != int(expected_row_version):
+                run_row = db.execute("SELECT data_version FROM runs WHERE id = ?", (run_id,)).fetchone()
+                raise VersionConflictError(
+                    field="crop",
+                    current_value=_decode_json(record["user_bbox"] or record["model_bbox"], None),
+                    current_version=current_row_version,
+                    data_version=int(run_row["data_version"] or 1) if run_row else 1,
+                )
 
             window = db.execute(
                 """SELECT * FROM crop_revisions
@@ -1995,11 +2505,16 @@ class ScanStore:
                     next_status = "cancelled"
                 next_error = None
 
+            prev_bbox = record["user_bbox"] or record["model_bbox"]
+            prev_crop_path = record["user_crop_path"] or record["model_crop_path"]
             db.execute(
                 """UPDATE records
                    SET user_bbox = ?, user_crop_path = ?, active_crop_index = ?,
-                       crop_version = crop_version + 1, crop_sha256 = ?,
-                       extraction_status = ?, extraction_error = ?, updated_at = ?
+                       crop_version = crop_version + 1, row_version = row_version + 1,
+                       crop_sha256 = ?, extraction_status = ?, extraction_error = ?,
+                       last_modified_by = COALESCE(?, last_modified_by),
+                       last_modified_at = CASE WHEN ? IS NOT NULL THEN ? ELSE last_modified_at END,
+                       updated_at = ?
                    WHERE id = ?""",
                 (
                     next_user_bbox,
@@ -2008,22 +2523,50 @@ class ScanStore:
                     target_sha256,
                     next_status,
                     next_error,
+                    actor_username,
+                    actor_username,
+                    now,
                     now,
                     record_id,
                 ),
             )
+            doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+            if actor_username:
+                self._log_change(
+                    db,
+                    document_id=doc_id,
+                    run_id=run_id,
+                    record_id=record_id,
+                    fai=record["fai"],
+                    actor_username=actor_username,
+                    action="crop_history_switch",
+                    field_name="crop",
+                    before_value=str(prev_bbox),
+                    after_value=str(target["bbox"]),
+                    snapshot={
+                        "before_bbox": _decode_json(prev_bbox, None),
+                        "before_crop_path": prev_crop_path,
+                        "before_user_bbox": _decode_json(record["user_bbox"], None),
+                        "before_user_crop_path": record["user_crop_path"],
+                        "after_bbox": _decode_json(target["bbox"], None),
+                        "after_crop_path": str(target_path),
+                    },
+                    data_version=data_version,
+                )
+            self._emit_change(db, run_id, doc_id, data_version, "crop_updated")
             updated = db.execute(
                 "SELECT * FROM records WHERE id = ?", (record_id,)
             ).fetchone()
-            return self._serialize_record(dict(updated), history_count=len(window)), interrupted_active
+            serialized_rec = self._serialize_record(dict(updated), history_count=len(window))
+            serialized_rec["data_version"] = data_version
+            return serialized_rec, interrupted_active
 
     def prepare_extraction(
         self, record_id: str, crop_sha256: str, model: str, *,
         expected_version: int | None = None, retry: bool = False,
     ) -> dict[str, Any] | None:
         """Claim a changed crop, or an explicit retry of the current manual crop."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(record_id=record_id) as db:
             row = db.execute(
                 "SELECT records.*, runs.status AS run_status FROM records JOIN runs ON runs.id = records.run_id WHERE records.id = ?", (record_id,)
             ).fetchone()
@@ -2061,8 +2604,7 @@ class ScanStore:
         self, record_id: str, version: int, status: str, *,
         error: str | None = None, result: dict[str, Any] | None = None,
     ) -> bool:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(record_id=record_id) as db:
             cursor = db.execute(
                 """UPDATE records SET extraction_status = ?, extraction_error = ?,
                     extraction_result = ?, updated_at = ?
@@ -2105,8 +2647,7 @@ class ScanStore:
             "hundred_percent", "dc", "points",
         }
         now = utc_now()
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.transaction(record_id=record_id) as db:
             row = db.execute(
                 "SELECT records.crop_sha256, records.crop_version, records.extraction_status, runs.status AS run_status "
                 "FROM records JOIN runs ON runs.id = records.run_id WHERE records.id = ?",
@@ -2123,7 +2664,7 @@ class ScanStore:
                     and current["fai"] and fields.get("fai") and fields["fai"] != current["fai"]):
                 status = "needs_review"
                 fields = {}
-            edited = set(json.loads(current["user_edited_fields"] or "[]"))
+            edited = set(_decode_json(current["user_edited_fields"], []))
             updates = {
                 key: value for key, value in fields.items()
                 if key in allowed
@@ -2154,12 +2695,29 @@ class ScanStore:
             )
             if status in {"completed", "needs_review"} and row["run_status"] in {"processing", "extracting"}:
                 self._finish_inspection_point(db, current)
+            # Only emit realtime NOTIFY on post-scan manual recrop/retry extractions
+            # (never flood SSE during active automatic full-PDF scanning).
+            if row["run_status"] in {"completed", "partial_failed", "failed", "interrupted"}:
+                doc_id, data_version = self._bump_data_version(db, str(current["run_id"]), downgrade_verified=False)
+                self._emit_change(db, str(current["run_id"]), doc_id, data_version, "record_updated")
             return True
+
+    @staticmethod
+    def _serialize_run(row: dict[str, Any]) -> dict[str, Any]:
+        row["data_version"] = int(row.get("data_version") or 1)
+        row["metadata_versions"] = {
+            str(k): int(v) for k, v in _decode_json(row.get("metadata_versions"), {}).items()
+        }
+        row["verification_status"] = str(row.get("verification_status") or "unverified")
+        row["verified_at"] = _iso_ts(row.get("verified_at"))
+        row["created_at"] = _iso_ts(row.get("created_at"))
+        row["updated_at"] = _iso_ts(row.get("updated_at"))
+        return row
 
     @staticmethod
     def _serialize_record(row: dict[str, Any], *, history_count: int = 1) -> dict[str, Any]:
         for key in ("model_bbox", "user_bbox", "marker_bbox"):
-            row[key] = json.loads(row[key]) if row.get(key) else None
+            row[key] = _decode_json(row.get(key), None)
         row["effective_bbox"] = row["user_bbox"] or row["model_bbox"]
         row["effective_crop_path"] = row["user_crop_path"] or row["model_crop_path"]
         row["is_manual"] = _is_manual_crop(row["model_crop_path"])
@@ -2169,9 +2727,1046 @@ class ScanStore:
         row["crop_history_count"] = count
         row["crop_history_index"] = 0 if count == 1 else max(0, min(count - 1, active_index))
         if row.get("extraction_result"):
-            try:
-                row["extraction_result"] = json.loads(row["extraction_result"])
-            except json.JSONDecodeError:
-                row["extraction_result"] = None
-        row["user_edited_fields"] = json.loads(row.get("user_edited_fields") or "[]")
+            row["extraction_result"] = _decode_json(row.get("extraction_result"), None)
+        row["user_edited_fields"] = list(_decode_json(row.get("user_edited_fields"), []))
+        row["row_version"] = int(row.get("row_version") or 1)
+        row["field_versions"] = {
+            str(k): int(v) for k, v in _decode_json(row.get("field_versions"), {}).items()
+        }
+        row["last_modified_at"] = _iso_ts(row.get("last_modified_at"))
+        row["created_at"] = _iso_ts(row.get("created_at"))
+        row["updated_at"] = _iso_ts(row.get("updated_at"))
         return row
+
+    # ------------------------------------------------------------------
+    # Collaboration, shared SHA-256 documents, auth sessions & history
+    # ------------------------------------------------------------------
+
+    def _bump_data_version(
+        self, db: Connection, run_id: str, *, downgrade_verified: bool = True
+    ) -> tuple[str | None, int]:
+        row = db.execute(
+            "SELECT document_id, data_version, verification_status FROM runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        if not row:
+            return None, 1
+        next_ver = int(row["data_version"] or 1) + 1
+        doc_id = row["document_id"]
+        cur_status = str(row["verification_status"] or "unverified")
+        next_status = cur_status
+        if downgrade_verified and cur_status in {"verified", "unverified"}:
+            next_status = "partial"
+        now = utc_now()
+        db.execute(
+            "UPDATE runs SET data_version = ?, verification_status = ?, updated_at = ? WHERE id = ?",
+            (next_ver, next_status, now, run_id),
+        )
+        if doc_id:
+            db.execute(
+                "UPDATE documents SET data_version = ?, verification_status = ?, updated_at = ? WHERE id = ?",
+                (next_ver, next_status, self._ts_param(_utc_now_dt()), doc_id),
+            )
+        return doc_id, next_ver
+
+    def _log_change(
+        self,
+        db: Connection,
+        *,
+        document_id: str | None,
+        run_id: str,
+        record_id: str | None,
+        fai: str | None,
+        actor_username: str,
+        action: str,
+        field_name: str | None,
+        before_value: str | None,
+        after_value: str | None,
+        snapshot: dict[str, Any] | None,
+        data_version: int,
+    ) -> None:
+        db.execute(
+            """INSERT INTO change_logs(
+                   document_id, run_id, record_id, fai, actor_username,
+                   action, field_name, before_value, after_value, snapshot,
+                   data_version, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                document_id,
+                run_id,
+                record_id,
+                fai,
+                actor_username,
+                action,
+                field_name,
+                before_value,
+                after_value,
+                self._json_param(snapshot),
+                int(data_version),
+                self._ts_param(_utc_now_dt()),
+            ),
+        )
+
+    def _emit_change(
+        self,
+        db: Connection,
+        run_id: str,
+        document_id: str | None,
+        data_version: int,
+        event_name: str,
+    ) -> None:
+        payload = {
+            "event": event_name,
+            "run_id": run_id,
+            "document_id": document_id,
+            "data_version": int(data_version),
+        }
+        if self.is_postgres:
+            db.execute(
+                "SELECT pg_notify(?, ?)",
+                (NOTIFY_CHANNEL, json.dumps(payload, separators=(",", ":"))),
+            )
+        else:
+            pending = self._pending_notifies.get()
+            if pending is not None:
+                pending.append(payload)
+            elif self.event_hub is not None:
+                self.event_hub.publish_local(payload)
+
+    def upsert_user(
+        self,
+        username: str,
+        *,
+        display_name: str | None = None,
+        email: str | None = None,
+        groups: list[str] | None = None,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        now_ts = self._ts_param(_utc_now_dt())
+        clean_groups = list(groups or [])
+        with self.transaction() as db:
+            db.execute(
+                """INSERT INTO users(username, display_name, email, groups, is_admin, created_at, last_seen_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(username) DO UPDATE SET
+                       display_name = COALESCE(excluded.display_name, users.display_name),
+                       email = COALESCE(excluded.email, users.email),
+                       groups = excluded.groups,
+                       is_admin = excluded.is_admin,
+                       last_seen_at = excluded.last_seen_at""",
+                (
+                    username,
+                    display_name,
+                    email,
+                    self._json_param(clean_groups),
+                    self._bool_param(is_admin),
+                    now_ts,
+                    now_ts,
+                ),
+            )
+            row = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        return {
+            "username": row["username"],
+            "display_name": row["display_name"],
+            "email": row["email"],
+            "groups": list(_decode_json(row["groups"], [])),
+            "is_admin": bool(row["is_admin"]),
+        }
+
+    def create_auth_session(
+        self,
+        token_hash: str,
+        context_id: str,
+        *,
+        username: str,
+        display_name: str | None = None,
+        email: str | None = None,
+        groups: list[str] | None = None,
+        is_admin: bool = False,
+        theme: str | None = None,
+        auth_source: str = "query",
+        ttl_seconds: int = 28800,
+    ) -> dict[str, Any]:
+        now_dt = _utc_now_dt()
+        expires_dt = now_dt + timedelta(seconds=max(60, int(ttl_seconds)))
+        clean_groups = list(groups or [])
+        with self.transaction() as db:
+            self.upsert_user(
+                username,
+                display_name=display_name,
+                email=email,
+                groups=clean_groups,
+                is_admin=is_admin,
+            )
+            db.execute(
+                """INSERT INTO auth_sessions(
+                       token_hash, context_id, username, display_name, email,
+                       groups, is_admin, theme, auth_source, created_at, expires_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    token_hash,
+                    context_id,
+                    username,
+                    display_name,
+                    email,
+                    self._json_param(clean_groups),
+                    self._bool_param(is_admin),
+                    theme,
+                    auth_source,
+                    self._ts_param(now_dt),
+                    self._ts_param(expires_dt),
+                ),
+            )
+        return {
+            "context_id": context_id,
+            "username": username,
+            "display_name": display_name,
+            "email": email,
+            "groups": clean_groups,
+            "is_admin": bool(is_admin),
+            "is_guest": False,
+            "theme": theme,
+            "auth_source": auth_source,
+            "expires_at": expires_dt.isoformat(),
+        }
+
+    def get_auth_session(self, token_hash: str) -> dict[str, Any] | None:
+        now_dt = _utc_now_dt()
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT token_hash, context_id, username, display_name, email,
+                          groups, is_admin, theme, auth_source, expires_at, revoked_at
+                   FROM auth_sessions
+                   WHERE token_hash = ? AND revoked_at IS NULL""",
+                (token_hash,),
+            ).fetchone()
+        if not row:
+            return None
+        expires_iso = _iso_ts(row["expires_at"])
+        if expires_iso:
+            try:
+                exp_dt = datetime.fromisoformat(expires_iso)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if exp_dt <= now_dt:
+                    return None
+            except ValueError:
+                return None
+        return {
+            "context_id": str(row["context_id"]),
+            "username": str(row["username"]),
+            "display_name": row["display_name"],
+            "email": row["email"],
+            "groups": list(_decode_json(row["groups"], [])),
+            "is_admin": bool(row["is_admin"]),
+            "is_guest": False,
+            "theme": row["theme"],
+            "auth_source": str(row["auth_source"]),
+            "expires_at": expires_iso,
+        }
+
+    def revoke_auth_session(self, token_hash: str) -> None:
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE auth_sessions SET revoked_at = ? WHERE token_hash = ?",
+                (self._ts_param(_utc_now_dt()), token_hash),
+            )
+
+    def purge_expired_auth_sessions(self) -> int:
+        cutoff = self._ts_param(_utc_now_dt())
+        with self.transaction() as db:
+            cursor = db.execute(
+                "DELETE FROM auth_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL",
+                (cutoff,),
+            )
+            return int(cursor.rowcount or 0)
+
+    def register_or_match_document(
+        self,
+        *,
+        sha256: str,
+        file_size: int,
+        relative_storage_path: str,
+        uploaded_filename: str,
+        username: str,
+        new_run_id: str,
+        pdf_path: Path,
+        run_dir: Path,
+    ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        """Atomically register a unique global PDF or match the existing shared document."""
+        now_dt = _utc_now_dt()
+        now_ts = self._ts_param(now_dt)
+        now_iso = now_dt.isoformat()
+        new_doc_id = uuid.uuid4().hex
+        with self.transaction() as db:
+            self.upsert_user(username)
+            inserted = db.execute(
+                """INSERT INTO documents(
+                       id, sha256, file_size, storage_path, original_filename,
+                       current_run_id, data_version, verification_status,
+                       created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, NULL, 1, 'unverified', ?, ?)
+                   ON CONFLICT(sha256) DO NOTHING
+                   RETURNING id""",
+                (
+                    new_doc_id,
+                    sha256,
+                    int(file_size),
+                    relative_storage_path,
+                    uploaded_filename,
+                    now_ts,
+                    now_ts,
+                ),
+            ).fetchone()
+
+            if inserted is not None:
+                doc_id = str(inserted["id"])
+                db.execute(
+                    """INSERT INTO runs(
+                           id, document_id, pdf_name, pdf_path, run_dir, status,
+                           backend_instance_id, created_at, updated_at, pdf_sha256,
+                           data_version, verification_status
+                       ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 1, 'unverified')""",
+                    (
+                        new_run_id,
+                        doc_id,
+                        uploaded_filename,
+                        str(pdf_path),
+                        str(run_dir),
+                        self.backend_instance_id,
+                        now_iso,
+                        now_iso,
+                        sha256,
+                    ),
+                )
+                db.execute(
+                    "UPDATE documents SET current_run_id = ?, updated_at = ? WHERE id = ?",
+                    (new_run_id, now_ts, doc_id),
+                )
+                restored = False
+                run_id = new_run_id
+            else:
+                lock_suffix = " FOR UPDATE" if self.is_postgres else ""
+                doc_row = db.execute(
+                    f"SELECT * FROM documents WHERE sha256 = ?{lock_suffix}",
+                    (sha256,),
+                ).fetchone()
+                if doc_row is None:
+                    raise RuntimeError("文档并发去重读取失败")
+                doc_id = str(doc_row["id"])
+                run_id = str(doc_row["current_run_id"] or "")
+                existing_run = (
+                    db.execute("SELECT id FROM runs WHERE id = ? AND delete_when_done = 0", (run_id,)).fetchone()
+                    if run_id
+                    else None
+                )
+                if existing_run is None:
+                    run_id = new_run_id
+                    db.execute(
+                        """INSERT INTO runs(
+                               id, document_id, pdf_name, pdf_path, run_dir, status,
+                               backend_instance_id, created_at, updated_at, pdf_sha256,
+                               data_version, verification_status
+                           ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)""",
+                        (
+                            run_id,
+                            doc_id,
+                            uploaded_filename,
+                            str(pdf_path),
+                            str(run_dir),
+                            self.backend_instance_id,
+                            now_iso,
+                            now_iso,
+                            sha256,
+                            int(doc_row["data_version"] or 1),
+                            str(doc_row["verification_status"] or "unverified"),
+                        ),
+                    )
+                    db.execute(
+                        "UPDATE documents SET current_run_id = ?, file_size = ?, storage_path = ?, updated_at = ? WHERE id = ?",
+                        (run_id, int(file_size), relative_storage_path, now_ts, doc_id),
+                    )
+                    restored = False
+                else:
+                    restored = True
+
+            db.execute(
+                """INSERT INTO user_documents(
+                       id, username, document_id, uploaded_filename,
+                       upload_count, first_uploaded_at, last_uploaded_at, hidden_at
+                   ) VALUES (?, ?, ?, ?, 1, ?, ?, NULL)
+                   ON CONFLICT(username, document_id) DO UPDATE SET
+                       uploaded_filename = excluded.uploaded_filename,
+                       upload_count = user_documents.upload_count + 1,
+                       last_uploaded_at = excluded.last_uploaded_at,
+                       hidden_at = NULL""",
+                (uuid.uuid4().hex, username, doc_id, uploaded_filename, now_ts, now_ts),
+            )
+            doc_out = dict(db.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone())
+            run_out = self._serialize_run(
+                dict(db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone())
+            )
+        doc_out["created_at"] = _iso_ts(doc_out.get("created_at"))
+        doc_out["updated_at"] = _iso_ts(doc_out.get("updated_at"))
+        doc_out["verified_at"] = _iso_ts(doc_out.get("verified_at"))
+        return doc_out, run_out, restored
+
+    def get_user_run_access(
+        self, run_id: str, *, username: str, is_admin: bool
+    ) -> dict[str, Any] | None:
+        with self.connect() as db:
+            run_row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if not run_row:
+                return None
+            doc_id = run_row["document_id"]
+            doc_row = (
+                db.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+                if doc_id
+                else None
+            )
+            ud_row = (
+                db.execute(
+                    """SELECT * FROM user_documents
+                       WHERE username = ? AND document_id = ? AND hidden_at IS NULL""",
+                    (username, doc_id),
+                ).fetchone()
+                if doc_id
+                else None
+            )
+            if not is_admin and ud_row is None:
+                return None
+            display_filename = (
+                str(ud_row["uploaded_filename"])
+                if ud_row is not None
+                else str(doc_row["original_filename"])
+                if doc_row is not None
+                else str(run_row["pdf_name"])
+            )
+            doc_user_count = (
+                int(
+                    db.execute(
+                        "SELECT COUNT(*) FROM user_documents WHERE document_id = ? AND hidden_at IS NULL",
+                        (doc_id,),
+                    ).fetchone()[0]
+                )
+                if doc_id
+                else 1
+            )
+            return {
+                "run": self._serialize_run(dict(run_row)),
+                "document": dict(doc_row) if doc_row else None,
+                "document_id": doc_id,
+                "display_filename": display_filename,
+                "has_personal_history": ud_row is not None,
+                "shared_user_count": doc_user_count,
+                "can_edit": True,
+            }
+
+    def list_history(
+        self,
+        *,
+        username: str,
+        is_admin: bool,
+        query: str = "",
+        owner: str = "",
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(100, int(limit)))
+        safe_offset = max(0, int(offset))
+        clean_query = query.strip().lower()
+        clean_owner = owner.strip()
+        clauses = ["ud.hidden_at IS NULL", "r.delete_when_done = 0"]
+        params: list[Any] = []
+        if not is_admin:
+            clauses.append("ud.username = ?")
+            params.append(username)
+        elif clean_owner:
+            clauses.append("ud.username = ?")
+            params.append(clean_owner)
+        if clean_query:
+            like = f"%{clean_query}%"
+            if is_admin:
+                clauses.append(
+                    "(LOWER(ud.uploaded_filename) LIKE ? OR LOWER(ud.username) LIKE ? OR LOWER(COALESCE(u.display_name, '')) LIKE ?)"
+                )
+                params.extend([like, like, like])
+            else:
+                clauses.append("LOWER(ud.uploaded_filename) LIKE ?")
+                params.append(like)
+        where_sql = " AND ".join(clauses)
+        with self.connect() as db:
+            total = int(
+                db.execute(
+                    f"""SELECT COUNT(*)
+                        FROM user_documents ud
+                        JOIN documents d ON d.id = ud.document_id
+                        JOIN runs r ON r.id = d.current_run_id
+                        LEFT JOIN users u ON u.username = ud.username
+                        WHERE {where_sql}""",
+                    params,
+                ).fetchone()[0]
+            )
+            rows = db.execute(
+                f"""SELECT ud.id AS history_id, ud.document_id, ud.username AS owner_username,
+                           u.display_name AS owner_display_name,
+                           ud.uploaded_filename, ud.upload_count,
+                           ud.first_uploaded_at, ud.last_uploaded_at,
+                           d.current_run_id AS run_id, d.data_version,
+                           d.verification_status, d.verified_by, d.verified_at,
+                           r.status, r.total_pages, r.current_page,
+                           r.project, r.revision, r.author, r.drawing_date,
+                           (SELECT COUNT(*) FROM inspection_points ip WHERE ip.run_id = r.id) AS inspection_total,
+                           (SELECT COUNT(*) FROM inspection_points ip WHERE ip.run_id = r.id AND ip.state = 'completed') AS inspection_completed,
+                           (SELECT COUNT(*) FROM records rec WHERE rec.run_id = r.id) AS record_count
+                    FROM user_documents ud
+                    JOIN documents d ON d.id = ud.document_id
+                    JOIN runs r ON r.id = d.current_run_id
+                    LEFT JOIN users u ON u.username = ud.username
+                    WHERE {where_sql}
+                    ORDER BY ud.last_uploaded_at DESC, ud.id DESC
+                    LIMIT ? OFFSET ?""",
+                (*params, safe_limit, safe_offset),
+            ).fetchall()
+            owners: list[dict[str, Any]] = []
+            if is_admin:
+                owner_rows = db.execute(
+                    """SELECT DISTINCT ud.username, u.display_name
+                       FROM user_documents ud
+                       LEFT JOIN users u ON u.username = ud.username
+                       WHERE ud.hidden_at IS NULL
+                       ORDER BY ud.username ASC"""
+                ).fetchall()
+                owners = [
+                    {
+                        "username": str(o["username"]),
+                        "display_name": o["display_name"] or str(o["username"]),
+                    }
+                    for o in owner_rows
+                ]
+
+        items = []
+        for row in rows:
+            has_meta = bool(
+                (row["project"] and str(row["project"]).strip())
+                or (row["revision"] and str(row["revision"]).strip())
+                or (row["author"] and str(row["author"]).strip())
+                or (row["drawing_date"] and str(row["drawing_date"]).strip())
+            )
+            item = {
+                "history_id": str(row["history_id"]),
+                "document_id": str(row["document_id"]),
+                "run_id": str(row["run_id"]),
+                "pdf_name": str(row["uploaded_filename"]),
+                "upload_count": int(row["upload_count"] or 1),
+                "first_uploaded_at": _iso_ts(row["first_uploaded_at"]),
+                "last_uploaded_at": _iso_ts(row["last_uploaded_at"]),
+                "status": str(row["status"]),
+                "total_pages": int(row["total_pages"] or 0),
+                "current_page": int(row["current_page"] or 0),
+                "inspection_total": int(row["inspection_total"] or 0),
+                "inspection_completed": int(row["inspection_completed"] or 0),
+                "record_count": int(row["record_count"] or 0),
+                "has_metadata": has_meta,
+                "data_version": int(row["data_version"] or 1),
+                "verification_status": str(row["verification_status"] or "unverified"),
+                "verified_by": row["verified_by"] if is_admin else None,
+                "verified_at": _iso_ts(row["verified_at"]),
+                "owner_username": str(row["owner_username"]) if is_admin else None,
+                "owner_display_name": (
+                    (row["owner_display_name"] or str(row["owner_username"]))
+                    if is_admin
+                    else None
+                ),
+                "can_remove": bool(str(row["owner_username"]) == username),
+            }
+            items.append(item)
+        return {
+            "items": items,
+            "total": total,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "has_more": (safe_offset + len(items)) < total,
+            "owners": owners,
+        }
+
+    def hide_user_history(self, username: str, document_id: str) -> bool:
+        """Hide one document from this user's personal History without deleting shared data."""
+        with self.transaction() as db:
+            cursor = db.execute(
+                """UPDATE user_documents
+                   SET hidden_at = ?
+                   WHERE username = ? AND document_id = ? AND hidden_at IS NULL""",
+                (self._ts_param(_utc_now_dt()), username, document_id),
+            )
+            return bool(cursor.rowcount)
+
+    def count_active_document_users(self, document_id: str) -> int:
+        with self.connect() as db:
+            return int(
+                db.execute(
+                    "SELECT COUNT(*) FROM user_documents WHERE document_id = ? AND hidden_at IS NULL",
+                    (document_id,),
+                ).fetchone()[0]
+            )
+
+    def set_verification_status(
+        self, run_id: str, status: str, *, actor_username: str
+    ) -> dict[str, Any]:
+        if status not in VALID_VERIFICATION_STATUSES:
+            raise ValueError("校验状态无效")
+        now_dt = _utc_now_dt()
+        now_ts = self._ts_param(now_dt)
+        now_iso = now_dt.isoformat()
+        with self.transaction(run_id=run_id) as db:
+            row = db.execute(
+                "SELECT document_id, data_version, verification_status FROM runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError("扫描任务不存在")
+            before_status = str(row["verification_status"] or "unverified")
+            doc_id = row["document_id"]
+            next_ver = int(row["data_version"] or 1) + 1
+            verified_by = actor_username if status == "verified" else None
+            verified_at_iso = now_iso if status == "verified" else None
+            verified_at_ts = now_ts if status == "verified" else None
+            verified_ver = next_ver if status == "verified" else None
+            db.execute(
+                """UPDATE runs
+                   SET verification_status = ?, verified_by = ?, verified_at = ?,
+                       data_version = ?, updated_at = ?
+                   WHERE id = ?""",
+                (status, verified_by, verified_at_iso, next_ver, now_iso, run_id),
+            )
+            if doc_id:
+                db.execute(
+                    """UPDATE documents
+                       SET verification_status = ?, verified_by = ?, verified_at = ?,
+                           verified_data_version = ?, data_version = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (status, verified_by, verified_at_ts, verified_ver, next_ver, now_ts, doc_id),
+                )
+            self._log_change(
+                db,
+                document_id=doc_id,
+                run_id=run_id,
+                record_id=None,
+                fai=None,
+                actor_username=actor_username,
+                action="verify_status",
+                field_name="verification_status",
+                before_value=before_status,
+                after_value=status,
+                snapshot=None,
+                data_version=next_ver,
+            )
+            self._emit_change(db, run_id, doc_id, next_ver, "verification_updated")
+            return {
+                "run_id": run_id,
+                "document_id": doc_id,
+                "verification_status": status,
+                "verified_by": verified_by,
+                "verified_at": verified_at_iso,
+                "data_version": next_ver,
+            }
+
+    def list_change_logs(
+        self, run_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(200, int(limit)))
+        safe_offset = max(0, int(offset))
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT cl.id, cl.document_id, cl.run_id, cl.record_id, cl.fai,
+                          cl.actor_username, u.display_name AS actor_display_name,
+                          cl.action, cl.field_name, cl.before_value, cl.after_value,
+                          cl.snapshot, cl.data_version, cl.created_at
+                   FROM change_logs cl
+                   LEFT JOIN users u ON u.username = cl.actor_username
+                   WHERE cl.run_id = ?
+                   ORDER BY cl.id DESC
+                   LIMIT ? OFFSET ?""",
+                (run_id, safe_limit, safe_offset),
+            ).fetchall()
+        result = []
+        for row in rows:
+            action = str(row["action"])
+            snapshot = _decode_json(row["snapshot"], None)
+            restorable = action in {
+                "field_update", "metadata_update", "record_delete",
+                "crop_update", "crop_history_switch",
+            }
+            if action in {"record_delete", "crop_update", "crop_history_switch"} and not snapshot:
+                restorable = False
+            result.append({
+                "id": int(row["id"]),
+                "document_id": row["document_id"],
+                "run_id": str(row["run_id"]),
+                "record_id": row["record_id"],
+                "fai": row["fai"],
+                "actor_username": str(row["actor_username"]),
+                "actor_display_name": row["actor_display_name"] or str(row["actor_username"]),
+                "action": action,
+                "field_name": row["field_name"],
+                "before_value": row["before_value"],
+                "after_value": row["after_value"],
+                "data_version": int(row["data_version"] or 1),
+                "created_at": _iso_ts(row["created_at"]),
+                "restorable": restorable,
+            })
+        return result
+
+    def restore_change_log(
+        self, run_id: str, change_id: int, *, actor_username: str
+    ) -> dict[str, Any]:
+        """Admin-only rollback of one recorded field, metadata, crop, or delete change."""
+        now = utc_now()
+        with self.transaction(run_id=run_id) as db:
+            log_row = db.execute(
+                "SELECT * FROM change_logs WHERE run_id = ? AND id = ?",
+                (run_id, int(change_id)),
+            ).fetchone()
+            if not log_row:
+                raise KeyError("修改记录不存在")
+            action = str(log_row["action"])
+            field_name = log_row["field_name"]
+            record_id = log_row["record_id"]
+            before_value = log_row["before_value"]
+            snapshot = _decode_json(log_row["snapshot"], None)
+
+            if action == "field_update":
+                allowed = {
+                    "project", "revision", "author", "drawing_date", "module", "fai",
+                    "spc", "description", "nominal", "usl", "lsl", "hundred_percent",
+                    "dc", "points",
+                }
+                if not record_id or field_name not in allowed:
+                    raise ValueError("该修改记录不可恢复")
+                rec = db.execute(
+                    "SELECT * FROM records WHERE run_id = ? AND id = ?",
+                    (run_id, record_id),
+                ).fetchone()
+                if not rec:
+                    raise ValueError("对应检验记录已不存在，请先恢复删除记录")
+                cur_val = rec[field_name]
+                fvers = dict(_decode_json(rec["field_versions"], {}))
+                fvers[field_name] = int(fvers.get(field_name, 0)) + 1
+                edited = set(_decode_json(rec["user_edited_fields"], []))
+                edited.add(field_name)
+                db.execute(
+                    f"""UPDATE records
+                        SET {field_name} = ?, field_versions = ?, user_edited_fields = ?,
+                            row_version = row_version + 1, last_modified_by = ?,
+                            last_modified_at = ?, updated_at = ?
+                        WHERE run_id = ? AND id = ?""",
+                    (
+                        before_value,
+                        self._json_param(fvers),
+                        json.dumps(sorted(edited)),
+                        actor_username,
+                        now,
+                        now,
+                        run_id,
+                        record_id,
+                    ),
+                )
+                doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+                self._log_change(
+                    db,
+                    document_id=doc_id,
+                    run_id=run_id,
+                    record_id=record_id,
+                    fai=rec["fai"],
+                    actor_username=actor_username,
+                    action="restore",
+                    field_name=field_name,
+                    before_value=None if cur_val is None else str(cur_val),
+                    after_value=before_value,
+                    snapshot={"restored_change_id": int(change_id)},
+                    data_version=data_version,
+                )
+                self._emit_change(db, run_id, doc_id, data_version, "record_updated")
+                return {"status": "restored", "change_id": int(change_id), "data_version": data_version}
+
+            if action == "metadata_update":
+                if field_name not in {"project", "revision", "author", "drawing_date"}:
+                    raise ValueError("该图纸资料记录不可恢复")
+                run = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+                cur_val = run[field_name] if run else None
+                mvers = dict(_decode_json(run["metadata_versions"], {})) if run else {}
+                mvers[field_name] = int(mvers.get(field_name, 0)) + 1
+                lock_field = f"{field_name}_user_set"
+                db.execute(
+                    f"UPDATE runs SET {field_name} = ?, {lock_field} = 1, metadata_versions = ?, updated_at = ? WHERE id = ?",
+                    (before_value, self._json_param(mvers), now, run_id),
+                )
+                db.execute(
+                    f"UPDATE records SET {field_name} = ?, updated_at = ? WHERE run_id = ?",
+                    (before_value, now, run_id),
+                )
+                doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+                self._log_change(
+                    db,
+                    document_id=doc_id,
+                    run_id=run_id,
+                    record_id=None,
+                    fai=None,
+                    actor_username=actor_username,
+                    action="restore",
+                    field_name=field_name,
+                    before_value=None if cur_val is None else str(cur_val),
+                    after_value=before_value,
+                    snapshot={"restored_change_id": int(change_id)},
+                    data_version=data_version,
+                )
+                self._emit_change(db, run_id, doc_id, data_version, "metadata_updated")
+                return {"status": "restored", "change_id": int(change_id), "data_version": data_version}
+
+            if action == "record_delete" and isinstance(snapshot, dict) and isinstance(snapshot.get("record"), dict):
+                rec_data = snapshot["record"]
+                restored_id = str(rec_data["id"])
+                if db.execute("SELECT 1 FROM records WHERE id = ?", (restored_id,)).fetchone():
+                    raise ValueError("该检验记录当前已存在，无需重复恢复")
+                page_index = int(rec_data["page_index"])
+                candidate_key = str(rec_data["candidate_key"])
+                db.execute(
+                    "DELETE FROM deleted_candidates WHERE run_id = ? AND page_index = ? AND candidate_key = ?",
+                    (run_id, page_index, candidate_key),
+                )
+                db.execute(
+                    """INSERT INTO records(
+                           id, run_id, candidate_key, sequence,
+                           project, revision, author, drawing_date, module, module_index,
+                           page_index, fai, spc, description, nominal, usl, lsl,
+                           hundred_percent, dc, points, page_width, page_height,
+                           model_bbox, user_bbox, model_crop_path, user_crop_path,
+                           marker_bbox, source_page_path, crop_sha256, crop_version,
+                           extraction_status, extraction_error, extraction_result,
+                           extraction_model, recovery_status, active_crop_index,
+                           user_edited_fields, row_version, field_versions,
+                           last_modified_by, last_modified_at, created_at, updated_at
+                       ) VALUES (
+                           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?, ?, ?, ?, ?, ?
+                       )""",
+                    (
+                        restored_id,
+                        run_id,
+                        candidate_key,
+                        int(rec_data["sequence"]),
+                        rec_data.get("project"),
+                        rec_data.get("revision"),
+                        rec_data.get("author"),
+                        rec_data.get("drawing_date"),
+                        rec_data.get("module"),
+                        rec_data.get("module_index"),
+                        page_index,
+                        rec_data.get("fai"),
+                        rec_data.get("spc"),
+                        rec_data.get("description"),
+                        rec_data.get("nominal"),
+                        rec_data.get("usl"),
+                        rec_data.get("lsl"),
+                        rec_data.get("hundred_percent"),
+                        rec_data.get("dc"),
+                        rec_data.get("points"),
+                        int(rec_data["page_width"]),
+                        int(rec_data["page_height"]),
+                        rec_data["model_bbox"] if isinstance(rec_data["model_bbox"], str) else json.dumps(rec_data["model_bbox"]),
+                        rec_data["user_bbox"] if (rec_data.get("user_bbox") is None or isinstance(rec_data["user_bbox"], str)) else json.dumps(rec_data["user_bbox"]),
+                        rec_data["model_crop_path"],
+                        rec_data.get("user_crop_path"),
+                        rec_data["marker_bbox"] if (rec_data.get("marker_bbox") is None or isinstance(rec_data["marker_bbox"], str)) else json.dumps(rec_data["marker_bbox"]),
+                        rec_data["source_page_path"],
+                        rec_data.get("crop_sha256"),
+                        int(rec_data.get("crop_version") or 0) + 1,
+                        rec_data.get("extraction_status") or "completed",
+                        rec_data.get("extraction_error"),
+                        rec_data.get("extraction_result") if (rec_data.get("extraction_result") is None or isinstance(rec_data["extraction_result"], str)) else json.dumps(rec_data["extraction_result"], ensure_ascii=False),
+                        rec_data.get("extraction_model"),
+                        rec_data.get("recovery_status"),
+                        int(rec_data.get("active_crop_index") or 0),
+                        rec_data.get("user_edited_fields") if isinstance(rec_data.get("user_edited_fields"), str) else json.dumps(rec_data.get("user_edited_fields") or []),
+                        int(rec_data.get("row_version") or 1) + 1,
+                        self._json_param(_decode_json(rec_data.get("field_versions"), {})),
+                        actor_username,
+                        now,
+                        rec_data.get("created_at") or now,
+                        now,
+                    ),
+                )
+                for rev in snapshot.get("crop_revisions") or []:
+                    db.execute(
+                        """INSERT INTO crop_revisions(
+                               record_id, bbox, crop_path, source, history_index,
+                               crop_sha256, extraction_status, created_at
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            restored_id,
+                            rev["bbox"] if isinstance(rev["bbox"], str) else json.dumps(rev["bbox"]),
+                            rev["crop_path"],
+                            rev.get("source") or "user",
+                            rev.get("history_index"),
+                            rev.get("crop_sha256"),
+                            rev.get("extraction_status"),
+                            rev.get("created_at") or now,
+                        ),
+                    )
+                pt = snapshot.get("inspection_point")
+                if isinstance(pt, dict):
+                    db.execute(
+                        """INSERT INTO inspection_points(run_id, page_index, candidate_key, state, started_tick)
+                           VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(run_id, page_index, candidate_key) DO NOTHING""",
+                        (run_id, page_index, candidate_key, pt.get("state") or "completed", pt.get("started_tick")),
+                    )
+                    db.execute(
+                        "UPDATE runs SET estimated_points = (SELECT COUNT(*) FROM inspection_points WHERE run_id = ?) WHERE id = ?",
+                        (run_id, run_id),
+                    )
+                doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+                self._log_change(
+                    db,
+                    document_id=doc_id,
+                    run_id=run_id,
+                    record_id=restored_id,
+                    fai=rec_data.get("fai"),
+                    actor_username=actor_username,
+                    action="restore",
+                    field_name=None,
+                    before_value=None,
+                    after_value=rec_data.get("fai") or candidate_key,
+                    snapshot={"restored_change_id": int(change_id)},
+                    data_version=data_version,
+                )
+                self._emit_change(db, run_id, doc_id, data_version, "record_created")
+                return {"status": "restored", "change_id": int(change_id), "data_version": data_version}
+
+            if action in {"crop_update", "crop_history_switch"} and isinstance(snapshot, dict) and record_id:
+                rec = db.execute(
+                    "SELECT * FROM records WHERE run_id = ? AND id = ?",
+                    (run_id, record_id),
+                ).fetchone()
+                if not rec:
+                    raise ValueError("对应检验记录已不存在")
+                prev_user_bbox = snapshot.get("before_user_bbox")
+                prev_user_crop = snapshot.get("before_user_crop_path")
+                effective_target = prev_user_crop or rec["model_crop_path"]
+                if not effective_target or not Path(effective_target).is_file():
+                    raise ValueError("历史截图文件已不存在，无法恢复")
+                next_user_bbox = json.dumps(prev_user_bbox) if prev_user_bbox is not None else None
+                db.execute(
+                    """UPDATE records
+                       SET user_bbox = ?, user_crop_path = ?, crop_version = crop_version + 1,
+                           row_version = row_version + 1, last_modified_by = ?,
+                           last_modified_at = ?, updated_at = ?
+                       WHERE run_id = ? AND id = ?""",
+                    (next_user_bbox, prev_user_crop, actor_username, now, now, run_id, record_id),
+                )
+                doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
+                self._log_change(
+                    db,
+                    document_id=doc_id,
+                    run_id=run_id,
+                    record_id=record_id,
+                    fai=rec["fai"],
+                    actor_username=actor_username,
+                    action="restore",
+                    field_name="crop",
+                    before_value=str(rec["user_bbox"] or rec["model_bbox"]),
+                    after_value=str(next_user_bbox or rec["model_bbox"]),
+                    snapshot={"restored_change_id": int(change_id)},
+                    data_version=data_version,
+                )
+                self._emit_change(db, run_id, doc_id, data_version, "crop_updated")
+                return {"status": "restored", "change_id": int(change_id), "data_version": data_version}
+
+            raise ValueError("该类型的修改记录不支持自动恢复")
+
+    def request_document_deletion(
+        self, document_id: str, *, defer: bool = False
+    ) -> tuple[list[str], list[str], bool]:
+        """Admin-only permanent removal of a shared document and its runs."""
+        with self.transaction() as db:
+            doc = db.execute("SELECT id FROM documents WHERE id = ?", (document_id,)).fetchone()
+            if not doc:
+                return [], [], False
+            run_rows = db.execute(
+                "SELECT id, run_dir, status FROM runs WHERE document_id = ?",
+                (document_id,),
+            ).fetchall()
+            run_ids = [str(r["id"]) for r in run_rows]
+            run_dirs = [str(r["run_dir"]) for r in run_rows]
+            any_busy = defer or any(
+                r["status"] in {"rendering", "processing", "extracting", "cancelling"}
+                or db.execute(
+                    "SELECT 1 FROM run_attempts WHERE run_id = ? AND finished_at IS NULL LIMIT 1",
+                    (r["id"],),
+                ).fetchone()
+                is not None
+                for r in run_rows
+            )
+            if any_busy:
+                now = utc_now()
+                for rid in run_ids:
+                    db.execute(
+                        """UPDATE runs
+                           SET delete_when_done = 1,
+                               status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
+                               updated_at = ?
+                           WHERE id = ?""",
+                        (now, rid),
+                    )
+                db.execute("DELETE FROM user_documents WHERE document_id = ?", (document_id,))
+                return run_ids, run_dirs, True
+            db.execute("DELETE FROM user_documents WHERE document_id = ?", (document_id,))
+            for rid in run_ids:
+                self._delete_run_rows(db, rid)
+            db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+            return run_ids, run_dirs, False
+
+    def finalize_orphan_document(self, document_id: str) -> None:
+        with self.transaction() as db:
+            remaining = int(
+                db.execute("SELECT COUNT(*) FROM runs WHERE document_id = ?", (document_id,)).fetchone()[0]
+            )
+            if remaining == 0:
+                db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+
+    # ------------------------------------------------------------------
+    # Isolated Guest Store Helpers (never invoked on central PostgreSQL)
+    # ------------------------------------------------------------------
+
+    def guest_owns_run(self, run_id: str, guest_session_id: str) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT guest_session_id FROM runs WHERE id = ? AND delete_when_done = 0",
+                (run_id,),
+            ).fetchone()
+            return bool(row and row["guest_session_id"] == guest_session_id)
+
+    def purge_expired_guest_runs(self, max_age_seconds: int = 86400) -> list[str]:
+        """Delete expired idle guest runs from the isolated guest store."""
+        cutoff = (_utc_now_dt() - timedelta(seconds=max(60, int(max_age_seconds)))).isoformat()
+        removed_dirs: list[str] = []
+        with self.transaction() as db:
+            rows = db.execute(
+                """SELECT id, run_dir FROM runs
+                   WHERE guest_session_id IS NOT NULL
+                     AND updated_at < ?
+                     AND status NOT IN ('rendering', 'processing', 'extracting', 'cancelling')""",
+                (cutoff,),
+            ).fetchall()
+            for row in rows:
+                run_id = str(row["id"])
+                if db.execute(
+                    "SELECT 1 FROM run_attempts WHERE run_id = ? AND finished_at IS NULL LIMIT 1",
+                    (run_id,),
+                ).fetchone():
+                    continue
+                deleted = self._delete_run_rows(db, run_id)
+                if deleted:
+                    removed_dirs.append(deleted)
+        return removed_dirs

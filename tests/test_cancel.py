@@ -117,8 +117,10 @@ class CancellationTests(unittest.TestCase):
     def test_cancel_http_api(self):
         from fastapi.testclient import TestClient
         import web_backend.app as app_module
+        from tests._auth_helper import login_admin
         with patch.object(app_module, 'STORE', self.store), patch.object(app_module, 'BACKEND_INSTANCE_ID', 'instance'):
             client = TestClient(app_module.app)
+            login_admin(client)
             response = client.post('/api/runs/run/cancel')
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()['status'], 'cancelled')

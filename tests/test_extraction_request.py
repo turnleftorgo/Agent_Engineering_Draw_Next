@@ -420,7 +420,9 @@ class ExtractionRequestTests(unittest.TestCase):
                 def open(self, request, timeout):
                     observed['during_send'] = extraction.page1_metadata_extracting_fields('run-glow')
                     with patch.object(app_module, 'STORE', store):
+                        from tests._auth_helper import login_admin
                         client = TestClient(app_module.app)
+                        login_admin(client)
                         observed['api_active'] = client.get('/api/runs/run-glow').json()['progress']['metadata_extracting_fields']
                     return Response()
 
@@ -460,7 +462,9 @@ class ExtractionRequestTests(unittest.TestCase):
             try:
                 store.request_cancellation('run-err')
                 with patch.object(app_module, 'STORE', store):
+                    from tests._auth_helper import login_admin
                     client = TestClient(app_module.app)
+                    login_admin(client)
                     self.assertEqual(client.get('/api/runs/run-err').json()['progress']['metadata_extracting_fields'], [])
             finally:
                 with extraction._METADATA_EXTRACTING_LOCK:

@@ -40,7 +40,29 @@ const messages = new Map([
     '本頁文字擷取失敗，無法建立 FAI 初始框。請檢查 spire_extraction.log。'],
   ['缺少或无法读取 PDF 标记提取结果，无法生成 FAI 初始框；请检查依赖及提取日志。',
     '找不到或無法讀取 PDF 標記擷取結果，無法建立 FAI 初始框。請檢查相依套件及擷取紀錄。'],
+  ['工作階段無效或已過期，請重新進入', '工作階段無效或已過期，請重新進入'],
+  ['無權限存取未上傳的他人圖紙', '沒有權限存取尚未上傳的他人圖紙'],
+  ['中央資料庫 PostgreSQL 尚未啟用', '系統儲存服務尚未就緒，請稍後再試'],
+  ['中央資料庫 PostgreSQL 尚未啟用，暫無法建立帳號工作階段', '系統儲存服務尚未就緒，暫無法登入帳號'],
+  ['此欄位已被其他使用者更新', '此欄位已被其他使用者更新'],
+  ['僅管理員可查看完整修改紀錄', '僅管理員可查看完整修改紀錄'],
+  ['僅管理員可恢復修改紀錄', '僅管理員可恢復修改紀錄'],
+  ['僅管理員可永久刪除中央資料庫圖紙', '僅管理員可永久刪除這份圖紙'],
+  ['普通使用者請從 History 移除個人紀錄；永久刪除中央共享檔案僅限管理員',
+    '請從 History 移除個人紀錄；永久刪除圖紙僅限管理員'],
+  ['找不到該筆個人歷史紀錄', '找不到該筆個人歷史紀錄'],
+  ['修改记录不存在', '修改紀錄不存在'],
+  ['该检验记录当前已存在，无需重复恢复', '該檢驗紀錄目前已存在，無需重複恢復'],
+  ['对应检验记录已不存在，请先恢复删除记录', '對應檢驗紀錄已不存在，請先恢復刪除紀錄'],
+  ['历史截图文件已不存在，无法恢复', '歷史截圖檔案已不存在，無法恢復'],
 ]);
+
+function mapKnownMessage(raw: string, fallback: string): string {
+  const key = raw.trim();
+  const rejected = key.match(/^(\d+) 个 FAI 文字候选缺少编号或编号冲突，未自动提交 Stage 3。$/);
+  if (rejected) return `${rejected[1]} 個 FAI 文字候選項缺少編號或編號衝突，未自動提交至 Stage 3。`;
+  return messages.get(key) ?? fallback;
+}
 
 export async function readErrorMessage(response: Response, fallback: string): Promise<string> {
   const text = await response.text().catch(() => '');
@@ -52,21 +74,29 @@ export async function readErrorMessage(response: Response, fallback: string): Pr
     // Plain-text responses use the same list of known messages.
   }
   if (typeof detail !== 'string') return fallback;
-  const key = detail.trim();
-  const rejected = key.match(/^(\d+) 个 FAI 文字候选缺少编号或编号冲突，未自动提交 Stage 3。$/);
-  if (rejected) return `${rejected[1]} 個 FAI 文字候選項缺少編號或編號衝突，未自動提交至 Stage 3。`;
-  return messages.get(key) ?? fallback;
+  return mapKnownMessage(detail, fallback);
 }
 
 export class UiError extends Error {
   status?: number;
+  data?: unknown;
 }
 
 export async function requireOk(response: Response): Promise<void> {
   if (response.ok) return;
-  // The calling action supplies its own fallback for unknown errors.
-  const error = new UiError(await readErrorMessage(response, ''));
+  const text = await response.text().catch(() => '');
+  let parsed: unknown = undefined;
+  let detail: unknown = text;
+  try {
+    parsed = JSON.parse(text);
+    detail = typeof parsed === 'string' ? parsed : (parsed as { detail?: unknown })?.detail;
+  } catch {
+    // Plain-text error payload.
+  }
+  const message = typeof detail === 'string' ? mapKnownMessage(detail, '') : '';
+  const error = new UiError(message);
   error.status = response.status;
+  error.data = parsed;
   throw error;
 }
 

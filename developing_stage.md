@@ -45,7 +45,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 # Vision_Ironman_Max (Claw View) 当前项目全貌
 
-> **最后更新**：2026-12-29（已完成全站高科技极简双主题 UI 改版与 `/scan` 零遮挡停靠工具栏/高清晰 13 列工程表格升级，并保留单参数多 PDF 并发调度、低优先级预扫描复用、K 槽位排队估时与首页槽位解耦能力）
+> **最后更新**：2026-12-30（已上线 PostgreSQL 共享图纸中央库、URL/JWT 身份识别与主题联动、物理隔离访客模式、字段级 409 协同冲突保护、单连接 `LISTEN/NOTIFY` + SSE 实时同步、Admin 变更记录恢复，以及门户首页 `/` 右栏 History 列表）
 > **维护约定**：本文档是当前项目的最新状态快照，供新会话 Agent 快速掌握全貌。每次批准的改进完成后，仅增量更新受影响的章节，不保留冗长历史流水账（历史需求与详细方案见 `prd.md` 与 `implement_plan.md`）。
 
 ---
@@ -54,7 +54,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 **Claw View（仓库名 `Vision_Ironman_Max`）** 是一套面向机械工程图纸 PDF 的智能检验识别与人工复核工作台。核心目标是把多页工程图纸 PDF 自动拆解为带红框标记的 FAI/SPC 检验截图，调用外部 OpenAI-compatible 视觉大模型抽取检验字段，支持人工框选校正、新增与字段编辑，最终导出包含截图的检验 Excel 表。
 
-- **已完成并可用**：PDF 上传与同文件 SHA-256 历史恢复、单参数 `CLAW_VIEW_MAX_CONCURRENT_RUNS` 控制的多槽位异步并发调度（默认 `1`，验证支持 `1～4` 份 PDF 与最高 `3K` 客户端模型请求）、低优先级预扫描与缓存复用、K 槽位最小堆排队等待时间估算、PyMuPDF 文字层 FAI/SPC 定位与全图有效检验点预统计、Stage 1（首页 K 池 + PyMuPDF 子进程隔离）/ Stage 3 并行流水线、人工优先 + 跨 PDF 轮转的 K 线程字段抽取队列、分段剩余时间估算、取消与手动续跑、前端 `/scan` 工作台、Excel 导出与全量截图包（ZIP）导出（统一按 SPC 编号命名截图）、Docker Compose 部署及可选 Prometheus + Grafana 监控栈。
+- **已完成并可用**：PostgreSQL 企业级共享图纸中央库（默认 `postgres:15-alpine`，兼容 12～17；`documents` 全局 SHA-256 原子去重 + 共享识别/人工校验成果 + `user_documents` 独立用户 History + 按本人上传文件名展示与导出）、URL 查询参数与 JWT（`HS256` 等白名单）身份识别与 `user=admin` 角色/主题联动、物理隔离访客模式（独立本地临时 SQLite `web_data/guest_tmp/` + `web_data/guest_runs/`，零读写中央库且到期自动清理）、字段/图纸资料/截图/删行乐观锁 409 冲突对比与恢复、单连接 PostgreSQL `LISTEN/NOTIFY` + SSE 实时协同同步、`change_logs` 审计与 Admin 恢复、单参数 `CLAW_VIEW_MAX_CONCURRENT_RUNS` 控制的多槽位异步并发调度（默认 `1`，验证支持 `1～4` 份 PDF 与最高 `3K` 客户端模型请求）、低优先级预扫描与缓存复用、K 槽位最小堆排队等待时间估算、PyMuPDF 文字层 FAI/SPC 定位与全图有效检验点预统计、Stage 1（首页 K 池 + PyMuPDF 子进程隔离）/ Stage 3 并行流水线、人工优先 + 跨 PDF 轮转的 K 线程字段抽取队列、分段剩余时间估算、取消与手动续跑、门户 `/` 右栏 History 与 `/scan` 协同工作台、Excel 与全量截图包（ZIP）导出、Docker Compose（内置默认 `postgres:15-alpine` 服务）部署及可选 Prometheus + Grafana 监控栈。
 - **规划中 / 未实现**：前端 `/compare`（不同版本图纸对比）目前仅为占位页面。
 
 ---
@@ -63,28 +63,30 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 | 路径 | 职责与当前状态 |
 | :--- | :--- |
-| `web_backend/app.py` | FastAPI 入口：REST API、HTTP 指标与日志中间件、`/metrics`、Excel 与全量图片包（ZIP）导出（统一 SPC 截图命名）、手动裁切/三版框选历史切换与手工审计接口 |
-| `web_backend/task_queue.py` | 单进程多槽位 PDF 调度器与单槽低优先级预扫描协调器（`web_data/scheduler.lock` 文件锁保护，由 `CLAW_VIEW_MAX_CONCURRENT_RUNS` 控制容量 K，实现单任务隔离、统一收尾与优雅停机） |
-| `web_backend/orchestrator.py` | PDF 编排：Poppler 渲染（含轻量并发信号量背压与 5 字节头校验）、预扫描/正式扫描单飞共享 PyMuPDF 标记抽取、全图自动有效检验点预统计（`inspection_candidates`）、K 池首页 Stage 1 与显式 `--recovery-workers 1` 逐页 Stage 3 流水线及事件消费 |
+| `web_backend/app.py` | FastAPI 入口：认证会话、全接口鉴权与访客物理路由隔离、分页 History、全局 SHA-256 并发去重、字段/图纸资料/截图乐观锁 409 冲突、单连接 SSE 实时同步、Admin 变更记录/恢复/永久删除、HTTP 指标与日志中间件、`/metrics`、按本人文件名导出 Excel 与 ZIP |
+| `web_backend/auth.py` | URL 查询参数与 JWT（PyJWT，兼容无 `exp` 与 URL 编码 `groups`）身份解析、`user=admin` 判定、`HttpOnly` Cookie + `X-Claw-Context` 标签页隔离，以及无 PG 依赖的 HMAC 签名访客会话 |
+| `web_backend/postgres.py` / `postgres_001.sql` | PostgreSQL（兼容 12～17）连接池（`psycopg_pool`）、安全 `?` → `%s` 绑定、基于顾问锁的版本化纯 SQL 迁移（`claw_schema_migrations`），以及单连接常驻 `LISTEN/NOTIFY` 事件扇出中心（`DocumentEventHub`） |
+| `web_backend/task_queue.py` | 单进程多槽位 PDF 调度器与单槽低优先级预扫描协调器（`web_data/scheduler.lock` 文件锁保护，统一在 `K` 槽位内调度中央 PostgreSQL 库与访客隔离 SQLite 库，并定期清理过期访客任务与过期会话） |
+| `web_backend/orchestrator.py` | PDF 编排：Poppler 渲染（含轻量并发信号量背压与 5 字节头校验）、`_worker_environment()` 子进程凭证白名单隔离、预扫描/正式扫描单飞共享 PyMuPDF 标记抽取、全图自动有效检验点预统计、K 池首页 Stage 1 与显式 `--recovery-workers 1` 逐页 Stage 3 流水线及事件消费 |
 | `web_backend/extraction.py` | K 线程公平优先字段抽取器（人工 FIFO 优先、自动 `K=1` FIFO / `K>1` 按 PDF 轮转，按 `(run_id, record_id, crop_version)` 版本安全取消，红框提示词 `inspection-crop-v8-spc-letters`、无红框人工选区提示词 `inspection-manual-unmarked-v2-spc-letters`，含 SPC 纯字母校验）及首页修订表/标题栏 `thinking` 图纸资料抽取（`page1-metadata-v2-revision-rows`） |
-| `web_backend/page1_layout.py` | 在可取消独立子进程中执行 PyMuPDF 首页修订表/标题栏定位与高清 PNG 裁切，避免多线程调用 `fitz` |
-| `web_backend/queue_estimator.py` | K 槽位最小堆排队等待时间估算器（结合实时校准进度与 `completed`/`partial_failed` 历史负载样本，仅按剩余预处理与检验点计算槽位占时，不含异步首页标题拖尾，含 0 点图纸与取消中槽位兜底） |
-| `web_backend/store.py` | SQLite（WAL 模式，`web_data/claw_view.sqlite3`）持久化：`runs`（含预扫描与 `attempt_id` 轮次防旧写）、`run_attempts`（每轮耗时与并发负载样本）、`records`、`crop_revisions`、`page_progress`、`inspection_points`、`inspection_timing`、`deleted_candidates` 及单事务快照 `get_run_snapshot`（含 `page_summaries` 与 `queue_wait`） |
+| `web_backend/page1_layout.py` | 在可取消且环境变量白名单隔离的独立子进程中执行 PyMuPDF 首页修订表/标题栏定位与高清 PNG 裁切，避免多线程调用 `fitz` |
+| `web_backend/queue_estimator.py` | 兼容 PostgreSQL 与 SQLite 的 K 槽位最小堆排队等待时间估算器（结合实时校准进度与 `completed`/`partial_failed` 历史负载样本，仅按剩余预处理与检验点计算槽位占时，不含异步首页标题拖尾，含 0 点图纸与取消中槽位兜底） |
+| `web_backend/store.py` | 双驱动持久化层（中央库 PostgreSQL + 访客隔离本地 SQLite）：`users`、`auth_sessions`、`documents`（`sha256 UNIQUE`）、`user_documents`、`change_logs`、`runs`（含 `document_id`、`data_version`、`metadata_versions`、`verification_status`、`attempt_id`、`plan_ready`）、`records`（含 `row_version`、`field_versions`、`last_modified_by`）、`crop_revisions`、`run_attempts`、`page_progress`、`inspection_points`、`inspection_timing`、`deleted_candidates` 及单事务快照 `get_run_snapshot` |
 | `web_backend/model_settings.py` | 统一不可变并发配置 `ConcurrencySettings`（读取并校验 `CLAW_VIEW_MAX_CONCURRENT_RUNS`，默认 `1`）及模型请求代理配置（`CLAW_VIEW_PROXY_ENABLED` / `CLAW_VIEW_PROXY_URL`） |
 | `web_backend/logging_config.py` / `metrics.py` | 结构化单行 JSON 日志与 Prometheus 指标定义（含 `claw_run_capacity`、`claw_run_available_slots`、`claw_model_capacity`、`claw_prescan_active`） |
 | `spire_fai_markers.py` | **PyMuPDF (`fitz`)** PDF 文字层 FAI/SPC 标记抽取（唯一临时文件原子落盘）、预扫描预计有效 FAI 统计与确定性 Stage 2 初始框生成（`schema_version=2`，保留历史文件名） |
 | `qwen_module_fai_pipeline.py` | 单页视觉流水线 CLI：加载 Stage 1 模块检测、基于标记生成 Stage 2 种子框、执行 Stage 3 视觉完整性扩框恢复并通过 JSONL 输出事件（含 `--seeds-only` 原图复用与零拷贝 RGB 内存优化） |
 | `stage1_module_detector.py` | Stage 1 视觉大模型整页内容模块划分（由 `qwen_module_fai_pipeline.py` 动态加载，也可独立盲测） |
 | `qwen_fai_cluster_detector.py` | 原生单次 VLM 集群检测脚本，当前仍被 `qwen_module_fai_pipeline.py` 复用其部分工具函数 |
-| `web_frontend/app/` | React 19 + Next.js 16 + TypeScript 前端：`/`（高科技极简门户页）、`/scan`（零遮挡高清晰扫描与复核工作台，含繁体排队等待时间与「正在完成圖紙資料」状态）、`/compare`（双版本差异线框占位页），新增 `theme.tsx` 统一提供「淺色極簡 / 深邃黑藍」双主题切换、`BrandMark` 与实时 `/api/health` 引擎就绪状态 |
+| `web_frontend/app/` | React 19 + Next.js 16 + TypeScript 前端：`session.tsx` / `session-state.ts`（首屏 JWT/URL 参数换取会话、清地址栏、主题应用与身份胶囊）、`/`（门户页，右栏替换为 `portal-history.tsx` 历史纪录列表）、`/scan`（协同扫描工作台，集成 `history-popover.tsx`、`change-log-drawer.tsx`、`run-sync.ts` SSE 同步、`collaboration.ts` 409 冲突弹窗、保存状态与校验标记）、`/compare`（占位页）与 `theme.tsx` 双主题切换 |
 | `web_frontend/app/scan/queue-wait.ts` | 排队位置、等待时长与收尾状态文案纯函数（适配 K=1 / K>1 及 `unknown`/`initial`/`live`/空闲槽位状态） |
-| `web_frontend/app/scan/ui-errors.ts` | 将已知接口错误转换为繁体提示，未知错误按操作显示提示，保留 HTTP 状态码和成功响应数据 |
+| `web_frontend/app/scan/ui-errors.ts` | 将已知接口错误转换为繁体提示，未知错误按操作显示提示，保留 HTTP 状态码、结构化 409 冲突载荷和成功响应数据 |
 | `web_frontend/app/scan/zoom-utils.ts` | 截图与图纸缩放纯函数：7 档倍率（`1×/1.75×/2.5×/3.5×/5.25×/7×/8.75×`）、图内点击循环与工具栏步进（`stepZoomIn`/`stepZoomOut`）、点击点中心锚点（`computePointAnchorScroll`，用于图内点击放大）与视口中心锚点（`computeViewportCenterAnchorScroll`，用于工具栏三键）滚动换算及 `1×` 基准适配尺寸 |
-| `nginx/default.conf` | Nginx 反向代理：`/api` 转发后端 `:8010`，其余转发前端 `:3030`（不暴露 `/metrics`，上传上限 1 GB） |
-| `Dockerfile` / `docker-compose.yml` / `docker-compose.dev.yml` | 多阶段构建（Python 3.11 后端 + Node 22 vinext 前端）、生产/监控编排与本地热重载开发编排 |
-| `run_claw_view.py` | 非 Docker 本地一键启动脚本（同时拉起 Uvicorn `:8010` 与 `npm run dev:local` `:3030`） |
+| `nginx/default.conf` | Nginx 反向代理：`/api/runs/*/events` 关闭 `proxy_buffering` 保障 SSE 实时送达，其余 `/api` 转发后端 `:8010`，页面转发前端 `:3030`（不暴露 `/metrics`，上传上限 1 GB） |
+| `Dockerfile` / `docker-compose.yml` / `docker-compose.dev.yml` | 多阶段构建（Python 3.11 后端 + Node 22 vinext 前端）、新增 PostgreSQL 服务（`${POSTGRES_IMAGE:-postgres:15-alpine}`）及持久化卷与健康检查的生产/监控/热重载编排 |
+| `run_claw_view.py` | 非 Docker 本地一键启动脚本（同时拉起 Uvicorn `:8010` 与 `npm run dev:local` `:3030`，自动提示中央 PostgreSQL 或本地访客隔离模式） |
 | `monitoring/` | Prometheus 抓取与告警规则（队列积压阈值随 `claw_run_capacity` 联动）、Grafana 数据源与仪表板预置配置 |
-| `tests/` | 16 个自动化测试文件 + `verify_pdf_markers.py` 标记核查脚本 |
+| `tests/` | 17 个自动化测试文件（含真实 PostgreSQL 16 端到端集成测试）+ `verify_pdf_markers.py` 标记核查脚本 |
 | `architecture.c4` & `Architecture/` | LikeC4 DSL 系统 L1–L4 架构模型及导出的静态架构图 |
 | `fai_xray.py` / `web/` | **非主链路残留**：`fai_xray.py`（旧 CPU OCR+OpenCV 方案）当前未被主流水线引用；`web/` 仅含旧 `.next` 开发缓存 |
 
@@ -92,7 +94,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 ## 3. 端到端核心流水线与并发模型
 
-1. **上传与去重恢复**：`POST /api/runs` 计算 PDF SHA-256，在锁保护下匹配历史最近相同文件（历史缺失哈希时现场补算）；命中直接恢复旧任务，否则新建任务进入 SQLite 队列。
+1. **上传与去重恢复**：`POST /api/runs` 流式校验 PDF 并计算 SHA-256。已登录用户在 PostgreSQL 事务内通过 `documents(sha256 UNIQUE)` 原子匹配共享文档并登记/刷新个人 `user_documents` 历史（命中且原始 PDF 损坏时用新文件自动修复，保留全部已有识别与人工校验数据，并删除本次重复临时文件），否则新建共享任务入队；访客完全不读写中央 PostgreSQL，直接路由至物理隔离的本地临时 SQLite（`web_data/guest_tmp/` + `web_data/guest_runs/`）按单次会话独立执行。
 2. **单参数 K 槽位并发调度与预扫描**：`TaskQueue` 由根目录 `.env` 唯一并发参数 `CLAW_VIEW_MAX_CONCURRENT_RUNS`（默认 `1`，已验证 `1～4`）驱动，内部维护协调线程、K 容量 PDF 执行池与 1 槽低优先级预扫描线程；原子领取（`BEGIN IMMEDIATE`）并登记 `attempt_id` 与 `run_attempts`，任意任务结束立即补槽，单任务异常隔离。排队中的 PDF 由低优先级线程提取 PyMuPDF 文字层并缓存 `spire_markers.json` 与预计点数，正式启动时直接复用已完成或进行中的同 PDF 提取任务。全部页面 Stage 3 与自动检验点字段抽取完成后立即写入终态并释放 PDF 槽位（让下一份排队 PDF 立即获得执行机会）；若首页标题/资料仍在后台运行，则在容量为 `K` 的首页池异步完成并自动回填（不突破 `3K` 模型上限），前端顶栏保持显示「正在完成圖紙資料」直至回填完毕。
 3. **PDF 预处理（每份 PDF 一次）**：
    - 仅读 5 字节头校验 PDF；Poppler `pdftoppm -png -cropbox` 逐页渲染页面 PNG（受最多 2 路渲染信号量背压，防止 4 并发同时渲染超大页面引发内存尖峰）；
@@ -114,11 +116,12 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 ## 4. 对外接口与运行入口速览
 
 - **前端路由**：`/`（产品首页）、`/scan`（扫描与复核工作台）、`/compare`（占位页）。
-- **前端显示**：三页界面中文统一为繁体（`zh-Hant`），保留图纸、识别值、人工输入和导出文件原文，且 `next.config.ts` 已配置 `devIndicators: false` 隐藏本地开发模式左下角 `N` 角标；全站升级为高科技极简双主题视觉体系（默认「淺色極簡」冷白瑞士画布，支持全站一键切换「深邃黑藍」深石墨蓝灰提亮底色 `#0d1117 / #111722 / #161d2a / #1b2332` + 全站 VS Code High Contrast 冰蓝 `#6fc3df` 边框体系，`localStorage['claw-view.theme.v1']` 持久化并由 `layout.tsx` 首屏防闪烁初始化）。首页 `/` 与 `/compare` 统一采用 `min(1580px, 90vw)` 宽屏舒展容器与一致的顶栏（左品牌标、居中胶囊导航 `總覽 / 智慧掃描 / 版本比較`、右侧探测 `GET /api/health` 的「視覺辨識引擎就緒」状态与双主题切换，切换页面顶栏零跳动）；首页主视觉采用极淡冷灰/冰蓝科技材质板（`clamp(410px, 50vh, 560px)`）展示「從圖紙到數據，從檢驗到交付。」与右侧不重叠 CAD 几何线框，右栏展示高阶产品简介与三步「檢驗流程」，下方双栏大缩略图入口进入 `/scan` 与 `/compare`；`/compare` 采用同尺度左右双栏展示三项能力预览与双版本差异线框板。`/scan` 最上方配备 `34px` 顶部导航条（左：下划线页签 `門戶頁 / 工作台 · 常規模式 / 工作台 · 審核模式 / 版本比較`，右：「淺色極簡 / 深邃黑藍」分段切换），其下为 `44px` 工作台顶栏（左：`Claw View / 目前 PDF 檔名` 面包屑，中：运行态「正在完成圖紙資料」/排队位置与等待时间/全图「檢驗點」进度与估时，右：带统一边框的「審核模式」/续跑/取消/选择 PDF 及圆形日/月主题切换键，不设 AI 扫光关闭开关）；默认左右分栏保持 **50 / 50 五五开**（分隔条支持 `30%–75%` 拖拽）。左侧「檢驗資訊」标题栏压缩为 `32px` 紧凑条，13 列检验表升级为高对比中性表体与精确 `<colgroup>` 列宽（最小宽 `848px`，表头 `11px` 完整无省略号、正文 `12px` 数值列强制等宽单行不折行、窄分栏平滑横滚并冻结左侧 `No.` 列，保留 `No.` 列右键一键删除与防闪回逻辑）。右侧 `.drawing-toolbar` 改为置于图纸视口外部上方的 **`36px` 独立停靠条**（左页码、右本页 `FAI / REFINED / 进度条 / 縮小·实时倍率·放大·1:1`），底部控制条（手动框选、三版「上一框選 / 下一框選」）停靠于视口外下方，画布去除 `20px` 网格底纹改为纯净哑光缓冲底色，确保 `1×–8.75×` 任意放大及滚动至顶部时**零遮挡图纸**（同步校准 `(16, 16)` 缩放内边距锚点，继续支持图内鼠标点击点中心缩放、工具栏视口中心缩放、纯放大镜 SVG 光标及审核模式原地锁定）。顶部「圖紙資料」栏、左表与审核字段区空值直接留白，AI 工程蓝（`#1d64b8` / 深色 `#60a5fa`）扫光轨/骨架微光/Stage 3 测绘框、图纸手动拖拽调整框精密深海青配色（`#0f766e` 标签与角点手柄、`#0d9488` 虚线框与 `rgba(13, 148, 136, 0.06)` 透底）及全站人工选中橙色（`--sig-sel`）语义分色在双主题下完整保留。
+- **前端显示**：三页界面中文统一为繁体（`zh-Hant`），保留图纸、识别值、人工输入和导出文件原文，且 `next.config.ts` 已配置 `devIndicators: false` 隐藏本地开发模式左下角 `N` 角标；全站升级为高科技极简双主题视觉体系（默认「淺色極簡」冷白瑞士画布，支持全站一键切换「深邃黑藍」深石墨蓝灰提亮底色 `#0d1117 / #111722 / #161d2a / #1b2332` + 全站 VS Code High Contrast 冰蓝 `#6fc3df` 边框体系，`localStorage['claw-view.theme.v1']` 持久化并由 `layout.tsx` 首屏防闪烁初始化，入口 `?theme=light|dark` 自动应用于本次标签页会话）。首页 `/` 与 `/compare` 统一采用 `min(1580px, 90vw)` 宽屏舒展容器与一致的顶栏（左品牌标、居中胶囊导航 `總覽 / 智慧掃描 / 版本比較`、右侧探测 `GET /api/health` 的「視覺辨識引擎就緒」状态、当前用户身份胶囊与双主题切换，切换页面顶栏零跳动）；首页主视觉采用极淡冷灰/冰蓝科技材质板（`clamp(410px, 50vh, 560px)`）展示「從圖紙到數據，從檢驗到交付。」与右侧不重叠 CAD 几何线框，右栏展示高阶产品简介并将原「檢驗流程」替换为「歷史紀錄」列表（`PortalHistory`，参考图二样式：顶部细分隔线、纪录笔数与 Admin 搜索/上传者筛选、文件名、校驗徽标、上传时间/页数/检验点/状态、右侧「繼續 ↗ / 開啟 ↗」直达 `/scan`、个人移除确认与访客空态提示），下方双栏大缩略图入口进入 `/scan` 与 `/compare`；`/compare` 采用同尺度左右双栏展示三项能力预览与双版本差异线框板。`/scan` 最上方配备 `34px` 顶部导航条（左：下划线页签 `門戶頁 / 工作台 · 常規模式 / 工作台 · 審核模式 / 版本比較`，右：用户身份胶囊与「淺色極簡 / 深邃黑藍」分段切换），其下为 `44px` 工作台顶栏（左：`Claw View / 目前 PDF 檔名` 面包屑 + `HistoryPopover` 快捷切换 + 保存状态/校验徽标，中：运行态「正在完成圖紙資料」/排队位置与等待时间/全图「檢驗點」进度与估时，右：Admin「變更紀錄」抽屉、带统一边框的「審核模式」/续跑/取消/选择 PDF 及圆形日/月主题切换键，不设 AI 扫光关闭开关），另内置 409 字段/图纸资料/截图冲突对比弹窗与共享图纸提示；默认左右分栏保持 **50 / 50 五五开**（分隔条支持 `30%–75%` 拖拽）。左侧「檢驗資訊」标题栏压缩为 `32px` 紧凑条，13 列检验表升级为高对比中性表体与精确 `<colgroup>` 列宽（最小宽 `848px`，表头 `11px` 完整无省略号、正文 `12px` 数值列强制等宽单行不折行、窄分栏平滑横滚并冻结左侧 `No.` 列，保留 `No.` 列右键一键删除与防闪回逻辑）。右侧 `.drawing-toolbar` 改为置于图纸视口外部上方的 **`36px` 独立停靠条**（左页码、右本页 `FAI / REFINED / 进度条 / 縮小·实时倍率·放大·1:1`），底部控制条（手动框选、三版「上一框選 / 下一框選」）停靠于视口外下方，画布去除 `20px` 网格底纹改为纯净哑光缓冲底色，确保 `1×–8.75×` 任意放大及滚动至顶部时**零遮挡图纸**（同步校准 `(16, 16)` 缩放内边距锚点，继续支持图内鼠标点击点中心缩放、工具栏视口中心缩放、纯放大镜 SVG 光标及审核模式原地锁定）。顶部「圖紙資料」栏、左表与审核字段区空值直接留白，AI 工程蓝（`#1d64b8` / 深色 `#60a5fa`）扫光轨/骨架微光/Stage 3 测绘框、图纸手动拖拽调整框精密深海青配色（`#0f766e` 标签与角点手柄、`#0d9488` 虚线框与 `rgba(13, 148, 136, 0.06)` 透底）及全站人工选中橙色（`--sig-sel`）语义分色在双主题下完整保留。
 - **后端核心 API**：
-  - 任务生命周期：`GET /api/health`（附带 `max_concurrent_runs`、`active_runs`、`available_slots`、`queued_runs`、`model_concurrency_limit`）、`POST /api/runs`、`GET /api/runs/{run_id}`（单事务快照返回 `records`、`queue_wait`、`queue_position` 及含 `progress.inspection`/`progress.finalizing_metadata` 的 `progress`）、`POST /api/runs/{run_id}/resume`、`POST /api/runs/{run_id}/cancel`、`DELETE /api/runs/{run_id}`
-  - 复核与编辑：`PATCH /api/runs/{run_id}/metadata`、`PATCH /api/runs/{run_id}/records/{record_id}`、`DELETE /api/runs/{run_id}/records/{record_id}`、`PUT /api/runs/{run_id}/records/{record_id}/crop`、`POST /api/runs/{run_id}/records/{record_id}/crop/history`、`POST /api/runs/{run_id}/pages/{page_index}/audit/detect`、`POST /api/runs/{run_id}/records/{record_id}/extraction/retry`
-  - 图像与导出：`GET /api/runs/{run_id}/pages/{page_index}`、`GET .../records/{record_id}/crop`、`GET .../progress/{page_index}/overview`、`GET .../progress/{page_index}/modules/{module_index}[/source]`、`GET /api/runs/{run_id}/export.xlsx`、`GET /api/runs/{run_id}/export-images.zip`
+  - 认证与会话：`POST /api/auth/session`（JWT/URL 查询参数换取 Cookie 与 `context_id`，无身份进访客）、`GET /api/auth/me`、`POST /api/auth/logout`
+  - 历史与任务生命周期：`GET /api/health`（附带并发槽位与中央数据库状态）、`GET /api/runs`（分页 History，普通用户仅本人、Admin 全部且可筛选、访客恒空）、`POST /api/runs`（已登录全局 SHA-256 原子去重共享；访客物理隔离至本地临时区）、`GET /api/runs/{run_id}`（单事务快照，按本人上传文件名展示）、`GET /api/runs/{run_id}/events`（SSE 实时同步）、`POST /api/runs/{run_id}/resume`、`POST /api/runs/{run_id}/cancel`（多人共用时普通用户退出等待，Admin 支持 `?force=true` 全局停止）、`DELETE /api/history/{document_id}`（仅隐藏本人历史，保留中央共享成果）、`DELETE /api/admin/documents/{document_id}`（Admin 专用永久删除）、`DELETE /api/runs/{run_id}`（仅访客删本人临时任务或 Admin）
+  - 协同复核、校验与审计：`PATCH /api/runs/{run_id}/metadata`、`PATCH /api/runs/{run_id}/records/{record_id}`、`DELETE /api/runs/{run_id}/records/{record_id}`、`PUT /api/runs/{run_id}/records/{record_id}/crop`、`POST /api/runs/{run_id}/records/{record_id}/crop/history`（均支持版本校验与结构化 HTTP 409 冲突返回）、`POST /api/runs/{run_id}/pages/{page_index}/audit/detect`、`POST /api/runs/{run_id}/records/{record_id}/extraction/retry`、`POST /api/runs/{run_id}/verify`、`GET /api/runs/{run_id}/changes`、`POST /api/runs/{run_id}/changes/{change_id}/restore`
+  - 图像与导出（均受 Cookie + `ctx` 鉴权，导出按本人上传文件名命名）：`GET /api/runs/{run_id}/pages/{page_index}`、`GET .../records/{record_id}/crop`、`GET .../progress/{page_index}/overview`、`GET .../progress/{page_index}/modules/{module_index}[/source]`、`GET /api/runs/{run_id}/export.xlsx`、`GET /api/runs/{run_id}/export-images.zip`
   - 监控端点：`GET /metrics`（仅 Docker 内网可访问，Nginx 不对外转发）
 - **启动方式**：
   - 生产 Docker：`docker compose up --build`（宿主机入口默认 `:3030`，由 `CLAW_VIEW_FRONTEND_PORT` 控制）
@@ -129,9 +132,10 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 ## 5. 测试与验证覆盖
 
-`web_frontend/tests/ui-errors.test.mjs`、`manual-audit.test.mjs`、`zoom-utils.test.mjs` 和 `queue-wait.test.mjs` 共 21 项前端测试，覆盖繁体错误提示、响应处理、手动选框最小尺寸、独立请求标识、异步更新合并、逐级循环缩放与锚点换算，以及 K=1/K>1 排队等待文案与「正在完成圖紙資料」收尾态。
+`web_frontend/tests/ui-errors.test.mjs`、`manual-audit.test.mjs`、`zoom-utils.test.mjs`、`queue-wait.test.mjs` 和 `session-collab.test.mjs` 共 25 项前端测试，覆盖繁体错误提示、响应处理、URL/JWT 入口解析与清参、409 版本冲突解析与快照序保护、手动选框最小尺寸、独立请求标识、异步更新合并、逐级循环缩放与锚点换算，以及 K=1/K>1 排队等待文案与「正在完成圖紙資料」收尾态。
 
-位于 `tests/`，共 108 项自动化测试覆盖核心流水线与后端回归：
+位于 `tests/`，共 119 项自动化测试（含真实 PostgreSQL 16 实例端到端集成测试）覆盖核心流水线与后端回归：
+- `test_shared_collaboration.py`：SQLite 与真实 `postgres:16-alpine` 双端验证 URL 查询/JWT 验签与拒错、访客物理隔离零触碰中央库、4 并发 `ON CONFLICT(sha256)` 全局去重、独立 History 排序/搜索/隐藏与按本人文件名导出、字段/图纸资料/截图 409 冲突检测、校验态流转、`change_logs` 审计与 Admin 单条/删行恢复、共享取消与永久删除、真实 PG `LISTEN/NOTIFY` 扇出及子进程凭证白名单隔离
 - `test_queue_estimator.py`：`CLAW_VIEW_MAX_CONCURRENT_RUNS` 校验、K=1～4 2,000 组随机最小堆估时交叉验证、`partial_failed` 历史样本、0 点图纸与取消中槽位兜底、剔除异步标题拖尾及旧库无损增量迁移
 - `test_multi_pdf_concurrency.py`：本地模拟 HTTP 模型服务实测 K=1（峰值 ≤ 3）与 K=4（4 并发 + 第 5 份排队 + 人工插队，峰值 ≤ 12）、多 PDF 轮转公平性、版本安全取消、单任务失败隔离、预扫描缓存复用、仅剩首页标题时立即释放槽位给下一份 PDF（首页池严格 ≤ K）与取消/删目录安全、快速取消/续跑轮次防护及 4 份大图并发内存压测
 - `test_spire_markers.py` / `verify_pdf_markers.py`：PyMuPDF 文字层抽取、页面旋转映射、几何去重与真图核查
@@ -152,15 +156,16 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 ## 6. 已知限制、技术债与待办
 
 1. **版本对比功能未开发**：`/compare` 页面目前仅展示繁体中文占位说明。
-2. **单进程架构约束**：依赖 SQLite + 文件锁（`scheduler.lock`）与进程内指标，不可通过增加 Uvicorn worker 或多后端实例水平扩展。
+2. **单进程架构约束**：中央业务库已迁移至 PostgreSQL，但后台任务调度仍依赖文件锁（`scheduler.lock`）、进程内执行池与进程内指标，暂不建议直接通过增加 Uvicorn worker 或多后端实例水平扩展。
 3. **监控告警未接通知渠道**：Prometheus 已配置 `alerts.yml`，但尚未配置 Alertmanager 推送目标。
 4. **命名与遗留文件**：`spire_fai_markers.py` 及相关日志/参数名（`--spire-markers`、`spire_extraction.log`）因历史兼容性仍沿用 `spire` 前缀，实际底层已切换为 PyMuPDF；`fai_xray.py` 与 `web/` 属于未清理历史残留。
-5. **浏览器界面实测待补**：新版双主题（「淺色極簡 / 深邃黑藍」）全站观感、`/scan` 顶部停靠工具栏在高倍缩放下的零遮挡表现、左表 `min-width: 848px` 横向滚动与冻结 `No.` 列交互、`/scan` 顶栏在长文件名与窄屏（≤1260px / ≤1050px / ≤900px / ≤540px）下的折行表现、审核模式右拖黄框实时联动及 AI 工程蓝 `100cqi` 扫光轨尚未完成真机浏览器实测。
+5. **浏览器界面实测待补**：新版双主题、门户 `/` 右栏 History 交互、URL/JWT 入口跳转及双窗口 SSE 协同同步、`/scan` 顶部停靠工具栏在高倍缩放下的零遮挡表现、左表 `min-width: 848px` 横向滚动与冻结 `No.` 列交互及长文件名窄屏折行表现待用户在运行 Docker Compose 服务后进行真机浏览器体验核查。
 
 ---
 
 ## 7. 最近关键里程碑
 
+- **2026-12-30 · PostgreSQL 共享图纸库、URL/JWT 身份识别、访客物理隔离与首页 History**：新增 `web_backend/postgres.py`、`postgres_001.sql`、`auth.py` 并升级 `store.py`、`queue_estimator.py`、`task_queue.py`、`orchestrator.py`、`page1_layout.py`、`app.py`，正式共享库直接启用 PostgreSQL（Compose 默认 `${POSTGRES_IMAGE:-postgres:15-alpine}`，不迁移旧 SQLite），以 `documents(sha256 UNIQUE)` 实现全局去重与共享校正、`user_documents` 维护独立 History 及按本人上传文件名导出、`change_logs` 与字段/图纸资料/截图版本号提供 HTTP 409 冲突保护与 Admin 恢复、单连接 `LISTEN/NOTIFY` + SSE 提供实时协同同步，访客则物理隔离在本地临时 SQLite（`web_data/guest_tmp/` + `web_data/guest_runs/`）完全不读写中央库；前端接入 `session.tsx`、`portal-history.tsx`（替换首页 `/` 右栏原「檢驗流程」为参考图二样式的 History 列表）、`history-popover.tsx`、`change-log-drawer.tsx`、`run-sync.ts` 与 409 冲突弹窗，同步新增 Compose PostgreSQL 服务与 Nginx SSE 零缓冲配置（后端 119/119 含真实 PostgreSQL 集成测试、前端 25/25 单测、`tsc`、`eslint`、`next build` 与 `docker compose config` 全部通过）。
 - **2026-12-29 · 拖拽调整框配色升级为精密深海青**：将 `/scan` 图纸手动拖拽调整框（`.inline-crop-box` / `.inline-crop-label` / `.crop-handle`）由原橙/黄/黑三色组合统一调整为精密深海青（标签与角点手柄 `#0f766e`、虚线边框 `#0d9488`、底色 `rgba(13, 148, 136, 0.06)`、外描边 `rgba(17, 94, 89, 0.22)`），框体几何结构及全站 `--sig-sel` 保持不变（前端 21/21 单测、`tsc`、`eslint` 与 Next.js 构建全部通过）。
 - **2026-12-29 · 门户与对比页宽屏比例校准、审核按钮边框对齐与隐藏开发角标**：将 `/` 与 `/compare` 主容器统一扩宽至 `min(1580px, 90vw)` 并等比放大主视觉板与排版，`/compare` 升级为与首页呼应的左右双栏并补齐顶栏 `EngineStatusBadge`；`/scan` 顶栏「審核模式」按钮补齐与相邻操作一致的边框；`web_frontend/next.config.ts` 新增 `devIndicators: false` 隐藏本地开发左下角 `N` 角标（前端 21/21 单测、`tsc`、`eslint` 与 Next.js 构建全部通过）。
 - **2026-12-29 · 深邃黑藍主题提亮与工作台顶部双层导航条**：提亮 `html[data-theme='dark']` 表面阶梯（`#0d1117 / #111722 / #161d2a / #1b2332`）并将全站深色边框统一为 VS Code High Contrast 冰蓝 `#6fc3df` 体系；`/scan` 顶部新增 `34px` 下划线页签导航条（`門戶頁 / 工作台 · 常規模式 / 工作台 · 審核模式 / 版本比較` + 「淺色極簡 / 深邃黑藍」分段切换），其下 `44px` 工作台顶栏改为 `Claw View / 目前檔名` 面包屑与圆形 `ThemeIconToggle`（前端 21/21 单测、`tsc`、`eslint` 与 Next.js 构建全部通过）。

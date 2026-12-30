@@ -1,5 +1,47 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-30：PostgreSQL 共享图纸库、URL/JWT 身份识别、访客隔离与首页 History
+
+### 改动方案
+
+按照批准的 5 阶段方案落地，不迁移旧 SQLite 历史数据，正式共享库直接启用 PostgreSQL，访客使用物理隔离的本地临时 SQLite，涉及以下模块：
+
+1. **PostgreSQL 持久层与双存储架构（新增 `web_backend/postgres.py`、`web_backend/postgres_001.sql`；改造 `web_backend/store.py`、`web_backend/queue_estimator.py`、`web_backend/task_queue.py`、`web_backend/orchestrator.py`）**：
+   - `postgres.py` 实现 `PostgresRow`、`PostgresConnection`（安全 `?` → `%s` 绑定转换）、`psycopg_pool.ConnectionPool` 连接池、基于 `pg_advisory_xact_lock` 与 `claw_schema_migrations` 的版本化纯 SQL 迁移（不引入 Alembic/ORM），以及单连接常驻 `PgNotificationHub`（1 条独立 `LISTEN claw_document_changed` 连接 + 断线指数退避重连 + 内存按 `run_id` 扇出，SQLite 测试态降级内存扇出）。
+   - `postgres_001.sql` 一次性定义完整正式库表结构：`users`、`auth_sessions`、`documents`（`sha256 UNIQUE`、`storage_path`、`current_run_id`、`data_version`、`verification_status`）、`user_documents`（`UNIQUE(username, document_id)`、`uploaded_filename`、`last_uploaded_at`、`hidden_at`）、`change_logs`（含删行快照支持恢复）、扩展后的 `runs`（`document_id`、`data_version`、`metadata_versions`、`verification_status`）与 `records`（`row_version`、`field_versions`、`last_modified_by`、`last_modified_at`），以及其余 7 张既有任务/进度/截图表。
+   - `store.py` 重构为支持 PostgreSQL 与本地 SQLite 双驱动：统一 `transaction(run_id=..., record_id=..., snapshot=...)` 锁顺序，新增用户/会话、并发原子 `register_or_match_document`（`INSERT ... ON CONFLICT (sha256)`）、分页 History 查询与个人隐藏、字段/图纸资料/截图/删行乐观锁校验（抛结构化 `VersionConflictError`）、`change_logs` 记录与管理员恢复、`verification_status` 切换，以及访客过期清理。
+   - `task_queue.py` 扩展支持同时调度中央库（`central_store`）与访客隔离库（`guest_store`），共用同一套 `K` 槽位执行池（模型请求严格 `≤ 3K`），并后台定期清理过期访客任务与临时目录；`orchestrator.py` 增加 `_worker_environment()` 白名单隔离，防止向 PDF/VLM 子进程透传数据库密码与 JWT 密钥。
+2. **认证会话与全接口鉴权（新增 `web_backend/auth.py`；改造 `web_backend/app.py`）**：
+   - `auth.py` 实现 JWT（PyJWT，算法白名单默认 `HS256`，兼容无 `exp` 载荷，验签失败明确拒绝不降级）与 URL 查询参数（`username`/`user_name`、`display_name`、`email`、`groups` URL 解码拆分、`user=admin`、`theme`）解析，签发 `HttpOnly; SameSite=Lax` Cookie + 标签页级 `context_id`；访客使用独立 HMAC 签名临时会话，全程仅路由至 `GUEST_STORE` 与 `web_data/guest_runs/`，零触碰 PostgreSQL。
+   - `app.py` 新增 `/api/auth/session`、`/api/auth/me`、`/api/auth/logout`、`GET /api/runs`（分页 History）、`DELETE /api/history/{document_id}`、`GET /api/runs/{id}/events`（SSE + 25s 心跳 + `X-Accel-Buffering: no`）、`POST /api/runs/{id}/verify`、`GET /api/runs/{id}/changes`、`POST /api/runs/{id}/changes/{change_id}/restore`、`DELETE /api/admin/documents/{document_id}`；全部既有接口（含图片、编辑、重截、删行、续跑、取消、导出）接入统一会话鉴权（图片与 SSE 支持 Cookie + `ctx` 参数）、本人上传文件名展示/导出、共享取消规则及 409 版本冲突结构化返回，并收紧 CORS 配置。
+3. **前端会话、首页 History 与工作台协同（新增 `web_frontend/app/session.tsx`、`web_frontend/app/session-state.ts`、`web_frontend/app/portal-history.tsx`、`web_frontend/app/scan/collaboration.ts`、`web_frontend/app/scan/run-sync.ts`、`web_frontend/app/scan/history-popover.tsx`、`web_frontend/app/scan/change-log-drawer.tsx`；改造 `layout.tsx`、`theme.tsx`、`page.tsx`、`compare/page.tsx`、`scan/page.tsx`、`scan/ui-errors.ts`、`globals.css`）**：
+   - `layout.tsx` 与 `session.tsx` 首屏解析 URL `jwt` / 查询参数并换取会话，立即 `history.replaceState` 清除地址栏参数、应用 `theme` 配色、清理旧无归属 `localStorage` 任务指针；顶栏展示当前用户身份胶囊与登出。
+   - 首页 [page.tsx](file:///Users/macsuper/Desktop/development_stage/Vision_Ironman_Max/web_frontend/app/page.tsx) 右栏原「檢驗流程」位置替换为 `PortalHistory`（参考图二布局：标题与笔数、Admin 筛选搜索、文件名/时间/检验点进度/状态/已校驗/上传者、点击「繼續 ↗ / 開啟 ↗」直达 `/scan`、个人移除确认、访客空态提示）。
+   - `/scan` 接入轻量 History 快捷切换、保存状态提示、共享图纸首访轻提示、已校驗按钮、409 冲突对比弹窗（「使用最新數值 / 確認覆蓋」）、SSE 实时同步（防乱序快照覆盖）及 Admin 变更记录与单条恢复抽屉。
+4. **部署与开发配置（`web_backend/requirements.txt`、`docker-compose.yml`、`docker-compose.dev.yml`、`nginx/default.conf`、`run_claw_view.py`）**：
+   - 后端依赖新增 `psycopg[binary,pool]` 与 `PyJWT`；Compose 新增 `postgres:16-alpine` 服务及持久化卷与健康检查；Nginx 为 `/events` 路由关闭 `proxy_buffering`；`run_claw_view.py` 兼容本地带/不带 PostgreSQL 启动。
+
+### 验证计划
+
+- 后端新增认证/JWT/查询参数/访客物理隔离/全局 SHA-256 并发去重/History 排序与隐藏/字段与图纸资料与截图 409 冲突/变更日志与 Admin 恢复/SSE 通知及 PostgreSQL 驱动测试，同步适配并运行全量既有 108 项回归测试（含真实 PostgreSQL 实例集成测试，视环境可用性）。
+- 前端新增会话解析、版本冲突合并与同步纯函数单测，运行全量前端测试、`tsc --noEmit`、`npm run lint` 与 `next build --webpack`。
+
+### 实施结果与验证
+
+- 实际落地额外将 `web_backend/page1_layout.py` 子进程环境变量同步改为白名单隔离，并在 `web_backend/auth.py` 中对 `PyJWT` 不可用的纯离线环境提供等时间 `HMAC-SHA256/384/512` 回退验签，同时兼容不含 `exp` 与含 URL 编码 `groups` 的上游 JWT 载荷；未携带新 URL 参数的页面刷新自动复用现有有效会话 Cookie，登出或跨标签页切换身份通过 `X-Claw-Context` 隔离即时失效旧会话。`docker-compose.yml` 中的 PostgreSQL 服务已适配服务器本地镜像为 `${POSTGRES_IMAGE:-postgres:15-alpine}`（兼容官方 `postgres:12`～`17`）。
+- 前端新增 `web_frontend/app/portal-history.tsx` 直接替换门户首页 `/` 右栏原「檢驗流程」区块（呈现文件名、页数/检验点/标题栏状态/校驗徽标、Admin 上传者信息与搜索筛选、「繼續 ↗ / 開啟 ↗」直达 `/scan`、个人移除确认与访客空态提示），并在 `/scan` 顶栏同步提供 `HistoryPopover`、实时保存态、`verify` 切换、409 冲突对比弹窗与 Admin `ChangeLogDrawer`（含单条恢复与永久删除共享图纸）。
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `CLAW_VIEW_TEST_DATABASE_URL=... python3 -m pytest -q tests/`（对接真实 `postgres:16-alpine` 实例 + `psycopg` + `PyJWT` + 本地模拟 VLM 并发压测） | **119/119 通过**（0 失败 / 0 跳过；含新增 `tests/test_shared_collaboration.py` 11 项测试，覆盖 SQLite + 真实 PostgreSQL 16 双端端到端：URL 查询与 JWT 验签/拒错、访客物理隔离零触碰中央库、4 并发 `ON CONFLICT(sha256)` 原子去重、History 权限与按用户文件名导出、同/异字段 409 冲突、校验态流转、变更日志与 Admin 字段/元数据/删行恢复、共享取消与永久删除、真实 PG `LISTEN/NOTIFY` 及子进程凭证隔离） |
+| `cd web_frontend && node --test tests/*.test.mjs` | **25/25 通过**（含新增 `tests/session-collab.test.mjs` 4 项单测） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（5/5 静态页面含 `/`、`/scan`、`/compare` 全部预渲染通过） |
+| `docker compose config --quiet` | 通过（默认 `postgres:15-alpine`、支持 `POSTGRES_IMAGE` 覆盖与依赖拓扑校验通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+| 浏览器真机交互核查 | 待用户在启动 Docker Compose (`postgres` + `backend` + `frontend` + `proxy`) 后直接体验门户 `/` 右栏 History、JWT/URL 入口跳转及双窗口 SSE 协同同步 |
+
 ## 2026-12-29：拖拽调整框配色改为精密深海青
 
 ### 改动方案

@@ -15,6 +15,11 @@ load_dotenv(PROJECT_DIR / ".env")
 
 
 def main() -> int:
+    db_url = os.environ.get("CLAW_VIEW_DATABASE_URL", "").strip()
+    if db_url:
+        print("[Claw View] Central DB: PostgreSQL configured (CLAW_VIEW_DATABASE_URL)")
+    else:
+        print("[Claw View] Central DB: CLAW_VIEW_DATABASE_URL not set — running in isolated guest mode (start `docker compose up -d postgres` and set CLAW_VIEW_DATABASE_URL for shared accounts/History)")
     processes = [
         subprocess.Popen(
             [

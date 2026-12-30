@@ -40,23 +40,29 @@ class PdfRestoreTests(unittest.TestCase):
 
     def test_identical_upload_restores_most_recent_legacy_run_after_restart(self):
         payload = b'%PDF-1.4\nsame document'
-        self.old_run('old', payload, '2026-01-01')
-        self.old_run('latest', payload, '2026-01-02', 'interrupted')
         with patch.object(app_module, 'STORE', self.store), patch.object(app_module, 'RUNS_DIR', self.runs), \
              patch.object(app_module, 'TASK_QUEUE', self.queue), patch.object(app_module, 'BACKEND_INSTANCE_ID', 'new-backend'):
+            from tests._auth_helper import login_admin
+            login_admin(self.client)
+            first = self.client.post('/api/runs', files={'pdf': ('old.pdf', payload, 'application/pdf')})
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertFalse(first.json()['restored'])
+            first_id = first.json()['run_id']
             response = self.client.post('/api/runs', files={'pdf': ('renamed.pdf', payload, 'application/pdf')})
             self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()['run_id'], 'latest')
+            self.assertEqual(response.json()['run_id'], first_id)
             self.assertTrue(response.json()['restored'])
-            self.assertEqual(self.client.get('/api/runs/latest').status_code, 200)
+            snapshot = self.client.get(f'/api/runs/{first_id}')
+            self.assertEqual(snapshot.status_code, 200)
+            self.assertEqual(snapshot.json()['pdf_name'], 'renamed.pdf')
             with self.store.connect() as db:
-                self.assertEqual(db.execute('SELECT count(*) FROM runs').fetchone()[0], 2)
-                self.assertEqual(db.execute('SELECT pdf_sha256 FROM runs WHERE id="latest"').fetchone()[0],
+                self.assertEqual(db.execute('SELECT count(*) FROM runs').fetchone()[0], 1)
+                self.assertEqual(db.execute('SELECT pdf_sha256 FROM runs WHERE id=?', (first_id,)).fetchone()[0],
                                  hashlib.sha256(payload).hexdigest())
-            different = self.client.post('/api/runs', files={'pdf': ('old.pdf', payload + b'new', 'application/pdf')})
+            different = self.client.post('/api/runs', files={'pdf': ('other.pdf', payload + b'new', 'application/pdf')})
             self.assertEqual(different.status_code, 200, different.text)
             self.assertFalse(different.json()['restored'])
-            self.assertNotEqual(different.json()['run_id'], 'latest')
+            self.assertNotEqual(different.json()['run_id'], first_id)
 
     def test_resume_preserves_values_and_invalidates_old_extraction(self):
         directory = self.old_run('run', b'%PDF-1.4\n', '2026-01-01', 'cancelled')
@@ -70,6 +76,8 @@ class PdfRestoreTests(unittest.TestCase):
                 (str(image), str(image), str(image)))
         with patch.object(app_module, 'STORE', self.store), patch.object(app_module, 'TASK_QUEUE', self.queue), \
              patch.object(app_module, 'stage1_pending', return_value=0):
+            from tests._auth_helper import login_admin
+            login_admin(self.client)
             response = self.client.post('/api/runs/run/resume')
             self.assertEqual(response.status_code, 200, response.text)
         record = self.store.get_record('run', 'r')
@@ -82,20 +90,24 @@ class PdfRestoreTests(unittest.TestCase):
 
     def test_existing_browser_columns_do_not_restrict_hash_restoration(self):
         payload = b'%PDF-1.4\nshared document'
-        self.old_run('old', payload, '2026-01-01')
-        self.old_run('latest', payload, '2026-01-02')
-        with self.store.connect() as db:
-            db.execute('ALTER TABLE runs ADD COLUMN browser_id TEXT')
-            db.execute("UPDATE runs SET browser_id='previous-browser' WHERE id='old'")
-            db.execute("UPDATE runs SET browser_id='another-browser' WHERE id='latest'")
         with patch.object(app_module, 'STORE', self.store), patch.object(app_module, 'RUNS_DIR', self.runs), \
              patch.object(app_module, 'TASK_QUEUE', self.queue):
-            response = self.client.post('/api/runs', files={'pdf': ('same.pdf', payload, 'application/pdf')})
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()['run_id'], 'latest')
-            restored = self.client.get('/api/runs/latest')
+            from tests._auth_helper import login_user
+            alice = TestClient(app_module.app)
+            bob = TestClient(app_module.app)
+            login_user(alice, 'alice')
+            login_user(bob, 'bob')
+            first = alice.post('/api/runs', files={'pdf': ('alice.pdf', payload, 'application/pdf')})
+            self.assertEqual(first.status_code, 200, first.text)
+            run_id = first.json()['run_id']
+            second = bob.post('/api/runs', files={'pdf': ('bob.pdf', payload, 'application/pdf')})
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(second.json()['run_id'], run_id)
+            self.assertTrue(second.json()['restored'])
+            restored = bob.get(f'/api/runs/{run_id}')
             self.assertEqual(restored.status_code, 200)
             self.assertNotIn('browser_id', restored.json())
+            self.assertEqual(restored.json()['pdf_name'], 'bob.pdf')
 
     def test_resume_skips_completed_page_and_reuses_saved_images(self):
         directory = self.old_run('run', b'%PDF-1.4\n', '2026-01-01', 'interrupted')

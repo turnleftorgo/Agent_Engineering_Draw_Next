@@ -1,4 +1,4 @@
-"""K-slot min-heap queue wait estimator using a read-only SQLite snapshot."""
+"""K-slot min-heap queue wait estimator using a read-only database snapshot."""
 from __future__ import annotations
 
 import heapq
@@ -7,6 +7,11 @@ import sqlite3
 from dataclasses import dataclass
 from statistics import median
 from typing import Any, Sequence
+
+from .postgres import PostgresConnection, PostgresRow
+
+Connection = sqlite3.Connection | PostgresConnection
+Row = sqlite3.Row | PostgresRow
 
 
 INSPECTION_SAMPLE_SIZE = 10
@@ -62,8 +67,8 @@ def simulate_slot_wait(
 
 
 def _load_reference_timing(
-    db: sqlite3.Connection,
-    active_rows: list[sqlite3.Row],
+    db: Connection,
+    active_rows: list[Row],
     max_concurrent_runs: int,
 ) -> _ReferenceTiming:
     load = max(1, min(max(1, max_concurrent_runs), len(active_rows)))
@@ -178,7 +183,7 @@ def _load_reference_timing(
 
 
 def _estimate_slot_duration(
-    row: sqlite3.Row,
+    row: Row,
     reference: _ReferenceTiming,
 ) -> tuple[float | None, bool]:
     """Estimate remaining slot occupancy (seconds) and whether it is calibrated."""
@@ -265,7 +270,7 @@ def _estimate_slot_duration(
 
 
 def estimate_queue_wait(
-    db: sqlite3.Connection,
+    db: Connection,
     run_id: str,
     max_concurrent_runs: int,
 ) -> dict[str, Any] | None:
@@ -277,16 +282,21 @@ def estimate_queue_wait(
     if target is None:
         return None
 
+    elapsed_sql = (
+        "GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - a.started_at::timestamptz)))"
+        if isinstance(db, PostgresConnection)
+        else "MAX(0, COALESCE((julianday('now') - julianday(a.started_at)) * 86400, 0))"
+    )
     rows = db.execute(
-        """SELECT r.id, r.status, r.resume_requested, r.plan_ready, r.prescan_status,
+        f"""SELECT r.id, r.status, r.resume_requested, r.plan_ready, r.prescan_status,
                   r.estimated_points, r.estimated_pages, r.total_pages,
                   (r.status <> 'queued' OR a.started_at IS NOT NULL) AS occupied,
                   a.preprocess_seconds, a.metadata_seconds,
-                  MAX(0, COALESCE((julianday('now') - julianday(a.started_at)) * 86400, 0)) AS elapsed,
+                  {elapsed_sql} AS elapsed,
                   t.run_id AS timing_id, t.seconds_per_point, t.completed_in_attempt,
                   COUNT(p.candidate_key) AS total,
-                  COALESCE(SUM(p.state = 'completed'), 0) AS completed,
-                  COALESCE(SUM(p.state = 'failed'), 0) AS failed
+                  COUNT(CASE WHEN p.state = 'completed' THEN 1 END) AS completed,
+                  COUNT(CASE WHEN p.state = 'failed' THEN 1 END) AS failed
            FROM runs r
            LEFT JOIN run_attempts a ON a.run_id = r.id AND a.attempt_id = r.attempt_id AND a.finished_at IS NULL
            LEFT JOIN inspection_timing t ON t.run_id = r.id
@@ -296,7 +306,10 @@ def estimate_queue_wait(
                OR (a.run_id IS NULL AND r.status IN ('rendering', 'processing', 'extracting', 'cancelling'))
                OR (r.status = 'queued' AND r.delete_when_done = 0 AND (r.created_at < ? OR (r.created_at = ? AND r.id < ?)))
            )
-           GROUP BY r.id
+           GROUP BY r.id, r.status, r.resume_requested, r.plan_ready, r.prescan_status,
+                    r.estimated_points, r.estimated_pages, r.total_pages,
+                    a.started_at, a.preprocess_seconds, a.metadata_seconds,
+                    t.run_id, t.seconds_per_point, t.completed_in_attempt
            ORDER BY r.created_at ASC, r.id ASC""",
         (run_id, target["created_at"], target["created_at"], run_id),
     ).fetchall()
