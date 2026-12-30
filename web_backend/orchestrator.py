@@ -932,7 +932,15 @@ def process_pdf_run(
         run_log(run_id, "cancellation requested")
     except Exception as exc:
         store.update_run(run_id, attempt_id=attempt_id, status="failed", error=f"{type(exc).__name__}: {exc}")
-        run_log(run_id, f"run failed: {type(exc).__name__}: {exc}")
+        logger.error(
+            f"run failed: {type(exc).__name__}: {exc}",
+            extra={
+                "event": "run_failed",
+                "component": "ORCHESTRATOR",
+                "run_id": run_id,
+                "error_type": type(exc).__name__,
+            },
+        )
     finally:
         if attempt_id is None:
             # Standalone invocation (outside TaskQueue) finalizes cancellation/deletion directly.

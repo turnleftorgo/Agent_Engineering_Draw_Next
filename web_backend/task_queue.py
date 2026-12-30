@@ -13,7 +13,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .extraction import (
     cancel_queued_extractions,
@@ -39,6 +39,7 @@ from .orchestrator import (
     wait_for_stage1,
 )
 from .page1_layout import PIPELINE_STOPPING
+from .queue_estimator import queue_order_key
 from .store import ScanStore
 
 
@@ -220,14 +221,30 @@ class TaskQueue:
                     self._sync_slot_metrics()
                     while not self.stopping.is_set() and self.available_slots() > 0:
                         claimed_any = False
-                        for target_store, runs_subdir in self._stores():
+                        stores = self._stores()
+                        if len(stores) > 1:
+                            candidates: list[tuple[tuple[Any, ...], ScanStore, str]] = []
+                            for target_store, runs_subdir in stores:
+                                peek = target_store.peek_next_queued()
+                                if peek is not None:
+                                    created_at, next_run_id = peek
+                                    candidates.append((queue_order_key(created_at, next_run_id), target_store, runs_subdir))
+                            candidates.sort(key=lambda item: item[0])
+                            ordered_stores = [(st, sub) for _, st, sub in candidates]
+                        else:
+                            ordered_stores = stores
+                        for target_store, runs_subdir in ordered_stores:
                             if self.stopping.is_set() or self.available_slots() <= 0:
                                 break
                             other_active = self.active_run_count() - self._active_count_for_store(target_store)
                             store_cap = max(0, self.max_concurrent_runs - other_active)
                             if store_cap <= 0:
                                 continue
-                            claimed = target_store.claim_next_queued_attempt(store_cap)
+                            claimed = target_store.claim_next_queued_attempt(
+                                store_cap,
+                                concurrency_limit=self.max_concurrent_runs,
+                                external_active=other_active,
+                            )
                             if claimed is not None:
                                 run_id, attempt_id = claimed
                                 self._dispatch_attempt(target_store, runs_subdir, run_id, attempt_id)
@@ -391,20 +408,22 @@ class TaskQueue:
                 self.prescan_wakeup.clear()
                 if self.available_slots() > 0:
                     time.sleep(0.05)
-                any_pending = False
+                pending_all: list[tuple[tuple[Any, ...], ScanStore, str, Path, Path]] = []
                 for target_store, _ in self._stores():
-                    pending = target_store.queued_prescans()
-                    if not pending:
-                        continue
-                    any_pending = True
-                    for run_id, pdf_path, run_dir in pending:
-                        if self.stopping.is_set() or self.available_slots() > 0:
-                            break
-                        if target_store.cancellation_requested(run_id):
-                            continue
-                        prescan_pdf_markers(pdf_path, run_dir / "spire_markers.json", target_store, run_id)
-                if not any_pending:
+                    for created_at, run_id, pdf_path, run_dir in target_store.queued_prescans_with_created_at():
+                        pending_all.append(
+                            (queue_order_key(created_at, run_id), target_store, run_id, pdf_path, run_dir)
+                        )
+                if not pending_all:
                     self.prescan_wakeup.wait(2.0)
+                    continue
+                pending_all.sort(key=lambda item: item[0])
+                for _, target_store, run_id, pdf_path, run_dir in pending_all:
+                    if self.stopping.is_set() or self.available_slots() > 0:
+                        break
+                    if target_store.cancellation_requested(run_id):
+                        continue
+                    prescan_pdf_markers(pdf_path, run_dir / "spire_markers.json", target_store, run_id)
             except Exception:
                 logger.exception("Prescan worker error", extra={"event": "prescan_error"})
                 self.prescan_wakeup.wait(1.0)

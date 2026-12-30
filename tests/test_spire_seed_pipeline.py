@@ -203,6 +203,7 @@ class SeedPipelineTests(unittest.TestCase):
              patch.object(orchestrator, 'prepare_spire_markers', return_value=None), \
              patch.object(orchestrator, 'build_pipeline_command', side_effect=command):
             orchestrator.process_pdf_run(store, 'r')
+            orchestrator.wait_for_stage1('r', timeout=5.0)
         run = store.get_run('r')
         self.assertEqual(run['status'], 'failed')
         self.assertIn('第 1 页', run['error'])

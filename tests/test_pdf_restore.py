@@ -42,8 +42,8 @@ class PdfRestoreTests(unittest.TestCase):
         payload = b'%PDF-1.4\nsame document'
         with patch.object(app_module, 'STORE', self.store), patch.object(app_module, 'RUNS_DIR', self.runs), \
              patch.object(app_module, 'TASK_QUEUE', self.queue), patch.object(app_module, 'BACKEND_INSTANCE_ID', 'new-backend'):
-            from tests._auth_helper import login_admin
-            login_admin(self.client)
+            from tests._auth_helper import login_user
+            login_user(self.client, 'alice')
             first = self.client.post('/api/runs', files={'pdf': ('old.pdf', payload, 'application/pdf')})
             self.assertEqual(first.status_code, 200, first.text)
             self.assertFalse(first.json()['restored'])

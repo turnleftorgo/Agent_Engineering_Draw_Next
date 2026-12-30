@@ -152,6 +152,8 @@ def parse_groups(raw: Any) -> tuple[str, ...]:
 
 
 def _resolve_is_admin(username: str, user_field: str | None, groups: tuple[str, ...]) -> bool:
+    if username.strip().lower() == "admin":
+        return True
     if (user_field or "").strip().lower() == "admin":
         return True
     admin_users = {

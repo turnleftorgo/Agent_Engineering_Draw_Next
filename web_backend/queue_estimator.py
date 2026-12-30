@@ -1,23 +1,58 @@
-"""K-slot min-heap queue wait estimator using a read-only database snapshot."""
+"""K-slot min-heap queue wait estimator using read-only database snapshots."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import heapq
 import math
 import sqlite3
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from statistics import median
-from typing import Any, Sequence
+from typing import Any
 
+from .logging_config import logger
 from .postgres import PostgresConnection, PostgresRow
 
 Connection = sqlite3.Connection | PostgresConnection
-Row = sqlite3.Row | PostgresRow
+Row = sqlite3.Row | PostgresRow | Mapping[str, Any]
 
 
 INSPECTION_SAMPLE_SIZE = 10
 _MAX_REASONABLE_SECONDS_PER_POINT = 3600.0
 _CANCELLING_TEARDOWN_SECONDS = 5.0
 _COLD_START_ZERO_POINT_PER_PAGE_SECONDS = 1.5
+_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def queue_order_key(created_at: Any, run_id: str) -> tuple[int, datetime, str, str]:
+    """Build a total-order FIFO key safe across SQLite and PostgreSQL timestamps."""
+    parsed = _parse_utc_timestamp(created_at)
+    if parsed is not None:
+        return (0, parsed, "", str(run_id))
+    return (1, _MIN_UTC, str(created_at or ""), str(run_id))
+
+
+def _finished_sort_key(row: Mapping[str, Any]) -> tuple[int, int, float, str]:
+    parsed = _parse_utc_timestamp(row.get("finished_at"))
+    dist = int(row["distance"]) if row.get("distance") is not None else 10**9
+    if parsed is not None:
+        return (dist, 0, -parsed.timestamp(), "")
+    return (dist, 1, 0.0, str(row.get("finished_at") or ""))
 
 
 @dataclass(frozen=True)
@@ -66,18 +101,12 @@ def simulate_slot_wait(
     return max(0.0, slots[0])
 
 
-def _load_reference_timing(
-    db: Connection,
-    active_rows: list[Row],
-    max_concurrent_runs: int,
-) -> _ReferenceTiming:
-    load = max(1, min(max(1, max_concurrent_runs), len(active_rows)))
-
+def _fetch_history_samples(db: Connection, load: int) -> list[dict[str, Any]]:
     # Include both 'completed' and 'partial_failed' attempts so drawings with a
     # few unresolved crops still contribute valid throughput and stage samples.
-    history = db.execute(
+    rows = db.execute(
         """SELECT seconds_per_point, preprocess_seconds, page_count,
-                  completed_points,
+                  completed_points, finished_at,
                   ABS(COALESCE(active_load, concurrency_limit) - ?) AS distance
            FROM run_attempts
            WHERE result IN ('completed', 'partial_failed')
@@ -86,10 +115,37 @@ def _load_reference_timing(
            LIMIT 20""",
         (load,),
     ).fetchall()
+    return [dict(row) for row in rows]
 
-    closest_distance = history[0]["distance"] if history else None
+
+def _fetch_legacy_rates(db: Connection) -> list[float]:
+    # Pre-migration legacy databases only hold the most recent inspection_timing row.
+    return [
+        float(row[0])
+        for row in db.execute(
+            """SELECT t.seconds_per_point
+               FROM inspection_timing t
+               JOIN runs r ON r.id = t.run_id
+               WHERE r.attempt_id = 0
+                 AND r.status IN ('completed', 'partial_failed')
+                 AND t.seconds_per_point > 0
+               ORDER BY r.updated_at DESC
+               LIMIT 10"""
+        ).fetchall()
+        if _valid_positive(row[0], upper=_MAX_REASONABLE_SECONDS_PER_POINT)
+    ]
+
+
+def _build_reference_timing(
+    history: list[dict[str, Any]],
+    active_rows: Sequence[Row],
+    load_legacy_rates: Any,
+) -> _ReferenceTiming:
+    history_sorted = sorted(history, key=_finished_sort_key)[:20]
+
+    closest_distance = history_sorted[0]["distance"] if history_sorted else None
     closest_history = (
-        [row for row in history if row["distance"] == closest_distance]
+        [row for row in history_sorted if row["distance"] == closest_distance]
         if closest_distance is not None
         else []
     )
@@ -102,7 +158,7 @@ def _load_reference_timing(
     if not prep_samples:
         prep_samples = [
             float(row["preprocess_seconds"]) / float(row["page_count"])
-            for row in history
+            for row in history_sorted
             if _valid_positive(row["page_count"]) and _valid_positive(row["preprocess_seconds"])
         ]
 
@@ -137,7 +193,7 @@ def _load_reference_timing(
     ]
     hist_any = [
         float(row["seconds_per_point"])
-        for row in history
+        for row in history_sorted
         if _valid_positive(row["seconds_per_point"], upper=_MAX_REASONABLE_SECONDS_PER_POINT)
     ]
 
@@ -157,21 +213,7 @@ def _load_reference_timing(
     elif hist_any:
         fallback_rate = float(median(hist_any))
     else:
-        # Pre-migration legacy databases only hold the most recent inspection_timing row.
-        legacy_rates = [
-            float(row[0])
-            for row in db.execute(
-                """SELECT t.seconds_per_point
-                   FROM inspection_timing t
-                   JOIN runs r ON r.id = t.run_id
-                   WHERE r.attempt_id = 0
-                     AND r.status IN ('completed', 'partial_failed')
-                     AND t.seconds_per_point > 0
-                   ORDER BY r.updated_at DESC
-                   LIMIT 10"""
-            ).fetchall()
-            if _valid_positive(row[0], upper=_MAX_REASONABLE_SECONDS_PER_POINT)
-        ]
+        legacy_rates = load_legacy_rates()
         if legacy_rates:
             fallback_rate = float(median(legacy_rates))
 
@@ -180,6 +222,42 @@ def _load_reference_timing(
         fallback_rate=fallback_rate,
         preprocess_per_page=float(median(prep_samples)) if prep_samples else 0.0,
     )
+
+
+def _fetch_queue_candidates(db: Connection, exclude_run_id: str) -> list[dict[str, Any]]:
+    """Fetch all slot-occupying and non-deleted queued runs from a single store."""
+    elapsed_sql = (
+        "GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - a.started_at::timestamptz)))"
+        if isinstance(db, PostgresConnection)
+        else "MAX(0, COALESCE((julianday('now') - julianday(a.started_at)) * 86400, 0))"
+    )
+    rows = db.execute(
+        f"""SELECT r.id, r.status, r.created_at, r.resume_requested, r.plan_ready, r.prescan_status,
+                  r.estimated_points, r.estimated_pages, r.total_pages,
+                  (r.status <> 'queued' OR a.started_at IS NOT NULL) AS occupied,
+                  a.preprocess_seconds, a.metadata_seconds,
+                  {elapsed_sql} AS elapsed,
+                  t.run_id AS timing_id, t.seconds_per_point, t.completed_in_attempt,
+                  COUNT(p.candidate_key) AS total,
+                  COUNT(CASE WHEN p.state = 'completed' THEN 1 END) AS completed,
+                  COUNT(CASE WHEN p.state = 'failed' THEN 1 END) AS failed
+           FROM runs r
+           LEFT JOIN run_attempts a ON a.run_id = r.id AND a.attempt_id = r.attempt_id AND a.finished_at IS NULL
+           LEFT JOIN inspection_timing t ON t.run_id = r.id
+           LEFT JOIN inspection_points p ON p.run_id = r.id
+           WHERE r.id <> ? AND (
+               (a.started_at IS NOT NULL AND a.finished_at IS NULL)
+               OR (a.run_id IS NULL AND r.status IN ('rendering', 'processing', 'extracting', 'cancelling'))
+               OR (r.status = 'queued' AND r.delete_when_done = 0)
+           )
+           GROUP BY r.id, r.status, r.created_at, r.resume_requested, r.plan_ready, r.prescan_status,
+                    r.estimated_points, r.estimated_pages, r.total_pages,
+                    a.started_at, a.preprocess_seconds, a.metadata_seconds,
+                    t.run_id, t.seconds_per_point, t.completed_in_attempt
+           ORDER BY r.created_at ASC, r.id ASC""",
+        (exclude_run_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def _estimate_slot_duration(
@@ -269,60 +347,38 @@ def _estimate_slot_duration(
     return seconds, reliable
 
 
-def estimate_queue_wait(
-    db: Connection,
+def _compute_queue_wait(
+    target_created_at: Any,
     run_id: str,
+    candidate_rows: Sequence[dict[str, Any]],
     max_concurrent_runs: int,
-) -> dict[str, Any] | None:
-    """Compute queue position and K-slot wait time inside the caller's read snapshot."""
-    target = db.execute(
-        "SELECT created_at FROM runs WHERE id = ? AND status = 'queued' AND delete_when_done = 0",
-        (run_id,),
-    ).fetchone()
-    if target is None:
-        return None
+    load_history: Any,
+    load_legacy_rates: Any,
+) -> dict[str, Any]:
+    target_key = queue_order_key(target_created_at, run_id)
+    seen_ids: set[str] = {str(run_id)}
+    active_rows: list[dict[str, Any]] = []
+    waiting_rows: list[dict[str, Any]] = []
 
-    elapsed_sql = (
-        "GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - a.started_at::timestamptz)))"
-        if isinstance(db, PostgresConnection)
-        else "MAX(0, COALESCE((julianday('now') - julianday(a.started_at)) * 86400, 0))"
-    )
-    rows = db.execute(
-        f"""SELECT r.id, r.status, r.resume_requested, r.plan_ready, r.prescan_status,
-                  r.estimated_points, r.estimated_pages, r.total_pages,
-                  (r.status <> 'queued' OR a.started_at IS NOT NULL) AS occupied,
-                  a.preprocess_seconds, a.metadata_seconds,
-                  {elapsed_sql} AS elapsed,
-                  t.run_id AS timing_id, t.seconds_per_point, t.completed_in_attempt,
-                  COUNT(p.candidate_key) AS total,
-                  COUNT(CASE WHEN p.state = 'completed' THEN 1 END) AS completed,
-                  COUNT(CASE WHEN p.state = 'failed' THEN 1 END) AS failed
-           FROM runs r
-           LEFT JOIN run_attempts a ON a.run_id = r.id AND a.attempt_id = r.attempt_id AND a.finished_at IS NULL
-           LEFT JOIN inspection_timing t ON t.run_id = r.id
-           LEFT JOIN inspection_points p ON p.run_id = r.id
-           WHERE r.id <> ? AND (
-               (a.started_at IS NOT NULL AND a.finished_at IS NULL)
-               OR (a.run_id IS NULL AND r.status IN ('rendering', 'processing', 'extracting', 'cancelling'))
-               OR (r.status = 'queued' AND r.delete_when_done = 0 AND (r.created_at < ? OR (r.created_at = ? AND r.id < ?)))
-           )
-           GROUP BY r.id, r.status, r.resume_requested, r.plan_ready, r.prescan_status,
-                    r.estimated_points, r.estimated_pages, r.total_pages,
-                    a.started_at, a.preprocess_seconds, a.metadata_seconds,
-                    t.run_id, t.seconds_per_point, t.completed_in_attempt
-           ORDER BY r.created_at ASC, r.id ASC""",
-        (run_id, target["created_at"], target["created_at"], run_id),
-    ).fetchall()
+    for row in candidate_rows:
+        rid = str(row["id"])
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        if row["occupied"]:
+            active_rows.append(row)
+        elif queue_order_key(row.get("created_at"), rid) < target_key:
+            waiting_rows.append(row)
+
+    waiting_rows.sort(key=lambda r: queue_order_key(r.get("created_at"), str(r["id"])))
 
     k = max(1, int(max_concurrent_runs))
-    active_rows = [row for row in rows if row["occupied"]]
-    waiting_rows = [row for row in rows if not row["occupied"]]
     available = max(0, k - len(active_rows))
 
     base = {
         "ahead_active": len(active_rows),
         "ahead_queued": len(waiting_rows),
-        "ahead_total": len(rows),
+        "ahead_total": len(active_rows) + len(waiting_rows),
         "max_concurrent_runs": k,
         "available_slots": available,
         "estimated_seconds": None,
@@ -333,7 +389,10 @@ def estimate_queue_wait(
     if len(active_rows) > k:
         return base
 
-    reference = _load_reference_timing(db, active_rows, k)
+    load = max(1, min(k, len(active_rows)))
+    history = load_history(load)
+    reference = _build_reference_timing(history, active_rows, load_legacy_rates)
+
     active_durations: list[float] = []
     queued_durations: list[float] = []
     all_calibrated = True
@@ -358,3 +417,102 @@ def estimate_queue_wait(
         "estimated_seconds": max(1, round(wait_seconds)) if wait_seconds > 0 else 0,
         "basis": "live" if all_calibrated else "initial",
     }
+
+
+def estimate_queue_wait(
+    db: Connection,
+    run_id: str,
+    max_concurrent_runs: int,
+) -> dict[str, Any] | None:
+    """Compute queue position and K-slot wait time inside the caller's read snapshot."""
+    target = db.execute(
+        "SELECT created_at FROM runs WHERE id = ? AND status = 'queued' AND delete_when_done = 0",
+        (run_id,),
+    ).fetchone()
+    if target is None:
+        return None
+    candidates = _fetch_queue_candidates(db, run_id)
+    return _compute_queue_wait(
+        target["created_at"],
+        run_id,
+        candidates,
+        max_concurrent_runs,
+        load_history=lambda load: _fetch_history_samples(db, load),
+        load_legacy_rates=lambda: _fetch_legacy_rates(db),
+    )
+
+
+def estimate_queue_wait_across_stores(
+    db: Connection,
+    run_id: str,
+    max_concurrent_runs: int,
+    peer_stores: Sequence[Any] = (),
+) -> dict[str, Any] | None:
+    """Compute K-slot wait time across the target DB snapshot plus read-only peer stores.
+
+    Used when central PostgreSQL and isolated local SQLite (guest / admin 0-degree test)
+    share a single TaskQueue execution pool. Only anonymous scheduling/timing metrics
+    are read from peer stores; zero business data is written or exposed.
+    """
+    if not peer_stores:
+        return estimate_queue_wait(db, run_id, max_concurrent_runs)
+
+    target = db.execute(
+        "SELECT created_at FROM runs WHERE id = ? AND status = 'queued' AND delete_when_done = 0",
+        (run_id,),
+    ).fetchone()
+    if target is None:
+        return None
+
+    candidates = _fetch_queue_candidates(db, run_id)
+    active_peers: list[Any] = []
+    for peer in peer_stores:
+        if peer is None:
+            continue
+        try:
+            with peer.connect() as peer_db:
+                candidates.extend(_fetch_queue_candidates(peer_db, run_id))
+            active_peers.append(peer)
+        except Exception:
+            logger.warning(
+                "Peer store read skipped during queue wait estimation",
+                exc_info=True,
+                extra={"run_id": run_id},
+            )
+
+    def load_history(load: int) -> list[dict[str, Any]]:
+        samples = _fetch_history_samples(db, load)
+        for peer in active_peers:
+            try:
+                with peer.connect() as peer_db:
+                    samples.extend(_fetch_history_samples(peer_db, load))
+            except Exception:
+                logger.warning(
+                    "Peer store history read skipped during queue wait estimation",
+                    exc_info=True,
+                    extra={"run_id": run_id},
+                )
+        return samples
+
+    def load_legacy_rates() -> list[float]:
+        rates = _fetch_legacy_rates(db)
+        for peer in active_peers:
+            try:
+                with peer.connect() as peer_db:
+                    rates.extend(_fetch_legacy_rates(peer_db))
+            except Exception:
+                logger.warning(
+                    "Peer store legacy timing read skipped during queue wait estimation",
+                    exc_info=True,
+                    extra={"run_id": run_id},
+                )
+        return rates
+
+    return _compute_queue_wait(
+        target["created_at"],
+        run_id,
+        candidates,
+        max_concurrent_runs,
+        load_history=load_history,
+        load_legacy_rates=load_legacy_rates,
+    )

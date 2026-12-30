@@ -131,6 +131,7 @@ type ScanRun = {
   id: string;
   document_id?: string | null;
   is_shared?: boolean;
+  zero_degree_test?: boolean;
   can_edit?: boolean;
   shared_user_count?: number;
   data_version?: number;
@@ -1315,8 +1316,9 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
   const [isRestoring, setIsRestoring] = useState(true);
   const [savingCount, setSavingCount] = useState(0);
   const [saveState, setSaveState] = useState<'idle' | 'saved' | 'error'>('idle');
-  const [sharedNoticeDismissed, setSharedNoticeDismissed] = useState(false);
   const [sharedBannerMessage, setSharedBannerMessage] = useState('');
+  const [zeroDegreeTest, setZeroDegreeTest] = useState(false);
+  const [locallyPausedRunId, setLocallyPausedRunId] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [changeLogOpen, setChangeLogOpen] = useState(false);
   const readSeqRef = useRef(0);
@@ -1359,9 +1361,11 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
   const [leftWidth, setLeftWidth] = useState(50);
   const resizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
   useEffect(() => { lockedAuditIdRef.current = lockedAuditId; }, [lockedAuditId]);
+  const isLocallyPaused = Boolean(run && locallyPausedRunId === run.id);
   const showDrawingViewport = Boolean(
     !isRestoring &&
     run &&
+    !(isLocallyPaused && !run.total_pages) &&
     run.status !== 'queued' &&
     !((run.status === 'rendering' || run.status === 'processing') && !run.total_pages),
   );
@@ -1534,6 +1538,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
 
   const isRunBusy = Boolean(
     !isRestoring &&
+    !isLocallyPaused &&
     run &&
     run.status !== 'interrupted' &&
     run.status !== 'cancelled' &&
@@ -1546,10 +1551,10 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
     ),
   );
   const sseReconnecting = useRunSync(
-    isRestoring ? undefined : run?.id,
+    isRestoring || isLocallyPaused ? undefined : run?.id,
     Number(run?.data_version ?? 1),
     isRunBusy,
-    Boolean(run?.is_shared),
+    Boolean(run?.is_shared) && !isLocallyPaused,
     refreshRun,
   );
 
@@ -1573,14 +1578,22 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
     setSelectedId(null);
     setPageFrameRequested(false);
     setSaveState('idle');
-    setSharedNoticeDismissed(false);
+    setLocallyPausedRunId(null);
     resetDrawingZoom();
     try {
       const body = new FormData();
       body.append('pdf', file);
+      if (identity.is_admin && zeroDegreeTest) {
+        body.append('zero_degree_test', 'true');
+      }
       const response = await request('/api/runs', { method: 'POST', body });
       await requireOk(response);
-      const created = await response.json() as { run_id: string; restored?: boolean; is_shared?: boolean };
+      const created = await response.json() as {
+        run_id: string;
+        restored?: boolean;
+        zero_degree_test?: boolean;
+        is_shared?: boolean;
+      };
       if (activeRunIdRef.current !== created.run_id) {
         setManualPendingRecords([]);
         manualEditsRef.current = {};
@@ -1612,9 +1625,9 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
     try {
       const response = await request(`/api/runs/${runId}/cancel`, { method: 'POST' });
       await requireOk(response);
-      const result = await response.json() as { status: string; detail?: string };
+      const result = await response.json() as { status: string };
       if (result.status === 'detached') {
-        setSharedBannerMessage(result.detail ?? '其他使用者正共用此辨識任務，已退出等待，後台將繼續處理');
+        setLocallyPausedRunId(runId);
         return;
       }
       await refreshRun(runId);
@@ -1629,6 +1642,22 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
     if (!run) return;
     const runId = run.id;
     setError('');
+    if (locallyPausedRunId === runId) {
+      setLocallyPausedRunId(null);
+      try {
+        const res = await request(`/api/runs/${runId}`, { cache: 'no-store' });
+        await requireOk(res);
+        const latest = (await res.json()) as ScanRun;
+        if (['cancelled', 'interrupted', 'partial_failed', 'failed'].includes(latest.status)) {
+          const resumeRes = await request(`/api/runs/${runId}/resume`, { method: 'POST' });
+          await requireOk(resumeRes);
+        }
+        await refreshRun(runId);
+      } catch (resumeError) {
+        if (activeRunIdRef.current === runId) setError(uiErrorMessage(resumeError, '無法繼續處理'));
+      }
+      return;
+    }
     try {
       const response = await request(`/api/runs/${runId}/resume`, { method: 'POST' });
       await requireOk(response);
@@ -2314,7 +2343,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
       ? 100
       : 0;
   const isDrawingZoomed = zoomScaleAt(drawingZoom.index) > 1 && drawingBaseWidth > 0;
-  const metadataExtractingFields = run?.progress.metadata_extracting_fields ?? [];
+  const metadataExtractingFields = isLocallyPaused ? [] : (run?.progress.metadata_extracting_fields ?? []);
   const metadataAiFilling = (
     field: 'project' | 'revision' | 'author' | 'drawing_date',
     value: string | null | undefined,
@@ -2324,13 +2353,17 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
     metadataAiFilling('revision', documentRecord?.revision) ||
     metadataAiFilling('author', documentRecord?.author) ||
     metadataAiFilling('drawing_date', documentRecord?.drawing_date);
-  const queueSummary = run?.status === 'queued'
+  const queueSummary = !isLocallyPaused && run?.status === 'queued'
     ? formatQueueWaitSummary(run.queue_wait, run.queue_position)
     : null;
-  const runStatusLabel = run
-    ? getRunStatusLabel(run.status, RUN_STATUS_LABELS, run.progress.finalizing_metadata)
-    : '';
-  const activeExtractingCount = run?.records.filter((record) => record.extraction_status === 'processing').length ?? 0;
+  const runStatusLabel = isLocallyPaused
+    ? '已暫停'
+    : run
+      ? getRunStatusLabel(run.status, RUN_STATUS_LABELS, run.progress.finalizing_metadata)
+      : '';
+  const activeExtractingCount = isLocallyPaused
+    ? 0
+    : (run?.records.filter((record) => record.extraction_status === 'processing').length ?? 0);
 
   return (
     <main className="scan-page">
@@ -2351,6 +2384,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
             onClick={() => { if (!auditMode) toggleAuditMode(); }}
           >工作台 · 審核模式</button>
           <Link className="app-strip-tab" href="/compare">版本比較</Link>
+          {identity.is_admin && <Link className="app-strip-tab" href="/ops-logs">運維日誌</Link>}
         </div>
         <div className="app-strip-right">
           <IdentityBadge compact />
@@ -2362,6 +2396,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
           <Link className="brand" href="/" aria-label="Claw View 首頁"><BrandMark size={19} /><span>Claw View</span></Link>
           <span className="scan-breadcrumb-sep" aria-hidden="true">/</span>
           <span className="scan-breadcrumb-file" title={run?.pdf_name}>{run?.pdf_name ?? '尚未選擇圖紙'}</span>
+          {run?.zero_degree_test && <span className="zero-test-pill" title="此次掃描為獨立 0 度測試，不讀寫正式歷史紀錄">0度測試</span>}
           <HistoryPopover
             activeRunId={run?.id}
             onSelectRun={(targetId) => onOpenRun(targetId)}
@@ -2383,11 +2418,11 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
         </div>
         <div className="scan-progress" aria-live="polite">
           <div className="scan-run-state">
-            <span className={`status-dot status-${run?.status ?? 'idle'}`} />
+            <span className={`status-dot status-${isLocallyPaused ? 'paused' : (run?.status ?? 'idle')}`} />
             {isRestoring ? <strong>正在恢復任務…</strong> : run ? (
               <>
                 <strong>{runStatusLabel}</strong>
-                {run.status === 'queued' && queueSummary ? (
+                {!isLocallyPaused && run.status === 'queued' && queueSummary ? (
                   <>
                     {queueSummary.waitText && (
                       <span className="queue-eta-badge">
@@ -2407,6 +2442,18 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
           {!isRestoring && run && <InspectionProgress run={run} />}
         </div>
         <div className="scan-header-actions">
+          {identity.is_admin && (
+            <button
+              type="button"
+              className={`zero-test-toggle ${zeroDegreeTest ? 'is-active' : ''}`}
+              aria-pressed={zeroDegreeTest}
+              disabled={uploading || isRestoring}
+              onClick={() => setZeroDegreeTest((value) => !value)}
+              title="開啟後上傳不比對歷史紀錄，獨立重新分析且不讀寫正式資料"
+            >
+              {zeroDegreeTest ? '✓ 0度測試' : '0度測試'}
+            </button>
+          )}
           {run && run.is_shared && (
             <button
               type="button"
@@ -2423,15 +2470,15 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
               type="button"
               className="scan-admin-changes-btn"
               onClick={() => setChangeLogOpen(true)}
-              title="查看人工修改紀錄、還原變更或管理圖紙"
+              title="查看人工修改紀錄與還原變更"
             >
               變更紀錄
             </button>
           )}
           <button className={`audit-mode-toggle ${auditMode ? 'is-active' : ''}`} type="button" aria-pressed={auditMode} disabled={!run || uploading || isRestoring} onClick={toggleAuditMode}>{auditMode ? '退出審核模式' : '審核模式'}</button>
-          {run && ['interrupted', 'cancelled', 'partial_failed', 'failed'].includes(run.status) &&
+          {run && (isLocallyPaused || ['interrupted', 'cancelled', 'partial_failed', 'failed'].includes(run.status)) &&
             <button className="upload-compact" type="button" disabled={uploading || isRestoring} onClick={() => void resumeRun()}>繼續處理</button>}
-          {run && (['queued', 'rendering', 'processing', 'extracting', 'cancelling'].includes(run.status) ||
+          {run && !isLocallyPaused && (['queued', 'rendering', 'processing', 'extracting', 'cancelling'].includes(run.status) ||
             ((run.status === 'completed' || run.status === 'partial_failed' || run.status === 'failed') && run.records.some((record) => record.extraction_status === 'queued' || record.extraction_status === 'processing'))) ?
             <button className="cancel-run-button" type="button" disabled={cancelling || run.status === 'cancelling' || uploading} onClick={() => void cancelRun()}>{cancelling || run.status === 'cancelling' ? '正在取消…' : '取消任務'}</button> :
             <button className="upload-compact" type="button" disabled={uploading || isRestoring} onClick={() => inputRef.current?.click()}>{uploading ? '上傳中…' : isRestoring ? '恢復中…' : '選擇 PDF'}</button>}
@@ -2439,16 +2486,13 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
         </div>
         <input ref={inputRef} className="visually-hidden" type="file" accept="application/pdf,.pdf" onChange={(event: ChangeEvent<HTMLInputElement>) => void uploadPdf(event.target.files?.[0])} />
       </header>
-      {((run?.is_shared && !sharedNoticeDismissed) || sharedBannerMessage) && (
+      {sharedBannerMessage && (
         <div className="scan-shared-notice" role="status">
-          <span>{sharedBannerMessage || '此圖紙的修改將即時同步更新，其他開啟相同圖紙的成員將看到最新校驗結果。'}</span>
+          <span>{sharedBannerMessage}</span>
           <button
             type="button"
             aria-label="關閉提示"
-            onClick={() => {
-              setSharedNoticeDismissed(true);
-              setSharedBannerMessage('');
-            }}
+            onClick={() => setSharedBannerMessage('')}
           >
             ×
           </button>
@@ -2523,7 +2567,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
             </thead>
             <tbody>
               {run?.records.map((record, index) => {
-                const isAiFilling = record.extraction_status === 'processing';
+                const isAiFilling = !isLocallyPaused && record.extraction_status === 'processing';
                 const fieldAiFilling = (field: EditableField, value: string | null) =>
                   isAiFilling && !value && !record.user_edited_fields?.includes(field);
                 return (
@@ -2649,6 +2693,11 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
                   : '上傳相同圖紙將自動載入最新校驗結果'}
               </small>
             </button>
+          ) : isLocallyPaused && !run.total_pages ? (
+            <div className="viewer-message">
+              <strong>已暫停</strong>
+              <span>點擊上方「繼續處理」可重新同步進度</span>
+            </div>
           ) : run.status === 'queued' && queueSummary ? (
             <div className="viewer-message viewer-queue-message">
               <span className="loader-ring" />
@@ -2672,7 +2721,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
                       selectionLabel={auditMode && lockedAuditRecord ? `FAI ${lockedAuditRecord.fai ?? '—'}` : pageFrameRequested && selectedRecord?.page_index === currentPage ? `FAI ${selectedRecord.fai ?? '—'}` : undefined}
                       syncSelection
                       overlays={auditMode ? auditOverlays : []}
-                      refiningFrames={auditMode ? [] : pageRefiningFrames}
+                      refiningFrames={auditMode || isLocallyPaused ? [] : pageRefiningFrames}
                       onDraftChange={auditMode && lockedAuditRecord ? (box) => setAuditDraft({ recordId: lockedAuditRecord.id, bbox: box }) : undefined}
                       onSaveError={handleCropSaveError}
                       onSave={auditMode && lockedAuditRecord ? saveAuditCrop : pageFrameRequested && selectedRecord?.page_index === currentPage ? async (box) => { await saveRecord(selectedRecord, box); } : undefined}
@@ -2744,16 +2793,11 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
       {changeLogOpen && run && identity.is_admin && (
         <ChangeLogDrawer
           runId={run.id}
-          documentId={run.document_id ?? null}
           pdfName={run.pdf_name}
           onClose={() => setChangeLogOpen(false)}
           onRestored={async () => {
             mutationSeqRef.current += 1;
             await refreshRun(run.id);
-          }}
-          onDocumentDeleted={() => {
-            setChangeLogOpen(false);
-            onOpenRun(null);
           }}
         />
       )}

@@ -414,12 +414,99 @@ class SharedCollaborationApiTests(unittest.TestCase):
         self.assertEqual(len(restored_records), 1)
         self.assertEqual(restored_records[0]["nominal"], "15.5")
 
-        # Admin permanent document deletion cleans up DB and run dir
+        # Central shared document & run deletion is locked for all roles (including Admin)
         self.assertEqual(alice.delete(f"/api/admin/documents/{doc_id}").status_code, 403)
-        perm = admin.delete(f"/api/admin/documents/{doc_id}")
-        self.assertEqual(perm.status_code, 200)
-        self.assertEqual(perm.json()["status"], "deleted")
-        self.assertIsNone(self.central_store.get_run(run_id))
+        self.assertEqual(admin.delete(f"/api/admin/documents/{doc_id}").status_code, 403)
+        self.assertEqual(admin.delete(f"/api/runs/{run_id}").status_code, 403)
+        self.assertIsNotNone(self.central_store.get_run(run_id))
+
+    def test_crop_update_history_switch_conflict_and_restore(self) -> None:
+        pdf_bytes = b"%PDF-1.4\ncrop adjustment collaboration test"
+        alice, _ = self._new_client({"username": "alice", "user": "member"})
+        bob, _ = self._new_client({"username": "bob", "user": "member"})
+        admin, _ = self._new_client({"username": "admin", "user": "admin"})
+        guest, _ = self._new_client({})
+
+        run_id = alice.post("/api/runs", files={"pdf": ("crop-a.pdf", pdf_bytes, "application/pdf")}).json()["run_id"]
+        bob.post("/api/runs", files={"pdf": ("crop-b.pdf", pdf_bytes, "application/pdf")})
+        rec_id = self._seed_record(self.central_store, run_id, self.runs_dir / run_id, fai="10")
+
+        with patch.object(app_module, "_queue_extraction_safely", return_value=False):
+            # Alice adjusts crop (initial row_version=1 -> 2)
+            r_alice = alice.put(
+                f"/api/runs/{run_id}/records/{rec_id}/crop",
+                json={"bbox": [12, 12, 95, 75], "expected_row_version": 1},
+            )
+            self.assertEqual(r_alice.status_code, 200, r_alice.text)
+            body_alice = r_alice.json()
+            self.assertEqual(body_alice["effective_bbox"], [12, 12, 95, 75])
+            self.assertEqual(body_alice["row_version"], 2)
+            self.assertEqual(body_alice["crop_history_count"], 2)
+            self.assertEqual(body_alice["active_crop_index"], 1)
+
+            # Bob submits stale row_version=1 -> structured HTTP 409 conflict
+            r_conflict = bob.put(
+                f"/api/runs/{run_id}/records/{rec_id}/crop",
+                json={"bbox": [5, 5, 110, 90], "expected_row_version": 1},
+            )
+            self.assertEqual(r_conflict.status_code, 409, r_conflict.text)
+            self.assertEqual(r_conflict.json()["code"], "version_conflict")
+            self.assertEqual(r_conflict.json()["field"], "crop")
+            self.assertEqual(r_conflict.json()["current_version"], 2)
+
+            # Bob retries with current row_version=2 -> succeeds (row_version=3)
+            r_bob = bob.put(
+                f"/api/runs/{run_id}/records/{rec_id}/crop",
+                json={"bbox": [5, 5, 110, 90], "expected_row_version": 2},
+            )
+            self.assertEqual(r_bob.status_code, 200, r_bob.text)
+            self.assertEqual(r_bob.json()["row_version"], 3)
+            self.assertEqual(r_bob.json()["crop_history_count"], 3)
+            self.assertEqual(r_bob.json()["active_crop_index"], 2)
+
+            # Alice switches crop history back to initial model box (index=0, row_version=3 -> 4)
+            r_hist = alice.post(
+                f"/api/runs/{run_id}/records/{rec_id}/crop/history",
+                json={"index": 0, "expected_row_version": 3},
+            )
+            self.assertEqual(r_hist.status_code, 200, r_hist.text)
+            self.assertEqual(r_hist.json()["active_crop_index"], 0)
+            self.assertEqual(r_hist.json()["effective_bbox"], [10, 10, 70, 50])
+            self.assertEqual(r_hist.json()["row_version"], 4)
+
+            # Stale crop history switch -> 409 conflict
+            r_hist_conflict = bob.post(
+                f"/api/runs/{run_id}/records/{rec_id}/crop/history",
+                json={"index": 1, "expected_row_version": 3},
+            )
+            self.assertEqual(r_hist_conflict.status_code, 409, r_hist_conflict.text)
+
+            # Admin sees crop_update & crop_history_switch in change logs and can restore
+            changes = admin.get(f"/api/runs/{run_id}/changes").json()["items"]
+            crop_switch_log = next(c for c in changes if c["action"] == "crop_history_switch")
+            self.assertEqual(crop_switch_log["actor_username"], "alice")
+            r_restore = admin.post(f"/api/runs/{run_id}/changes/{crop_switch_log['id']}/restore")
+            self.assertEqual(r_restore.status_code, 200, r_restore.text)
+            self.assertEqual(
+                admin.get(f"/api/runs/{run_id}").json()["records"][0]["effective_bbox"],
+                [5, 5, 110, 90],
+            )
+
+            # Guest mode crop save & history switch (actor_username=None) also succeed
+            g_run_id = guest.post(
+                "/api/runs", files={"pdf": ("guest-crop.pdf", pdf_bytes, "application/pdf")}
+            ).json()["run_id"]
+            g_rec_id = self._seed_record(self.guest_store, g_run_id, self.guest_runs_dir / g_run_id, fai="20")
+            g_put = guest.put(
+                f"/api/runs/{g_run_id}/records/{g_rec_id}/crop",
+                json={"bbox": [15, 15, 85, 65], "expected_row_version": 1},
+            )
+            self.assertEqual(g_put.status_code, 200, g_put.text)
+            g_hist = guest.post(
+                f"/api/runs/{g_run_id}/records/{g_rec_id}/crop/history",
+                json={"index": 0, "expected_row_version": 2},
+            )
+            self.assertEqual(g_hist.status_code, 200, g_hist.text)
 
     def test_event_hub_fanout_sql_binding_and_worker_env_isolation(self) -> None:
         # SQL qmark binding safety

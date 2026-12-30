@@ -1,12 +1,15 @@
 import random
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from web_backend.model_settings import ConcurrencySettings, load_concurrency_settings
 from web_backend.queue_estimator import estimate_queue_wait, simulate_slot_wait
 from web_backend.store import ScanStore, utc_now
+from web_backend.task_queue import TaskQueue
 
 
 def _reference_event_simulation(
@@ -261,6 +264,167 @@ class QueueEstimatorStoreTests(unittest.TestCase):
         rec = migrated.get_record("old", "rec1")
         self.assertEqual(rec["description"], "MANUAL NOTE")
         self.assertEqual(rec["user_edited_fields"], ["description"])
+
+
+class DualStoreQueueEstimatorAndFifoTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.central = ScanStore(self.root / "central.sqlite3", "test-instance")
+        self.guest = ScanStore(self.root / "guest.sqlite3", "test-instance")
+
+    def _create_run(
+        self, store: ScanStore, subdir: str, run_id: str, created_at: str, *, status: str = "queued"
+    ) -> None:
+        run_dir = self.root / subdir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        pdf = run_dir / "source.pdf"
+        pdf.write_bytes(b"%PDF-1.4\n")
+        store.create_run(run_id, f"{run_id}.pdf", pdf, run_dir)
+        with store.connect() as db:
+            db.execute(
+                "UPDATE runs SET created_at = ?, updated_at = ?, status = ? WHERE id = ?",
+                (created_at, created_at, status, run_id),
+            )
+
+    def _seed_active(
+        self, store: ScanStore, run_id: str, *, total: int, completed: int,
+        seconds_per_point: float | None, completed_in_attempt: int,
+        preprocess_seconds: float | None = 4.0, status: str = "processing",
+    ) -> None:
+        now = utc_now()
+        with store.connect() as db:
+            db.execute(
+                "UPDATE runs SET status = ?, attempt_id = 1, plan_ready = 1, total_pages = 2, estimated_points = ? WHERE id = ?",
+                (status, total, run_id),
+            )
+            db.execute(
+                """INSERT OR REPLACE INTO run_attempts(
+                       run_id, attempt_id, concurrency_limit, active_load, queued_at, started_at,
+                       preprocess_seconds, metadata_seconds, page_count, completed_points
+                   ) VALUES (?, 1, 2, 2, ?, ?, ?, NULL, 2, ?)""",
+                (run_id, now, now, preprocess_seconds, completed_in_attempt),
+            )
+            for idx in range(total):
+                state = "completed" if idx < completed else "pending"
+                db.execute(
+                    "INSERT INTO inspection_points(run_id, page_index, candidate_key, state) VALUES (?, 1, ?, ?)",
+                    (run_id, f"pt_{idx}", state),
+                )
+            db.execute(
+                """INSERT OR REPLACE INTO inspection_timing(run_id, completed_in_attempt, sample_tick, seconds_per_point)
+                   VALUES (?, ?, 100.0, ?)""",
+                (run_id, completed_in_attempt, seconds_per_point),
+            )
+
+    def test_cross_store_queue_wait_bidirectional_and_mixed_k(self):
+        # K=1: Central has active run (10 remaining pts @ 12s/pt = 120s) + queued central run (5 pts = 60s).
+        self._create_run(self.central, "runs", "central-active", "2026-01-01T00:00:01+00:00", status="processing")
+        self._seed_active(
+            self.central, "central-active",
+            total=22, completed=12, seconds_per_point=12.0, completed_in_attempt=12,
+        )
+        self._create_run(self.central, "runs", "central-queued", "2026-01-01T00:00:02+00:00")
+        self.central.set_prescan_result("central-queued", 5, 1)
+
+        # Admin 0-degree test queued in guest store after central-queued
+        self._create_run(self.guest, "guest_runs", "zero-queued", "2026-01-01T00:00:03+00:00")
+
+        snap_zero = self.guest.get_run_snapshot(
+            "zero-queued", max_concurrent_runs=1, peer_stores=(self.central,)
+        )
+        wait_zero = snap_zero["queue_wait"]
+        self.assertEqual(wait_zero["ahead_active"], 1)
+        self.assertEqual(wait_zero["ahead_queued"], 1)
+        self.assertEqual(wait_zero["ahead_total"], 2)
+        self.assertEqual(wait_zero["available_slots"], 0)
+        self.assertEqual(wait_zero["estimated_seconds"], 180)
+        self.assertEqual(wait_zero["basis"], "live")
+
+        # Symmetric case + K=2 mixed occupancy:
+        # Guest also has an active run (8 remaining pts @ 12s/pt = 96s); now both K=2 slots are full.
+        self._create_run(self.guest, "guest_runs", "zero-active", "2026-01-01T00:00:00+00:00", status="processing")
+        self._seed_active(
+            self.guest, "zero-active",
+            total=20, completed=12, seconds_per_point=12.0, completed_in_attempt=12,
+        )
+        # Central-queued (created at 00:00:02) sees both active slots (96s and 120s) -> earliest slot opens at 96s.
+        snap_central = self.central.get_run_snapshot(
+            "central-queued", max_concurrent_runs=2, peer_stores=(self.guest,)
+        )
+        wait_central = snap_central["queue_wait"]
+        self.assertEqual(wait_central["ahead_active"], 2)
+        self.assertEqual(wait_central["ahead_queued"], 0)
+        self.assertEqual(wait_central["available_slots"], 0)
+        self.assertEqual(wait_central["estimated_seconds"], 96)
+        self.assertEqual(wait_central["basis"], "live")
+
+        # Zero-queued (created at 00:00:03) waits behind central-queued (60s) on the 96s slot vs 120s slot -> 120s!
+        snap_zero_k2 = self.guest.get_run_snapshot(
+            "zero-queued", max_concurrent_runs=2, peer_stores=(self.central,)
+        )
+        self.assertEqual(snap_zero_k2["queue_wait"]["estimated_seconds"], 120)
+        self.assertEqual(snap_zero_k2["queue_wait"]["basis"], "live")
+
+    def test_guest_cold_start_borrows_central_anonymous_history_samples(self):
+        # Central has calibrated historical attempt (10s/pt, 3s/page prep), guest has zero history.
+        self._create_run(self.central, "runs", "central-hist", "2026-01-01T00:00:00+00:00", status="completed")
+        now = utc_now()
+        with self.central.connect() as db:
+            db.execute(
+                """INSERT INTO run_attempts(
+                       run_id, attempt_id, concurrency_limit, active_load, queued_at, started_at,
+                       finished_at, preprocess_seconds, metadata_seconds, seconds_per_point,
+                       page_count, completed_points, result
+                   ) VALUES ('central-hist', 1, 1, 1, ?, ?, ?, 6.0, 15.0, 10.0, 2, 15, 'completed')""",
+                (now, now, now),
+            )
+        # First 0-degree run is active in guest store, plan ready with 5 points, no point finished yet.
+        self._create_run(self.guest, "guest_runs", "zero-1", "2026-01-01T00:00:01+00:00", status="processing")
+        self._seed_active(
+            self.guest, "zero-1",
+            total=5, completed=0, seconds_per_point=None, completed_in_attempt=0, preprocess_seconds=4.0,
+        )
+        # Second 0-degree run is queued in guest store.
+        self._create_run(self.guest, "guest_runs", "zero-2", "2026-01-01T00:00:02+00:00")
+
+        snap = self.guest.get_run_snapshot("zero-2", max_concurrent_runs=1, peer_stores=(self.central,))
+        self.assertEqual(snap["queue_wait"]["ahead_active"], 1)
+        self.assertEqual(snap["queue_wait"]["estimated_seconds"], 50)
+        self.assertEqual(snap["queue_wait"]["basis"], "live")
+
+    def test_task_queue_claims_across_central_and_guest_stores_in_global_fifo_order(self):
+        # Zero-degree run was queued BEFORE central run; scheduler must claim zero-1 first (no starvation).
+        self._create_run(self.guest, "guest_runs", "zero-first", "2026-01-01T00:00:01+00:00")
+        self._create_run(self.central, "runs", "central-second", "2026-01-01T00:00:02+00:00")
+        self._create_run(self.guest, "guest_runs", "zero-third", "2026-01-01T00:00:03+00:00")
+
+        order: list[str] = []
+        done = threading.Event()
+
+        def fake_process(target_store: ScanStore, run_id: str, on_record, *, attempt_id=None):
+            order.append(run_id)
+            target_store.update_run(run_id, status="completed", attempt_id=attempt_id)
+            if len(order) >= 3:
+                done.set()
+
+        q = TaskQueue(
+            self.central,
+            self.root,
+            lambda *args: None,
+            max_concurrent_runs=1,
+            guest_store=self.guest,
+        )
+        with patch("web_backend.task_queue.process_pdf_run", side_effect=fake_process), \
+             patch("web_backend.task_queue.prescan_pdf_markers", return_value=True):
+            q.start()
+            try:
+                self.assertTrue(done.wait(timeout=10.0), f"Only ran: {order}")
+            finally:
+                q.stop()
+
+        self.assertEqual(order, ["zero-first", "central-second", "zero-third"])
 
 
 if __name__ == "__main__":

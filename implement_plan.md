@@ -1,5 +1,173 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-30：双库跨存储统一排队估时与全局 FIFO 调度对齐（修复 0 度测试不显示排队时间）
+
+### 改动方案
+
+纯后端修复，前端既有 [queue-wait.ts](file:///Users/macsuper/Desktop/development_stage/Vision_Ironman_Max/web_frontend/app/scan/queue-wait.ts) 与 `/scan` 展示及 900ms 轮询逻辑无需改动：
+
+1. **跨库联合只读排队估时（`web_backend/queue_estimator.py`）**：
+   - 保留现有 `estimate_queue_wait(db, run_id, max_concurrent_runs)` 单库签名与行为完全兼容。
+   - 抽离队列任务采样与历史耗时采样函数，新增 `estimate_queue_wait_across_stores(target_db, run_id, max_concurrent_runs, peer_stores=())`：
+     - 确认目标任务为 `status = 'queued' AND delete_when_done = 0`，规范化其 UTC `created_at` 时间戳；
+     - 从目标库连接与去重后的有效对端库只读连接收集所有占槽活跃任务、按规范化 UTC `(created_at, id)` 排在目标之前的排队任务，以及 `run_attempts`（与旧库 `inspection_timing`）匿名数值历史样本；对端库缺失或临时只读异常时安全降级不影响主流程；
+     - 合并后统一交由既有 `_estimate_slot_duration()` 与 `simulate_slot_wait()` 计算 K 槽位最小堆排队位置与等待时长。
+2. **快照接口透传对端存储与负载辅助方法（`web_backend/store.py`、`web_backend/app.py`）**：
+   - `ScanStore.get_run_snapshot()` 新增可选参数 `peer_stores: Sequence[ScanStore] = ()`，当任务处于 `queued` 时调用跨库估时。
+   - `ScanStore` 新增只读 `peek_next_queued()` 与 `queued_prescans_with_created_at()`（或扩展 `queued_prescans` 兼容包装），并在 `claim_next_queued_attempt()` 新增可选参数 `concurrency_limit: int | None = None`、`external_active: int = 0`（默认向后兼容），在跨库并发时准确记录全局 `concurrency_limit` 与 `active_load`。
+   - `app.py` 的 `get_run()` 自动构造去重后的 `peer_stores`（`GUEST_STORE` 对应 `STORE`，`STORE` 对应 `GUEST_STORE`）传入 `get_run_snapshot()`，`queue_position` 同步使用跨库 `queue_wait["ahead_total"]`。
+3. **跨库全局 FIFO 调度与预扫描对齐（`web_backend/task_queue.py`）**：
+   - `TaskQueue._run()` 领取任务前先通过各库 `peek_next_queued()` 比较队头规范化 UTC `(created_at, id)`，按全局先来先服务顺序依次尝试领取，并传入全局 `concurrency_limit=self.max_concurrent_runs` 与 `external_active=other_active`。
+   - `TaskQueue._run_prescan()` 同步按全局 `(created_at, id)` 顺序调度两库的待预扫描 PDF。
+4. **回归测试（`tests/test_queue_estimator.py`、`tests/test_admin_ops_and_reanalyze.py`）**：
+   - 覆盖中央库占槽 + 0 度测试/访客排队、0 度测试占槽 + 中央库排队、`K > 1` 混合占槽、`GUEST_STORE` 冷启动借用匿名历史样本、跨库全局 FIFO 领取及隔离性校验（SQLite + 真实 `postgres:15-alpine` 双端验证）。
+
+### 验证计划
+
+- 运行全量后端 `pytest`（含对接真实 `postgres:15-alpine` 集成测试）。
+- 运行前端 `web_frontend/tests/queue-wait.test.mjs` 与 `git diff --check`。
+- 核查当前运行的开发模式 `backend` 容器热重载及 `/api/health` 正常。
+
+### 实施结果与验证
+
+- 严格按方案完成 `web_backend/queue_estimator.py`、`web_backend/store.py`、`web_backend/app.py` 与 `web_backend/task_queue.py` 改动，并在 `tests/test_queue_estimator.py` 与 `tests/test_admin_ops_and_reanalyze.py` 补齐双库跨存储估时、冷启动匿名样本借用、全局 FIFO 调度及真实 PostgreSQL 15 端到端集成测试。
+- 实际落地时对 `_build_reference_timing()` 采用惰性加载 `load_legacy_rates`，仅在当前活跃任务与两库 `run_attempts` 均无有效速率样本时回退查询旧表 `inspection_timing`，避免多余查询并完全保持单库兼容语义；`ScanStore._dedupe_peer_stores()` 按对象身份与 SQLite 解析路径去重，防止同实例重复计入。
+- 开发模式 `vision_ironman_max-backend-1` 容器已通过 `StatReload` 自动热重载最新代码，`PostgreSQL NOTIFY` 监听器与调度器正常重启，`/api/health` 返回 200（`database_driver: postgresql`）。
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `CLAW_VIEW_OPS_LOG_ENABLED=false CLAW_VIEW_TEST_DATABASE_URL=... python3 -m pytest -q tests/`（对接独立临时 `postgres:15-alpine` 容器） | **131/131 通过**（0 失败 / 0 跳过；含新增 5 项跨库回归测试：SQLite 双库双向排队估时与 `K=2` 混合占槽、`GUEST_STORE` 冷启动借用中央库匿名历史样本、`TaskQueue` 跨库全局 FIFO 领取、API 层 SQLite 与真实 `postgres:15-alpine` 双端验证 0 度测试/正式任务双向排队估时且不泄露中央库信息） |
+| `cd web_frontend && node --test tests/*.test.mjs` | **28/28 通过**（含 `queue-wait.test.mjs` 6 项单测） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-30：修复 PostgreSQL 手动调框与框选历史切换 500 故障及补齐 500 运维日志堆栈
+
+### 改动方案
+
+1. **修复两处 PostgreSQL 未定类型参数 SQL（`web_backend/store.py`）**：
+   - `save_user_crop()`（`PUT /api/runs/{run_id}/records/{record_id}/crop`）与 `select_crop_revision()`（`POST /api/runs/{run_id}/records/{record_id}/crop/history`）原先使用 `last_modified_at = CASE WHEN ? IS NOT NULL THEN ? ELSE last_modified_at END`，在 PostgreSQL（`psycopg` v3）下因 `IS NOT NULL` 左侧参数缺少列类型上下文抛出 `IndeterminateDatatype: could not determine data type of parameter $8`。
+   - 改为在 Python 层归一化 `actor = actor_username or None` 与 `modified_at = now if actor else None`，SQL 统一改为 `last_modified_by = COALESCE(?, last_modified_by)` 与 `last_modified_at = COALESCE(?, last_modified_at)`，使 PostgreSQL 与 SQLite 均能安全推断列类型。
+2. **补齐 500 未捕获异常的运维日志堆栈（`web_backend/app.py`）**：
+   - 在 `observe_http` 中间件捕获未处理异常并向 `logger.error("HTTP request failed", ...)` 透传 `exc_info`，使 `JsonFormatter` 将 `error_type`、`exception` 与结构化 `traceback` 同步落盘至 `web_data/logs/ops_runtime.jsonl`，便于在 `/ops-logs` 直接定位 500 根因。
+3. **补充 PostgreSQL 与运维日志回归测试（`tests/test_shared_collaboration.py`、`tests/test_admin_ops_and_reanalyze.py`）**：
+   - 在 `SharedCollaborationApiTests`（自动覆盖 SQLite 与 `PostgreSQLFullApiIntegrationTests` 真实 PostgreSQL 双驱动）中补齐 `PUT .../crop`（正常保存、409 行版本冲突、Admin 变更恢复）与 `POST .../crop/history` 端到端回归测试。
+   - 在 `test_admin_ops_and_reanalyze.py` 补充 500 未捕获异常在 `ops_runtime.jsonl` 中携带 `error_type` / `exception` / `traceback` 的测试。
+
+### 验证计划
+
+- 运行 `pytest` 全量后端测试（含对接真实 `postgres:15-alpine` 实例的 PostgreSQL 集成测试）。
+- 检查当前 Docker `backend` 容器状态，按需重建重启 `backend` 并验证在线接口正常。
+
+### 实施结果与验证
+
+- 严格按方案完成 `web_backend/store.py`（`save_user_crop`、`select_crop_revision`）、`web_backend/app.py`（`observe_http`）以及双驱动回归测试改动。
+- 开发模式 `backend` 容器（`docker-compose.dev.yml` `uvicorn --reload`）已自动热重载加载最新代码，`PostgreSQL NOTIFY` 监听器与调度器正常启动，`/api/health` 返回 200。
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `CLAW_VIEW_OPS_LOG_ENABLED=false CLAW_VIEW_TEST_DATABASE_URL=... python3 -m pytest -q tests/`（对接独立临时 `postgres:15-alpine` 容器） | **126/126 通过**（0 失败 / 0 跳过；含新增 `test_crop_update_history_switch_conflict_and_restore` 在 SQLite 与真实 PostgreSQL 15 双端验证 `PUT .../crop`、`POST .../crop/history`、409 行版本冲突、Admin 恢复与访客无 actor 保存，以及 `test_unhandled_500_writes_exception_and_traceback_to_ops_logs` 验证 500 堆栈落盘） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-30：顶栏视觉引擎胶囊移除合并为欢迎语与首页主视觉右侧图案更新
+
+### 改动方案
+
+纯前端视觉与组件调整，不改动后端接口、认证逻辑或依赖：
+
+1. **移除 `EngineStatusBadge` 并合并身份欢迎语（`web_frontend/app/theme.tsx`、`web_frontend/app/session.tsx`、`web_frontend/app/page.tsx`、`web_frontend/app/compare/page.tsx`、`web_frontend/app/globals.css`）**：
+   - `theme.tsx`：移除不再使用的 `EngineStatusBadge` 组件及多余导入/常量。
+   - `page.tsx` 与 `compare/page.tsx`：从 `.portal-header-right` 删除 `<EngineStatusBadge />`，两页顶栏保持严格一致。
+   - `session.tsx`：更新 `IdentityBadge`，在状态点后以 `Have a nice day, {label}` 展示合并后的欢迎语（保留 `Admin` 角色徽标与已登录用户的登出按钮及无障碍标签）。
+   - `globals.css`：清理 `.engine-status-pill` / `.engine-status-dot*` 样式及对应变量，新增 `.identity-badge-greeting` / `.identity-badge-greeting-prefix` 排版规则（`≤ 1050px` 隐藏前缀防止窄屏拥挤）。
+2. **仅更新首页主视觉板右侧图案（`web_frontend/app/page.tsx`、`web_frontend/app/globals.css`）**：
+   - `page.tsx`：保留 `.hero-plate` 全部现有文案、页脚与四角定位十字不变，仅重写 `.hero-plate-schematic` SVG（`viewBox="0 0 260 320"`、`preserveAspectRatio="xMaxYMid meet"`）：按参考图比例重绘外圈实线圆、内圈虚线圆、横纵点划线中心轴、高清晰度蓝色检测框、左上/右下实体蓝角点及顶部蓝色等宽标注 `FAI 12 · Ø42.00`。
+   - `globals.css`：新增双主题 `--hero-plate-schematic-line` 变量并将 `.hero-plate-schematic` 的 `max-width` 校准为 `56%`，保证图案贴右齐边、比例与对比度还原参考图且不与主标题冲突。
+
+### 验证计划
+
+- 执行 `cd web_frontend && node --test tests/*.test.mjs`、`./node_modules/.bin/tsc --noEmit --incremental false`、`npm run lint`、`./node_modules/.bin/next build --webpack` 与 `git diff --check`。
+
+### 实施结果与验证
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `cd web_frontend && node --test tests/*.test.mjs` | **28/28 通过** |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（6/6 静态页面含 `/`、`/compare`、`/ops-logs`、`/scan` 全部预渲染通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-30：精简提示条、管理员「0度測試」沙盒、禁止删除中央库与共享任务本地暂停
+
+### 改动方案
+
+1. **后端「0度測試」物理隔离与中央库禁删硬保护（`web_backend/app.py`、`web_backend/logging_config.py`）**：
+   - `logging_config.py`：`JsonFormatter.fields` 新增 `zero_degree_test` 字段用于运维日志追踪。
+   - `app.py`：
+     - `POST /api/runs` 新增表单字段 `zero_degree_test: bool = Form(default=False)`；非管理员传入 `true` 返回 HTTP 403。管理员勾选 `zero_degree_test=true` 时，跳过 SHA-256 去重且零触碰中央 PostgreSQL，直接以专属隔离键 `admin_zero:{username}` 写入本地临时 `GUEST_STORE` 与 `GUEST_RUNS_DIR` 从零分析（`is_shared=False, zero_degree_test=True`）；未勾选时移除此前 `force_reanalyze=session.is_admin`，使管理员与普通用户上传行为完全一致。
+     - `_resolve_run_context()` 支持管理员透明访问自身 `admin_zero:{username}` 本地临时任务，与中央共享图纸完全隔离。
+     - `DELETE /api/admin/documents/{document_id}` 固定返回 HTTP 403 禁止永久删除；`DELETE /api/runs/{run_id}` 仅允许删除隔离本地临时任务（访客 / 0度測試），对任意中央共享任务一律返回 HTTP 403。
+     - `POST /api/runs/{run_id}/cancel` 在共享任务被多人共用或存在多路活跃连接且未传 `force=true` 时，无论普通用户还是管理员均返回 `{"status": "detached"}`，不中断后台任务。
+2. **前端提示条精简、「0度測試」按钮与共享任务本地暂停（`web_frontend/app/scan/page.tsx`、`change-log-drawer.tsx`、`ui-errors.ts`、`ops-log-utils.ts`、`globals.css`）**：
+   - `scan/page.tsx`：移除 `sharedNoticeDismissed` 与状态 1/3/4 文案，`.scan-shared-notice` 仅在 `created.restored && created.is_shared` 时显示「已比對到相同圖紙，直接載入最新校驗結果。」；在顶栏 `.scan-header-actions` 为管理员新增「0度測試」切换按钮（默认关闭），勾选上传时随 `FormData` 提交 `zero_degree_test=true`；新增 `locallyPausedRunId` 状态，当 `cancelRun` 收到 `detached` 时立即停止本页轮询与 SSE、隐藏 AI 动效、顶栏展示「已暫停」与「繼續處理 / 選擇 PDF」，点击「繼續處理」解除本地暂停并刷新（若后台已停止则再调 `/resume`）。
+   - `change-log-drawer.tsx`：移除底部「永久刪除這份圖紙」区域及回调，仅保留审计追溯与单条变更恢复。
+   - `ui-errors.ts` & `ops-log-utils.ts` & `globals.css`：补齐中文错误映射（不暴露底层数据库措辞）、「0度測試」按钮/标签与「已暫停」状态点样式。
+
+### 验证计划
+
+- 同步更新后端测试（`tests/test_admin_ops_and_reanalyze.py`、`tests/test_shared_collaboration.py`、`tests/test_delete_record.py` 等），对接真实 `postgres:15-alpine` 实例验证：管理员未勾「0度測試」与普通用户去重一致、勾选「0度測試」零触碰 PostgreSQL 且独立运行、删除中央文档/任务一律 403、多人共用取消返回 `detached` 不影响他人。
+- 运行全量前端单测、`tsc --noEmit`、`npm run lint`、`next build --webpack` 及 `git diff --check`。
+
+### 实施结果与验证
+
+- 实际落地额外在 `_stream_and_validate_pdf()` 增加 `compute_sha256: bool = True` 开关，使管理员「0度測試」上传跳过 SHA-256 计算并将 `pdf_sha256` 记为 `None` 写入隔离临时库；同步在 `POST /api/runs/{run_id}/verify` 禁止对访客/0度測試临时任务执行共享校驗标記，并在 `tests/test_spire_seed_pipeline.py` 补齐 `orchestrator.wait_for_stage1()` 消除临时目录清理竞态。
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `CLAW_VIEW_TEST_DATABASE_URL=... python3 -m pytest -q tests/`（对接真实 `postgres:15-alpine` 实例 + 本地模拟 VLM 并发压测） | **123/123 通过**（0 失败 / 0 跳过；覆盖管理员未勾「0度測試」走正常 SHA-256 去重、勾选「0度測試」零触碰 PostgreSQL 与跳过 SHA-256、非管理员 403、禁止删除中央共享文档与共享任务 403、多人共用任务取消返回 `detached` 不影响后台及 `admin_zero_degree_test` 运维日志记录） |
+| `cd web_frontend && node --test tests/*.test.mjs` | **28/28 通过**（含 `ops-log-utils.test.mjs` 新增 `0度測試` 标签用例） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（6/6 静态页面全部预渲染通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
+## 2026-12-30：管理员运维日志与上传强制重新分析
+
+### 改动方案
+
+1. **管理员身份判定与操作者日志上下文（`web_backend/auth.py`、`web_backend/logging_config.py`）**：
+   - `auth.py`：在 `_resolve_is_admin()` 中增加 `username.strip().lower() == "admin"` 判定，与 `user=admin` 和环境变量白名单保持一致。
+   - `logging_config.py`：参考 `llm-graph-builder` 的 `RotatingFileHandler` JSONL 轮转写法，新增线程安全 `OpsJsonlHandler` 持久落盘到 `web_data/logs/ops_runtime.jsonl`（支持 `CLAW_VIEW_OPS_LOG_ENABLED`、`CLAW_VIEW_OPS_LOG_PATH`、`CLAW_VIEW_OPS_LOG_MAX_BYTES`、`CLAW_VIEW_OPS_LOG_BACKUP_COUNT`），新增 `actor_context`（`ContextVar`）与扩展字段（`username`、`role`、`document_id`、`pdf_name`、`model`、`force_reanalyze`、`restored`、`reanalyzed`、`detail`），对高频正常轮询降噪（`ops_log=False`）并脱敏敏感键；新增 `read_ops_logs()` 支持跨轮转文件倒序读取与过滤统计。
+2. **管理员上传强制重分析与运维日志接口（`web_backend/store.py`、`web_backend/app.py`、`web_backend/orchestrator.py`、`web_backend/extraction.py`）**：
+   - `store.py`：`register_or_match_document()` 新增 `force_reanalyze: bool = False` 参数；命中已有 `documents(sha256)` 且 `force_reanalyze=True` 时，为同一 `document_id` 创建全新 `runs` 记录，更新 `documents.current_run_id` / `storage_path` / `file_size` / `data_version+1` / `verification_status='unverified'`，写入 `change_logs(action='admin_reanalyze')`，并返回 `(doc, new_run, restored=False, replaced_run_id=old_run_id)`。
+   - `app.py`：
+     - `POST /api/runs` 为管理员传入 `force_reanalyze=True`；若替换了运行中的旧 `run_id`，安全取消旧任务与排队抽取，向旧任务发 `document_reanalyzed` 通知并返回 `reanalyzed: True`；
+     - 在 HTTP 中间件与关键业务端点注入 `actor_context` 并补充业务日志字段（对健康检查/正常 200 轮询与图片拉取降噪）；
+     - 新增 `GET /api/admin/logs`、`GET /api/admin/logs/runs/{run_id}`、`GET /api/admin/logs/download` 三个管理员专用接口（非管理员一律 403，子进程日志读取做严格路径归属校验）。
+   - `orchestrator.py` & `extraction.py`：在关键日志中补充 `pdf_name` / `model` 等诊断字段。
+3. **前端管理员导航入口与 `/ops-logs` 页面（新增 `web_frontend/app/ops-logs/page.tsx`、`web_frontend/app/ops-logs/ops-log-utils.ts`；改造 `session.tsx`、`page.tsx`、`compare/page.tsx`、`scan/page.tsx`、`globals.css`）**：
+   - 在 `session.tsx` 新增 `AdminOpsNavLink`，于 `/`、`/compare` 与 `/scan` 顶栏「版本比較」右侧仅向管理员渲染「運維日誌」入口（直达 `/ops-logs`）。
+   - 实现 `/ops-logs` 页面：顶部系统状态条（引擎、并发槽位、级别计数、5s 自动刷新开关、手动刷新、下载 JSONL）、多维度筛选栏（级别/模块/关键词/条数）、参考 `llm-graph-builder` `<details>` 的可折叠结构化日志列表（含 JSON 详情、错误栈、跳转对应图纸与按需展开 `spire_extraction.log` / `pipeline.log`），兼容繁体中文与「淺色極簡 / 深邃黑藍」双主题。
+   - `/scan` 上传逻辑支持 `reanalyzed` 提示「管理員上傳已觸發全新圖紙分析」。
+
+### 验证计划
+
+- 后端新增自动化测试覆盖：`username=admin` 识别、管理员重复上传强制创建新 `run_id` + 取消旧活跃任务 + 写入 `admin_reanalyze` 审计 + 普通用户后续命中新任务、`ops_runtime.jsonl` 轮转落盘/脱敏/降噪、`/api/admin/logs` 筛选与权限 403、`/api/admin/logs/runs/{run_id}` 子进程日志读取与下载，并跑全量 pytest（含既有回归测试）。
+- 前端新增 `ops-log-utils.test.mjs` 单测，运行全量前端测试、`tsc --noEmit`、`npm run lint` 与 `next build --webpack`。
+
+### 实施结果与验证
+
+- 实际落地时为保持 `register_or_match_document()` 与既有调用方完全兼容，保留 3 元组返回值 `(doc, run, restored)`，将 `reanalyzed`、`replaced_run_id`、`replaced_run_status` 附着在返回的 `doc` 字典中；`actor_context` 在 HTTP 中间件初始化为可变字典引用，确保 FastAPI 同步线程池端点中写入的 `username`/`role` 同步体现在中间件最终 `http_request` 运维日志中；`web_frontend/app/scan/change-log-drawer.tsx` 同步新增 `admin_reanalyze`（「管理員重新分析」）动作标签。
+
+| 检查项 | 执行结果 |
+| --- | --- |
+| `CLAW_VIEW_TEST_DATABASE_URL=... python3 -m pytest -q tests/`（对接真实 `postgres:15-alpine` 实例 + 本地模拟 VLM 并发压测） | **123/123 通过**（0 失败 / 0 跳过；含新增 `tests/test_admin_ops_and_reanalyze.py` 4 项测试，覆盖 SQLite + 真实 PostgreSQL 15 端到端：`username=admin` 判定、管理员重复上传强制建新 `run` + 取消旧活跃任务 + `admin_reanalyze` 审计 + 普通用户自动命中新任务、`ops_runtime.jsonl` 落盘/脱敏/轮询降噪/actor 透传、`/api/admin/logs*` 权限 403 与子进程日志读取） |
+| `cd web_frontend && node --test tests/*.test.mjs` | **28/28 通过**（含新增 `tests/ops-log-utils.test.mjs` 3 项单测） |
+| `cd web_frontend && ./node_modules/.bin/tsc --noEmit --incremental false` | 通过（0 类型错误） |
+| `cd web_frontend && npm run lint` | 通过（0 错误 / 0 警告） |
+| `cd web_frontend && ./node_modules/.bin/next build --webpack` | 通过（6/6 静态页面含 `/`、`/scan`、`/compare`、`/ops-logs` 全部预渲染通过） |
+| `git diff --check` | 通过，无空白或格式问题 |
+
 ## 2026-12-30：PostgreSQL 共享图纸库、URL/JWT 身份识别、访客隔离与首页 History
 
 ### 改动方案

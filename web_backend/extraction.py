@@ -318,8 +318,15 @@ def _run_extraction(
             result_status = "success"
             logger.info(
                 "Field extraction finished",
-                extra={"event": "extraction_finished", "run_id": record["run_id"],
-                       "record_id": record_id, "result": "success"},
+                extra={
+                    "event": "extraction_finished",
+                    "component": "EXTRACTION",
+                    "run_id": record["run_id"],
+                    "record_id": record_id,
+                    "model": model,
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                    "result": "needs_review" if needs_review else "success",
+                },
             )
         else:
             result_status = "cancelled"
@@ -329,8 +336,15 @@ def _run_extraction(
         )
         logger.exception(
             "Field extraction failed",
-            extra={"event": "extraction_failed", "run_id": record["run_id"],
-                   "record_id": record_id, "error_type": type(exc).__name__},
+            extra={
+                "event": "extraction_failed",
+                "component": "EXTRACTION",
+                "run_id": record["run_id"],
+                "record_id": record_id,
+                "model": model,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                "error_type": type(exc).__name__,
+            },
         )
     finally:
         EXTRACTION_ACTIVE.dec()
@@ -697,7 +711,7 @@ def extract_page1_metadata(
         return []
     visual_revision, visual_title = select_page1_metadata_crops(modules, output_dir)
     pdf_revision = pdf_title = None
-    context = {"run_id": run_id, "stage": "page1_metadata", "page_index": 1}
+    context = {"run_id": run_id, "stage": "page1_metadata", "page_index": 1, "component": "EXTRACTION"}
     if pdf_path and page_path:
         try:
             pdf_revision, pdf_title = crop_page1_metadata(

@@ -513,7 +513,9 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
         try:
             with patch.object(task_queue, "process_pdf_run", side_effect=process), \
                  patch.object(app_module, "STORE", self.store), \
+                 patch.object(app_module, "GUEST_STORE", self.store), \
                  patch.object(app_module, "RUNS_DIR", self.runs_dir), \
+                 patch.object(app_module, "GUEST_RUNS_DIR", self.runs_dir), \
                  patch.object(app_module, "TASK_QUEUE", q):
                 from tests._auth_helper import login_admin
                 login_admin(client)
@@ -559,8 +561,10 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
                     ).fetchone()[0]
                 self.assertAlmostEqual(meta_sec, 12.5)
 
-                # Verify cancel + deferred deletion protection on a completed run with pending metadata.
+                # Verify cancel + deferred deletion protection on an ephemeral completed run with pending metadata.
                 _, dir3 = self._create_run_on_disk("pdf3", ["3"])
+                with self.store.connect() as db:
+                    db.execute("UPDATE runs SET guest_session_id = 'admin_zero:admin' WHERE id = 'pdf3'")
                 meta3_started = threading.Event()
                 meta3_release = threading.Event()
 
@@ -587,6 +591,8 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
 
     def test_fast_cancel_resume_attempt_guard_and_deferred_deletion(self):
         _, run_dir = self._create_run_on_disk("cr_run", ["1"])
+        with self.store.connect() as db:
+            db.execute("UPDATE runs SET guest_session_id = 'admin_zero:admin' WHERE id = 'cr_run'")
         started = threading.Event()
         release = threading.Event()
 
@@ -601,7 +607,9 @@ class MultiPdfConcurrencyTests(unittest.TestCase):
         try:
             with patch.object(task_queue, "process_pdf_run", side_effect=slow_process), \
                  patch.object(app_module, "STORE", self.store), \
+                 patch.object(app_module, "GUEST_STORE", self.store), \
                  patch.object(app_module, "RUNS_DIR", self.runs_dir), \
+                 patch.object(app_module, "GUEST_RUNS_DIR", self.runs_dir), \
                  patch.object(app_module, "TASK_QUEUE", q):
                 from tests._auth_helper import login_admin
                 login_admin(client)

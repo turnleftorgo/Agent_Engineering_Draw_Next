@@ -1,12 +1,10 @@
 'use client';
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 
 export type ThemeMode = 'light' | 'dark';
 
 export const THEME_STORAGE_KEY = 'claw-view.theme.v1';
-
-const API_BASE = process.env.NEXT_PUBLIC_CLAW_VIEW_API ?? '';
 
 const listeners = new Set<() => void>();
 
@@ -143,32 +141,5 @@ export function ThemeIconToggle() {
         </svg>
       )}
     </button>
-  );
-}
-
-export function EngineStatusBadge() {
-  const [state, setState] = useState<'ready' | 'offline'>('ready');
-
-  useEffect(() => {
-    let cancelled = false;
-    const controller = new AbortController();
-    fetch(`${API_BASE}/api/health`, { cache: 'no-store', signal: controller.signal })
-      .then((res) => {
-        if (!cancelled) setState(res.ok ? 'ready' : 'offline');
-      })
-      .catch(() => {
-        if (!cancelled) setState('offline');
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, []);
-
-  return (
-    <div className="engine-status-pill" aria-live="polite">
-      <span className={`engine-status-dot ${state === 'ready' ? 'is-ready' : 'is-offline'}`} aria-hidden="true" />
-      <span>{state === 'ready' ? '視覺辨識引擎就緒' : '引擎連線中'}</span>
-    </div>
   );
 }

@@ -1,6 +1,6 @@
 import Link from 'next/link';
-import { BrandMark, EngineStatusBadge, ThemeSwitch } from '../theme';
-import { IdentityBadge } from '../session';
+import { BrandMark, ThemeSwitch } from '../theme';
+import { AdminOpsNavLink, IdentityBadge } from '../session';
 
 export default function ComparePage() {
   return (
@@ -15,11 +15,11 @@ export default function ComparePage() {
           <Link className="portal-nav-item" href="/">總覽</Link>
           <Link className="portal-nav-item" href="/scan">智慧掃描</Link>
           <Link className="portal-nav-item is-active" href="/compare" aria-current="page">版本比較</Link>
+          <AdminOpsNavLink className="portal-nav-item" />
         </nav>
 
         <div className="portal-header-right">
           <IdentityBadge />
-          <EngineStatusBadge />
           <ThemeSwitch />
         </div>
       </header>

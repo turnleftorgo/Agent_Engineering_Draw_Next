@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from openpyxl import Workbook
@@ -51,7 +51,14 @@ from .extraction import (
     queue_record_extraction,
     wait_for_extractions,
 )
-from .logging_config import logger, request_id_context
+from .logging_config import (
+    actor_context,
+    get_ops_log_path,
+    logger,
+    read_ops_logs,
+    request_id_context,
+    set_actor_context,
+)
 from .metrics import HTTP_DURATION, HTTP_REQUESTS
 from .model_settings import CONCURRENCY
 from .orchestrator import run_log, stage1_pending, wait_for_stage1
@@ -121,14 +128,30 @@ cors_origins = [
 ]
 
 
+_QUIET_OPS_GET_ROUTES = frozenset({
+    "/api/health",
+    "/api/auth/me",
+    "/api/runs/{run_id}",
+    "/api/admin/logs",
+    "/api/admin/logs/runs/{run_id}",
+    "/api/runs/{run_id}/pages/{page_index}",
+    "/api/runs/{run_id}/records/{record_id}/crop",
+    "/api/runs/{run_id}/progress/{page_index}/overview",
+    "/api/runs/{run_id}/progress/{page_index}/modules/{module_index}",
+    "/api/runs/{run_id}/progress/{page_index}/modules/{module_index}/source",
+})
+
+
 @app.middleware("http")
 async def observe_http(request: Request, call_next):
     if request.url.path == "/metrics":
         return await call_next(request)
     request_id = uuid.uuid4().hex
     context_token = request_id_context.set(request_id)
+    actor_token = actor_context.set({})
     started = time.perf_counter()
     status = 500
+    unhandled_exc: Exception | None = None
     try:
         response = await call_next(request)
         status = response.status_code
@@ -137,22 +160,37 @@ async def observe_http(request: Request, call_next):
             response.headers.setdefault("Cache-Control", "private, no-store")
             response.headers.setdefault("Referrer-Policy", "no-referrer")
         return response
+    except Exception as exc:
+        unhandled_exc = exc
+        raise
     finally:
         route = getattr(request.scope.get("route"), "path", "unmatched")
         elapsed = time.perf_counter() - started
         HTTP_REQUESTS.labels(request.method, route, str(status)).inc()
         HTTP_DURATION.labels(request.method, route).observe(elapsed)
-        if route != "/api/health":
-            logger.info(
-                "HTTP request completed",
-                extra={
-                    "event": "http_request",
-                    "method": request.method,
-                    "route": route,
-                    "status_code": status,
-                    "duration_ms": round(elapsed * 1000, 1),
-                },
-            )
+        if route != "/api/health" or status >= 400:
+            is_noisy_ok = request.method == "GET" and route in _QUIET_OPS_GET_ROUTES and status < 400
+            extra = {
+                "event": "http_request",
+                "component": "API",
+                "method": request.method,
+                "route": route,
+                "status_code": status,
+                "duration_ms": round(elapsed * 1000, 1),
+                "ops_log": not is_noisy_ok,
+            }
+            if status >= 500:
+                exc_info = (
+                    (type(unhandled_exc), unhandled_exc, unhandled_exc.__traceback__)
+                    if unhandled_exc is not None
+                    else None
+                )
+                logger.error("HTTP request failed", extra=extra, exc_info=exc_info)
+            elif status >= 400:
+                logger.warning("HTTP request rejected", extra=extra)
+            else:
+                logger.info("HTTP request completed", extra=extra)
+        actor_context.reset(actor_token)
         request_id_context.reset(context_token)
 
 
@@ -235,13 +273,25 @@ def _require_session(request: Request, *, require_context: bool = True) -> Sessi
     )
     if identity is None:
         raise HTTPException(status_code=401, detail="工作階段無效或已過期，請重新進入")
+    set_actor_context(identity.username, is_admin=identity.is_admin, is_guest=identity.is_guest)
     return identity
+
+
+def _require_admin(request: Request, *, detail: str = "僅管理員可存取運維日誌") -> SessionIdentity:
+    session = _require_session(request, require_context=True)
+    if not session.is_admin:
+        raise HTTPException(status_code=403, detail=detail)
+    return session
+
+
+def _admin_zero_owner(session: SessionIdentity) -> str:
+    return f"admin_zero:{(session.username or '').strip().lower()}"
 
 
 def _resolve_run_context(
     request: Request, run_id: str
 ) -> tuple[SessionIdentity, ScanStore, Path, dict[str, Any]]:
-    """Enforce strict physical separation between Guest SQLite and Central PostgreSQL."""
+    """Enforce strict physical separation between ephemeral SQLite and Central PostgreSQL."""
     session = _require_session(request, require_context=True)
     if session.is_guest:
         if not session.guest_session_id or not GUEST_STORE.guest_owns_run(run_id, session.guest_session_id):
@@ -258,7 +308,24 @@ def _resolve_run_context(
             "shared_user_count": 1,
             "can_edit": True,
             "is_shared": False,
+            "zero_degree_test": False,
         }
+
+    # Admin zero-degree test runs live strictly in ephemeral local storage (zero PostgreSQL touches).
+    if session.is_admin and GUEST_STORE.guest_owns_run(run_id, _admin_zero_owner(session)):
+        run = GUEST_STORE.get_run(run_id)
+        if run is not None:
+            return session, GUEST_STORE, GUEST_RUNS_DIR, {
+                "run": run,
+                "document": None,
+                "document_id": None,
+                "display_filename": str(run["pdf_name"]),
+                "has_personal_history": False,
+                "shared_user_count": 1,
+                "can_edit": True,
+                "is_shared": False,
+                "zero_degree_test": True,
+            }
 
     if STORE is None:
         raise HTTPException(status_code=503, detail="中央資料庫 PostgreSQL 尚未啟用")
@@ -270,6 +337,7 @@ def _resolve_run_context(
             raise HTTPException(status_code=404, detail="扫描任务不存在")
         raise HTTPException(status_code=403, detail="無權限存取未上傳的他人圖紙")
     access["is_shared"] = True
+    access["zero_degree_test"] = False
     return session, STORE, RUNS_DIR, access
 
 
@@ -366,7 +434,26 @@ def init_auth_session(
             data_dir=DATA_DIR,
         )
     except AuthError as exc:
+        logger.warning(
+            "Session authentication failed",
+            extra={
+                "event": "auth_failed",
+                "component": "AUTH",
+                "status_code": exc.status_code,
+                "detail": exc.detail,
+            },
+        )
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    set_actor_context(identity.username, is_admin=identity.is_admin, is_guest=identity.is_guest)
+    if not identity.is_guest and (payload.get("jwt") or payload.get("username") or payload.get("user_name")):
+        logger.info(
+            "Authenticated session established",
+            extra={
+                "event": "auth_session_created",
+                "component": "AUTH",
+                "detail": {"auth_source": identity.auth_source},
+            },
+        )
     return identity.to_public_dict()
 
 
@@ -430,48 +517,74 @@ def remove_user_history(request: Request, document_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/runs")
-def create_run(request: Request, pdf: UploadFile = File(...)) -> dict[str, Any]:
+def create_run(
+    request: Request,
+    pdf: UploadFile = File(...),
+    zero_degree_test: bool = Form(default=False),
+) -> dict[str, Any]:
     if not TASK_QUEUE.thread or not TASK_QUEUE.thread.is_alive() or TASK_QUEUE.stopping.is_set():
         raise HTTPException(status_code=503, detail="PDF 调度器不可用")
     session = _require_session(request, require_context=True)
+    if zero_degree_test and not session.is_admin:
+        raise HTTPException(status_code=403, detail="僅管理員可使用 0 度測試模式")
     if not pdf.filename or not pdf.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="请选择 PDF 文件")
 
-    # Guest uploads are physically isolated in local guest SQLite + guest_runs/.
-    if session.is_guest:
-        if not session.guest_session_id:
+    # Guest uploads and Admin zero-degree test runs are physically isolated in local
+    # ephemeral SQLite + guest_runs/ (skip SHA-256 matching & zero central PostgreSQL I/O).
+    if session.is_guest or (session.is_admin and zero_degree_test):
+        owner_key = session.guest_session_id if session.is_guest else _admin_zero_owner(session)
+        if not owner_key:
             raise HTTPException(status_code=401, detail="訪客工作階段無效")
+        is_zero_mode = bool(session.is_admin and zero_degree_test)
         run_id = uuid.uuid4().hex
         run_dir = GUEST_RUNS_DIR / run_id
         run_dir.mkdir(parents=True, exist_ok=False)
         pdf_path = run_dir / "source.pdf"
         try:
-            digest_hex, _ = _stream_and_validate_pdf(pdf, pdf_path)
+            digest_hex, _ = _stream_and_validate_pdf(pdf, pdf_path, compute_sha256=not is_zero_mode)
             GUEST_STORE.create_run(
                 run_id,
                 pdf.filename,
                 pdf_path,
                 run_dir,
-                digest_hex,
-                guest_session_id=session.guest_session_id,
+                None if is_zero_mode else digest_hex,
+                guest_session_id=owner_key,
             )
         except Exception:
             shutil.rmtree(run_dir, ignore_errors=True)
             raise
-        logger.info("Guest PDF accepted", extra={"event": "guest_pdf_accepted", "run_id": run_id})
+        logger.info(
+            "Admin zero-degree test PDF accepted" if is_zero_mode else "Guest PDF accepted",
+            extra={
+                "event": "admin_zero_degree_test" if is_zero_mode else "guest_pdf_accepted",
+                "component": "ORCHESTRATOR",
+                "run_id": run_id,
+                "pdf_name": pdf.filename,
+                "zero_degree_test": is_zero_mode,
+                "restored": False,
+                "reanalyzed": False,
+            },
+        )
         _notify_queue_new_work()
-        run_log(run_id, f"guest uploaded PDF: {pdf.filename}", component="API")
+        run_log(
+            run_id,
+            f"{'admin zero-degree test' if is_zero_mode else 'guest'} uploaded PDF: {pdf.filename}",
+            component="API",
+        )
         return {
             "run_id": run_id,
             "document_id": None,
             "status": "queued",
             "backend_instance_id": BACKEND_INSTANCE_ID,
             "restored": False,
+            "reanalyzed": False,
+            "zero_degree_test": is_zero_mode,
             "is_shared": False,
-            "is_guest": True,
+            "is_guest": session.is_guest,
         }
 
-    # Authenticated user: global SHA-256 deduplication in central PostgreSQL.
+    # Authenticated user (including Admin without zero_degree_test): global SHA-256 deduplication in PostgreSQL.
     if STORE is None:
         raise HTTPException(status_code=503, detail="中央資料庫 PostgreSQL 尚未啟用")
     run_id = uuid.uuid4().hex
@@ -490,6 +603,7 @@ def create_run(request: Request, pdf: UploadFile = File(...)) -> dict[str, Any]:
                 new_run_id=run_id,
                 pdf_path=pdf_path,
                 run_dir=run_dir,
+                force_reanalyze=False,
             )
         if restored:
             # Repair missing or corrupted source PDF on disk while preserving shared records.
@@ -507,12 +621,27 @@ def create_run(request: Request, pdf: UploadFile = File(...)) -> dict[str, Any]:
                 shutil.copyfile(pdf_path, tmp_repair)
                 os.replace(tmp_repair, target_pdf)
             shutil.rmtree(run_dir, ignore_errors=True)
+            logger.info(
+                "Shared PDF matched existing document",
+                extra={
+                    "event": "pdf_matched",
+                    "component": "API",
+                    "run_id": run["id"],
+                    "document_id": doc["id"],
+                    "pdf_name": pdf.filename,
+                    "zero_degree_test": False,
+                    "restored": True,
+                    "reanalyzed": False,
+                },
+            )
             return {
                 "run_id": run["id"],
                 "document_id": doc["id"],
                 "status": run["status"],
                 "backend_instance_id": BACKEND_INSTANCE_ID,
                 "restored": True,
+                "reanalyzed": False,
+                "zero_degree_test": False,
                 "is_shared": True,
                 "is_guest": False,
                 "data_version": run["data_version"],
@@ -522,7 +651,19 @@ def create_run(request: Request, pdf: UploadFile = File(...)) -> dict[str, Any]:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
 
-    logger.info("Shared PDF accepted", extra={"event": "pdf_accepted", "run_id": run_id})
+    logger.info(
+        "Shared PDF accepted",
+        extra={
+            "event": "pdf_accepted",
+            "component": "ORCHESTRATOR",
+            "run_id": run_id,
+            "document_id": doc["id"],
+            "pdf_name": pdf.filename,
+            "zero_degree_test": False,
+            "restored": False,
+            "reanalyzed": False,
+        },
+    )
     _notify_queue_new_work()
     run_log(run_id, f"user uploaded PDF: {pdf.filename}", component="API")
     return {
@@ -531,29 +672,34 @@ def create_run(request: Request, pdf: UploadFile = File(...)) -> dict[str, Any]:
         "status": "queued",
         "backend_instance_id": BACKEND_INSTANCE_ID,
         "restored": False,
+        "reanalyzed": False,
+        "zero_degree_test": False,
         "is_shared": True,
         "is_guest": False,
-        "data_version": 1,
-        "verification_status": "unverified",
+        "data_version": run["data_version"],
+        "verification_status": run["verification_status"],
     }
 
 
-def _stream_and_validate_pdf(pdf: UploadFile, destination_path: Path) -> tuple[str, int]:
+def _stream_and_validate_pdf(
+    pdf: UploadFile, destination_path: Path, *, compute_sha256: bool = True
+) -> tuple[str, int]:
     limit = int(os.environ.get("CLAW_VIEW_MAX_PDF_BYTES", str(256 * 1024 * 1024)))
     size = 0
-    digest = hashlib.sha256()
+    digest = hashlib.sha256() if compute_sha256 else None
     with destination_path.open("wb") as destination:
         while chunk := pdf.file.read(1024 * 1024):
             size += len(chunk)
             if size > limit:
                 raise HTTPException(status_code=413, detail="PDF 文件超过大小限制")
-            digest.update(chunk)
+            if digest is not None:
+                digest.update(chunk)
             destination.write(chunk)
     with destination_path.open("rb") as source:
         is_pdf = source.read(5) == b"%PDF-"
     if not is_pdf:
         raise HTTPException(status_code=400, detail="上传文件不是有效 PDF")
-    return digest.hexdigest(), size
+    return (digest.hexdigest() if digest is not None else ""), size
 
 
 # ----------------------------------------------------------------------
@@ -564,7 +710,13 @@ def _stream_and_validate_pdf(pdf: UploadFile, destination_path: Path) -> tuple[s
 def get_run(request: Request, run_id: str) -> dict[str, Any]:
     session, target_store, _, access = _resolve_run_context(request, run_id)
     capacity = _configured_capacity()
-    run = target_store.get_run_snapshot(run_id, max_concurrent_runs=capacity)
+    peer_stores = tuple(
+        store for store in (STORE, GUEST_STORE)
+        if store is not None and store is not target_store
+    )
+    run = target_store.get_run_snapshot(
+        run_id, max_concurrent_runs=capacity, peer_stores=peer_stores
+    )
     if not run:
         raise HTTPException(status_code=404, detail="扫描任务不存在")
     queue_wait = run.get("queue_wait")
@@ -577,6 +729,7 @@ def get_run(request: Request, run_id: str) -> dict[str, Any]:
     run["pdf_name"] = access["display_filename"]
     run["document_id"] = access["document_id"]
     run["is_shared"] = bool(access["is_shared"])
+    run["zero_degree_test"] = bool(access.get("zero_degree_test"))
     run["can_edit"] = bool(access["can_edit"])
     run["shared_user_count"] = int(access["shared_user_count"])
     if not session.is_admin:
@@ -684,14 +837,11 @@ def cancel_run(
     if force and not session.is_admin:
         raise HTTPException(status_code=403, detail="僅管理員可強制全域停止共享任務")
     if (
-        not session.is_guest
-        and not session.is_admin
+        access["is_shared"]
+        and not force
         and (access["shared_user_count"] > 1 or EVENT_HUB.subscriber_count(run_id) > 1)
     ):
-        return {
-            "status": "detached",
-            "detail": "其他使用者正共用此辨識任務，已退出等待，後台將繼續處理",
-        }
+        return {"status": "detached"}
     status = target_store.request_cancellation(
         run_id, has_background_stage1=stage1_pending(run_id) > 0,
     )
@@ -705,11 +855,11 @@ def cancel_run(
 
 @app.delete("/api/runs/{run_id}")
 def delete_run(request: Request, run_id: str) -> dict[str, str]:
-    session, target_store, runs_root, access = _resolve_run_context(request, run_id)
-    if not session.is_guest and not session.is_admin:
+    _, target_store, runs_root, access = _resolve_run_context(request, run_id)
+    if access["is_shared"]:
         raise HTTPException(
             status_code=403,
-            detail="普通使用者請從 History 移除個人紀錄；永久刪除中央共享檔案僅限管理員",
+            detail="系統已鎖定禁止刪除中央共享任務",
         )
     existing_run = access["run"]
     resolved_run_dir = Path(existing_run["run_dir"]).resolve()
@@ -738,39 +888,17 @@ def delete_run(request: Request, run_id: str) -> dict[str, str]:
 
 @app.delete("/api/admin/documents/{document_id}")
 def admin_delete_document(request: Request, document_id: str) -> dict[str, Any]:
-    session = _require_session(request, require_context=True)
-    if session.is_guest or not session.is_admin:
-        raise HTTPException(status_code=403, detail="僅管理員可永久刪除中央資料庫圖紙")
-    if STORE is None:
-        raise HTTPException(status_code=503, detail="中央資料庫 PostgreSQL 尚未啟用")
-    run_ids, run_dirs, deferred = STORE.request_document_deletion(document_id)
-    if not run_ids and not run_dirs:
-        raise HTTPException(status_code=404, detail="找不到該共享圖紙")
-    if deferred:
-        for rid in run_ids:
-            cancel_queued_extractions(rid)
-            if not STORE.is_attempt_active(rid):
-                _schedule_orphan_deletion_cleanup(STORE, RUNS_DIR, rid, document_id)
-        _notify_queue_new_work()
-    else:
-        runs_root = RUNS_DIR.resolve()
-        for raw_dir in run_dirs:
-            target = Path(raw_dir).resolve()
-            if target.parent == runs_root:
-                shutil.rmtree(target, ignore_errors=True)
-    return {
-        "status": "scheduled" if deferred else "deleted",
-        "document_id": document_id,
-    }
+    _require_session(request, require_context=True)
+    raise HTTPException(status_code=403, detail="系統已鎖定禁止刪除中央共享圖紙")
 
 
 @app.post("/api/runs/{run_id}/verify")
 def verify_run(
     request: Request, run_id: str, body: VerifyDocumentRequest
 ) -> dict[str, Any]:
-    session, target_store, _, _ = _resolve_run_context(request, run_id)
-    if session.is_guest:
-        raise HTTPException(status_code=403, detail="訪客模式不支援共享校驗標記")
+    session, target_store, _, access = _resolve_run_context(request, run_id)
+    if session.is_guest or not access["is_shared"]:
+        raise HTTPException(status_code=403, detail="訪客模式或 0 度測試不支援校驗標記")
     try:
         result = target_store.set_verification_status(
             run_id, body.status, actor_username=session.username or ""
@@ -1486,6 +1614,138 @@ def select_crop_history(
         component="API",
     )
     return public_record(updated, is_admin=session.is_admin)
+
+
+# ----------------------------------------------------------------------
+# Admin Ops Logs (JSONL runtime logs + per-run subprocess log tails)
+# ----------------------------------------------------------------------
+
+def _tail_text_file(path: Path, *, max_lines: int = 200, max_bytes: int = 24576) -> dict[str, Any]:
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        if size > max_bytes:
+            handle.seek(size - max_bytes)
+            raw = handle.read()
+            # Drop potentially truncated leading partial line.
+            newline_pos = raw.find(b"\n")
+            if newline_pos != -1:
+                raw = raw[newline_pos + 1 :]
+            truncated = True
+        else:
+            raw = handle.read()
+            truncated = False
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+        truncated = True
+    return {
+        "content": "\n".join(lines),
+        "line_count": len(lines),
+        "size_bytes": size,
+        "truncated": truncated,
+    }
+
+
+def _resolve_admin_run_dir(run_id: str) -> tuple[dict[str, Any] | None, Path | None]:
+    run: dict[str, Any] | None = None
+    allowed_roots: list[Path] = []
+    if STORE is not None:
+        run = STORE.get_run(run_id)
+        if run is not None:
+            allowed_roots.append(RUNS_DIR.resolve())
+    if run is None:
+        run = GUEST_STORE.get_run(run_id)
+        if run is not None:
+            allowed_roots.append(GUEST_RUNS_DIR.resolve())
+    if run is None:
+        return None, None
+    raw_dir = Path(str(run.get("run_dir") or ""))
+    try:
+        resolved = raw_dir.resolve()
+    except OSError:
+        return run, None
+    if not resolved.is_dir():
+        return run, None
+    if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+        return run, None
+    return run, resolved
+
+
+@app.get("/api/admin/logs")
+def get_admin_ops_logs(
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=500),
+    level: str = Query(default="", max_length=16),
+    component: str = Query(default="", max_length=32),
+    event: str = Query(default="", max_length=64),
+    run_id: str = Query(default="", max_length=64),
+    q: str = Query(default="", max_length=120),
+) -> dict[str, Any]:
+    _require_admin(request)
+    payload = read_ops_logs(
+        limit=limit,
+        level=level,
+        component=component,
+        event=event,
+        run_id=run_id,
+        query=q,
+    )
+    payload["system"] = health()
+    return payload
+
+
+@app.get("/api/admin/logs/runs/{run_id}")
+def get_admin_run_subprocess_logs(
+    request: Request,
+    run_id: str,
+    max_lines: int = Query(default=200, ge=20, le=500),
+) -> dict[str, Any]:
+    _require_admin(request)
+    run, run_dir = _resolve_admin_run_dir(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="找不到對應的掃描任務")
+    files: list[dict[str, Any]] = []
+    if run_dir is not None:
+        spire_log = run_dir / "spire_extraction.log"
+        if spire_log.is_file():
+            files.append({
+                "name": "spire_extraction.log",
+                **_tail_text_file(spire_log, max_lines=max_lines),
+            })
+        pipeline_dir = run_dir / "pipeline"
+        if pipeline_dir.is_dir():
+            for page_dir in sorted(pipeline_dir.glob("page_*")):
+                page_log = page_dir / "pipeline.log"
+                if page_log.is_file():
+                    files.append({
+                        "name": f"{page_dir.name}/pipeline.log",
+                        **_tail_text_file(page_log, max_lines=max_lines),
+                    })
+    return {
+        "run_id": run_id,
+        "pdf_name": run.get("pdf_name"),
+        "status": run.get("status"),
+        "error": run.get("error"),
+        "files": files,
+    }
+
+
+@app.get("/api/admin/logs/download")
+def download_admin_ops_logs(request: Request) -> Response:
+    _require_admin(request)
+    log_path = get_ops_log_path()
+    headers = {
+        "Content-Disposition": 'attachment; filename="claw_view_ops_runtime.jsonl"',
+        "Cache-Control": "private, no-store",
+    }
+    if not log_path.is_file():
+        return Response(content=b"", media_type="application/x-ndjson", headers=headers)
+    return FileResponse(
+        log_path,
+        media_type="application/x-ndjson",
+        filename="claw_view_ops_runtime.jsonl",
+        headers=headers,
+    )
 
 
 def _queue_extraction_safely(

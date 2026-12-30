@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import {
   createContext,
   useCallback,
@@ -231,7 +232,10 @@ export function IdentityBadge({ compact = false }: { compact?: boolean }) {
       }
     >
       <span className="identity-badge-dot" aria-hidden="true" />
-      <bdi className="identity-badge-name">{label}</bdi>
+      <span className="identity-badge-greeting">
+        <span className="identity-badge-greeting-prefix">Have a nice day, </span>
+        <bdi className="identity-badge-name">{label}</bdi>
+      </span>
       {identity.is_admin && <span className="identity-badge-role">Admin</span>}
       {!identity.is_guest && (
         <button
@@ -260,5 +264,27 @@ export function IdentityBadge({ compact = false }: { compact?: boolean }) {
         </button>
       )}
     </span>
+  );
+}
+
+export function AdminOpsNavLink({
+  className,
+  active = false,
+  label = '運維日誌',
+}: {
+  className: string;
+  active?: boolean;
+  label?: string;
+}) {
+  const { identity } = useSession();
+  if (!identity.is_admin) return null;
+  return (
+    <Link
+      className={`${className}${active ? ' is-active' : ''}`}
+      href="/ops-logs"
+      aria-current={active ? 'page' : undefined}
+    >
+      {label}
+    </Link>
   );
 }

@@ -32,32 +32,27 @@ const ACTION_LABELS: Record<string, string> = {
   record_delete: '刪除檢驗行',
   verify_status: '校驗狀態',
   restore: '管理員恢復',
+  admin_reanalyze: '管理員重新分析',
 };
 
 type Props = {
   runId: string;
-  documentId: string | null;
   pdfName: string;
   onClose: () => void;
   onRestored: () => Promise<void>;
-  onDocumentDeleted: () => void;
 };
 
 export function ChangeLogDrawer({
   runId,
-  documentId,
   pdfName,
   onClose,
   onRestored,
-  onDocumentDeleted,
 }: Props) {
   const { request } = useSession();
   const [items, setItems] = useState<ChangeLogItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [restoringId, setRestoringId] = useState<number | null>(null);
-  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState(false);
-  const [deletingDoc, setDeletingDoc] = useState(false);
 
   const [reloadTick, setReloadTick] = useState(0);
 
@@ -107,23 +102,6 @@ export function ChangeLogDrawer({
       setError(uiErrorMessage(cause, '恢復該筆變更失敗'));
     } finally {
       setRestoringId(null);
-    }
-  };
-
-  const handleDeleteDocument = async () => {
-    if (!documentId) return;
-    setDeletingDoc(true);
-    setError('');
-    try {
-      const res = await request(`/api/admin/documents/${encodeURIComponent(documentId)}`, {
-        method: 'DELETE',
-      });
-      await requireOk(res);
-      onDocumentDeleted();
-    } catch (cause) {
-      setError(uiErrorMessage(cause, '永久刪除圖紙失敗'));
-    } finally {
-      setDeletingDoc(false);
     }
   };
 
@@ -200,41 +178,6 @@ export function ChangeLogDrawer({
             </ul>
           )}
         </div>
-
-        {documentId && (
-          <footer className="changelog-footer">
-            {confirmDeleteDoc ? (
-              <div className="changelog-danger-confirm">
-                <span>確定要永久刪除這份圖紙及所有人的歷史紀錄？</span>
-                <div>
-                  <button
-                    type="button"
-                    disabled={deletingDoc}
-                    onClick={() => setConfirmDeleteDoc(false)}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    className="is-danger"
-                    disabled={deletingDoc}
-                    onClick={() => void handleDeleteDocument()}
-                  >
-                    {deletingDoc ? '刪除中…' : '確認永久刪除'}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="changelog-danger-btn"
-                onClick={() => setConfirmDeleteDoc(true)}
-              >
-                永久刪除這份圖紙（管理員）
-              </button>
-            )}
-          </footer>
-        )}
       </aside>
     </div>,
     document.body,

@@ -5,7 +5,7 @@ import json
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -23,7 +23,7 @@ from .postgres import (
     create_pool,
     jsonb_param,
 )
-from .queue_estimator import estimate_queue_wait
+from .queue_estimator import estimate_queue_wait_across_stores
 
 Connection = sqlite3.Connection | PostgresConnection
 Row = sqlite3.Row | PostgresRow
@@ -790,14 +790,24 @@ class ScanStore:
 
     def queued_prescans(self) -> list[tuple[str, Path, Path]]:
         """Return queued runs waiting for background text-layer prescan."""
+        return [
+            (run_id, pdf_path, run_dir)
+            for _, run_id, pdf_path, run_dir in self.queued_prescans_with_created_at()
+        ]
+
+    def queued_prescans_with_created_at(self) -> list[tuple[str, str, Path, Path]]:
+        """Return queued runs with created_at for cross-store global FIFO prescanning."""
         with self.connect() as db:
             rows = db.execute(
-                """SELECT id, pdf_path, run_dir FROM runs
+                """SELECT created_at, id, pdf_path, run_dir FROM runs
                    WHERE status = 'queued' AND delete_when_done = 0
                      AND plan_ready = 0 AND prescan_status = 'pending'
                    ORDER BY created_at ASC, id ASC"""
             ).fetchall()
-            return [(str(row["id"]), Path(row["pdf_path"]), Path(row["run_dir"])) for row in rows]
+            return [
+                (str(row["created_at"]), str(row["id"]), Path(row["pdf_path"]), Path(row["run_dir"]))
+                for row in rows
+            ]
 
     def set_prescan_result(
         self, run_id: str, estimated_points: int | None, estimated_pages: int | None = None,
@@ -944,9 +954,29 @@ class ScanStore:
             ).fetchone()[0]
             return int(count)
 
-    def claim_next_queued_attempt(self, max_concurrent_runs: int | None = None) -> tuple[str, int] | None:
+    def peek_next_queued(self) -> tuple[str, str] | None:
+        """Return (created_at, run_id) for the oldest queued PDF without claiming it."""
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT created_at, id
+                   FROM runs
+                   WHERE status = 'queued' AND delete_when_done = 0
+                   ORDER BY created_at ASC, id ASC
+                   LIMIT 1"""
+            ).fetchone()
+            return (str(row["created_at"]), str(row["id"])) if row else None
+
+    def claim_next_queued_attempt(
+        self,
+        max_concurrent_runs: int | None = None,
+        *,
+        concurrency_limit: int | None = None,
+        external_active: int = 0,
+    ) -> tuple[str, int] | None:
         """Atomically claim the oldest queued PDF and register a new attempt slot."""
         capacity = max(1, int(max_concurrent_runs if max_concurrent_runs is not None else CONCURRENCY.max_concurrent_runs))
+        recorded_limit = max(capacity, int(concurrency_limit if concurrency_limit is not None else capacity))
+        ext_active = max(0, int(external_active))
         with self.transaction(advisory_key=QUEUE_CLAIM_LOCK_ID) as db:
             active_load = int(
                 db.execute("SELECT COUNT(*) FROM run_attempts WHERE finished_at IS NULL").fetchone()[0]
@@ -978,7 +1008,7 @@ class ScanStore:
                 """INSERT INTO run_attempts(
                        run_id, attempt_id, concurrency_limit, active_load, queued_at, started_at
                    ) VALUES (?, ?, ?, ?, ?, ?)""",
-                (run_id, next_attempt, capacity, active_load + 1, queued_at, now),
+                (run_id, next_attempt, recorded_limit, active_load + ext_active + 1, queued_at, now),
             )
             return run_id, next_attempt
 
@@ -1237,11 +1267,30 @@ class ScanStore:
             row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return self._serialize_run(dict(row)) if row else None
 
+    def _dedupe_peer_stores(self, peer_stores: Sequence[ScanStore | None]) -> list[ScanStore]:
+        peers: list[ScanStore] = []
+        seen_ids: set[int] = {id(self)}
+        self_sqlite = None if self.is_postgres else self.database_path.resolve()
+        for peer in peer_stores:
+            if peer is None or id(peer) in seen_ids:
+                continue
+            if not self.is_postgres and not peer.is_postgres:
+                if peer.database_path.resolve() == self_sqlite:
+                    continue
+            seen_ids.add(id(peer))
+            peers.append(peer)
+        return peers
+
     def get_run_snapshot(
-        self, run_id: str, *, max_concurrent_runs: int | None = None,
+        self,
+        run_id: str,
+        *,
+        max_concurrent_runs: int | None = None,
+        peer_stores: Sequence[ScanStore | None] = (),
     ) -> dict[str, Any] | None:
-        """Read the table, progress, and queue wait at the same committed DB snapshot."""
+        """Read the table, progress, and cross-store queue wait at a consistent DB snapshot."""
         capacity = max(1, int(max_concurrent_runs if max_concurrent_runs is not None else CONCURRENCY.max_concurrent_runs))
+        peers = self._dedupe_peer_stores(peer_stores)
         with self.transaction(snapshot=True) as db:
             row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             if row is None:
@@ -1249,11 +1298,16 @@ class ScanStore:
             progress = self._get_progress(db, run_id)
             progress["pending_auto_extractions"] = self._pending_auto_extraction_count(db, run_id)
             serialized = self._serialize_run(dict(row))
+            queue_wait = (
+                estimate_queue_wait_across_stores(db, run_id, capacity, peer_stores=peers)
+                if row["status"] == "queued"
+                else None
+            )
             return {
                 **serialized,
                 "records": self._list_records(db, run_id),
                 "progress": progress,
-                "queue_wait": estimate_queue_wait(db, run_id, capacity) if row["status"] == "queued" else None,
+                "queue_wait": queue_wait,
             }
 
     @staticmethod
@@ -2376,30 +2430,32 @@ class ScanStore:
             )
             next_version = int(record["crop_version"] or 0) + 1
             next_row_version = current_row_version + 1
+            actor = actor_username or None
+            modified_at = now if actor else None
             db.execute(
                 """UPDATE records
                    SET user_bbox = ?, user_crop_path = ?, active_crop_index = ?,
                        crop_version = ?, row_version = ?, extraction_status = ?,
                        last_modified_by = COALESCE(?, last_modified_by),
-                       last_modified_at = CASE WHEN ? IS NOT NULL THEN ? ELSE last_modified_at END,
+                       last_modified_at = COALESCE(?, last_modified_at),
                        updated_at = ?
                    WHERE id = ?""",
                 (
                     serialized, str(crop_path), next_index,
                     next_version, next_row_version, next_status,
-                    actor_username, actor_username, now,
+                    actor, modified_at,
                     now, record_id,
                 ),
             )
             doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
-            if actor_username:
+            if actor:
                 self._log_change(
                     db,
                     document_id=doc_id,
                     run_id=run_id,
                     record_id=record_id,
                     fai=record["fai"],
-                    actor_username=actor_username,
+                    actor_username=actor,
                     action="crop_update",
                     field_name="crop",
                     before_value=str(prev_bbox),
@@ -2507,13 +2563,15 @@ class ScanStore:
 
             prev_bbox = record["user_bbox"] or record["model_bbox"]
             prev_crop_path = record["user_crop_path"] or record["model_crop_path"]
+            actor = actor_username or None
+            modified_at = now if actor else None
             db.execute(
                 """UPDATE records
                    SET user_bbox = ?, user_crop_path = ?, active_crop_index = ?,
                        crop_version = crop_version + 1, row_version = row_version + 1,
                        crop_sha256 = ?, extraction_status = ?, extraction_error = ?,
                        last_modified_by = COALESCE(?, last_modified_by),
-                       last_modified_at = CASE WHEN ? IS NOT NULL THEN ? ELSE last_modified_at END,
+                       last_modified_at = COALESCE(?, last_modified_at),
                        updated_at = ?
                    WHERE id = ?""",
                 (
@@ -2523,22 +2581,21 @@ class ScanStore:
                     target_sha256,
                     next_status,
                     next_error,
-                    actor_username,
-                    actor_username,
-                    now,
+                    actor,
+                    modified_at,
                     now,
                     record_id,
                 ),
             )
             doc_id, data_version = self._bump_data_version(db, run_id, downgrade_verified=True)
-            if actor_username:
+            if actor:
                 self._log_change(
                     db,
                     document_id=doc_id,
                     run_id=run_id,
                     record_id=record_id,
                     fai=record["fai"],
-                    actor_username=actor_username,
+                    actor_username=actor,
                     action="crop_history_switch",
                     field_name="crop",
                     before_value=str(prev_bbox),
@@ -2992,12 +3049,21 @@ class ScanStore:
         new_run_id: str,
         pdf_path: Path,
         run_dir: Path,
+        force_reanalyze: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any], bool]:
-        """Atomically register a unique global PDF or match the existing shared document."""
+        """Atomically register a unique global PDF or match the existing shared document.
+
+        When ``force_reanalyze=True`` (used for Admin uploads), an existing
+        document receives a brand-new queued run and ``documents.current_run_id``
+        switches to it while recording an ``admin_reanalyze`` audit log.
+        """
         now_dt = _utc_now_dt()
         now_ts = self._ts_param(now_dt)
         now_iso = now_dt.isoformat()
         new_doc_id = uuid.uuid4().hex
+        reanalyzed = False
+        replaced_run_id: str | None = None
+        replaced_run_status: str | None = None
         with self.transaction() as db:
             self.upsert_user(username)
             inserted = db.execute(
@@ -3054,13 +3120,26 @@ class ScanStore:
                 if doc_row is None:
                     raise RuntimeError("文档并发去重读取失败")
                 doc_id = str(doc_row["id"])
-                run_id = str(doc_row["current_run_id"] or "")
+                old_run_id = str(doc_row["current_run_id"] or "")
                 existing_run = (
-                    db.execute("SELECT id FROM runs WHERE id = ? AND delete_when_done = 0", (run_id,)).fetchone()
-                    if run_id
+                    db.execute(
+                        "SELECT id, status FROM runs WHERE id = ? AND delete_when_done = 0",
+                        (old_run_id,),
+                    ).fetchone()
+                    if old_run_id
                     else None
                 )
-                if existing_run is None:
+                if existing_run is None or force_reanalyze:
+                    reanalyzed = existing_run is not None and force_reanalyze
+                    if reanalyzed and existing_run is not None:
+                        replaced_run_id = str(existing_run["id"])
+                        replaced_run_status = str(existing_run["status"] or "")
+                    next_version = int(doc_row["data_version"] or 1) + (1 if reanalyzed else 0)
+                    next_verification = (
+                        "unverified"
+                        if reanalyzed
+                        else str(doc_row["verification_status"] or "unverified")
+                    )
                     run_id = new_run_id
                     db.execute(
                         """INSERT INTO runs(
@@ -3078,16 +3157,50 @@ class ScanStore:
                             now_iso,
                             now_iso,
                             sha256,
-                            int(doc_row["data_version"] or 1),
-                            str(doc_row["verification_status"] or "unverified"),
+                            next_version,
+                            next_verification,
                         ),
                     )
-                    db.execute(
-                        "UPDATE documents SET current_run_id = ?, file_size = ?, storage_path = ?, updated_at = ? WHERE id = ?",
-                        (run_id, int(file_size), relative_storage_path, now_ts, doc_id),
-                    )
+                    if reanalyzed:
+                        db.execute(
+                            """UPDATE documents
+                               SET current_run_id = ?, file_size = ?, storage_path = ?,
+                                   data_version = ?, verification_status = 'unverified',
+                                   verified_by = NULL, verified_at = NULL,
+                                   verified_data_version = NULL, updated_at = ?
+                               WHERE id = ?""",
+                            (run_id, int(file_size), relative_storage_path, next_version, now_ts, doc_id),
+                        )
+                        self._log_change(
+                            db,
+                            document_id=doc_id,
+                            run_id=run_id,
+                            record_id=None,
+                            fai=None,
+                            actor_username=username,
+                            action="admin_reanalyze",
+                            field_name="current_run_id",
+                            before_value=replaced_run_id,
+                            after_value=run_id,
+                            snapshot={
+                                "replaced_run_id": replaced_run_id,
+                                "replaced_status": replaced_run_status,
+                                "uploaded_filename": uploaded_filename,
+                            },
+                            data_version=next_version,
+                        )
+                        if replaced_run_id:
+                            self._emit_change(
+                                db, replaced_run_id, doc_id, next_version, "document_reanalyzed"
+                            )
+                    else:
+                        db.execute(
+                            "UPDATE documents SET current_run_id = ?, file_size = ?, storage_path = ?, updated_at = ? WHERE id = ?",
+                            (run_id, int(file_size), relative_storage_path, now_ts, doc_id),
+                        )
                     restored = False
                 else:
+                    run_id = old_run_id
                     restored = True
 
             db.execute(
@@ -3109,6 +3222,9 @@ class ScanStore:
         doc_out["created_at"] = _iso_ts(doc_out.get("created_at"))
         doc_out["updated_at"] = _iso_ts(doc_out.get("updated_at"))
         doc_out["verified_at"] = _iso_ts(doc_out.get("verified_at"))
+        doc_out["reanalyzed"] = reanalyzed
+        doc_out["replaced_run_id"] = replaced_run_id
+        doc_out["replaced_run_status"] = replaced_run_status
         return doc_out, run_out, restored
 
     def get_user_run_access(

@@ -1,6 +1,6 @@
 import Link from 'next/link';
-import { BrandMark, EngineStatusBadge, ThemeSwitch } from './theme';
-import { IdentityBadge } from './session';
+import { BrandMark, ThemeSwitch } from './theme';
+import { AdminOpsNavLink, IdentityBadge } from './session';
 import { PortalHistory } from './portal-history';
 
 export default function Home() {
@@ -16,11 +16,11 @@ export default function Home() {
           <Link className="portal-nav-item is-active" href="/" aria-current="page">總覽</Link>
           <Link className="portal-nav-item" href="/scan">智慧掃描</Link>
           <Link className="portal-nav-item" href="/compare">版本比較</Link>
+          <AdminOpsNavLink className="portal-nav-item" />
         </nav>
 
         <div className="portal-header-right">
           <IdentityBadge />
-          <EngineStatusBadge />
           <ThemeSwitch />
         </div>
       </header>
@@ -35,20 +35,30 @@ export default function Home() {
 
             <svg
               className="hero-plate-schematic"
-              viewBox="0 0 220 300"
+              viewBox="0 0 260 320"
+              preserveAspectRatio="xMaxYMid meet"
               fill="none"
               aria-hidden="true"
             >
-              <circle cx="152" cy="148" r="88" stroke="var(--hero-plate-line)" strokeWidth="1" />
-              <circle cx="152" cy="148" r="48" stroke="var(--hero-plate-line)" strokeWidth="1" strokeDasharray="4 4" />
-              <line x1="48" y1="148" x2="220" y2="148" stroke="var(--hero-plate-line)" strokeWidth="0.9" strokeDasharray="10 4 2 4" />
-              <line x1="152" y1="24" x2="152" y2="272" stroke="var(--hero-plate-line)" strokeWidth="0.9" strokeDasharray="10 4 2 4" />
-              <rect x="108" y="104" width="88" height="88" stroke="var(--hero-plate-accent)" strokeWidth="1" strokeOpacity="0.4" />
-              <rect x="105" y="101" width="5" height="5" fill="var(--hero-plate-accent)" fillOpacity="0.54" />
-              <rect x="193" y="189" width="5" height="5" fill="var(--hero-plate-accent)" fillOpacity="0.54" />
+              <circle cx="163" cy="158" r="108" stroke="var(--hero-plate-schematic-line)" strokeWidth="1.05" />
+              <circle cx="163" cy="158" r="62" stroke="var(--hero-plate-schematic-line)" strokeWidth="1" strokeDasharray="4 4" />
+              <line x1="28" y1="158" x2="260" y2="158" stroke="var(--hero-plate-schematic-line)" strokeWidth="0.95" strokeDasharray="10 4 2.5 4" />
+              <line x1="163" y1="22" x2="163" y2="294" stroke="var(--hero-plate-schematic-line)" strokeWidth="0.95" strokeDasharray="10 4 2.5 4" />
+              <text
+                x="113"
+                y="93"
+                fill="var(--hero-plate-accent)"
+                fillOpacity="0.86"
+                fontFamily="var(--font-geist-mono)"
+                fontSize="13"
+                letterSpacing="0.02em"
+              >
+                FAI 12 · Ø42.00
+              </text>
+              <rect x="105" y="100" width="116" height="116" stroke="var(--hero-plate-accent)" strokeWidth="1.2" strokeOpacity="0.62" />
+              <rect x="102" y="97" width="6" height="6" fill="var(--hero-plate-accent)" fillOpacity="0.82" />
+              <rect x="217.5" y="212.5" width="7" height="7" fill="var(--hero-plate-accent)" fillOpacity="0.86" />
             </svg>
-
-            <p className="hero-plate-kicker">CLAW VIEW</p>
 
             <div className="hero-plate-title-wrap">
               <h1 id="hero-title">
@@ -59,8 +69,7 @@ export default function Home() {
             </div>
 
             <div className="hero-plate-footer" aria-hidden="true">
-              <span>INSPECTION · VERIFICATION · DELIVERY</span>
-              <span>PRECISION SUITE</span>
+              <span>AUTO-CAPTURE · AUDIT · EXPORT</span>
             </div>
           </div>
 

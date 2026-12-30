@@ -7,9 +7,9 @@
 - **网关**：Docker Compose 启动 PostgreSQL（默认 `postgres:15-alpine`，兼容 12～17，可通过 `POSTGRES_IMAGE` 覆盖）、前端、后端和 Nginx；Nginx 对 `/api/runs/*/events` 关闭 `proxy_buffering` 以支持 SSE 实时推送，其余 `/api` 转发到后端、页面转发到前端，默认宿主机入口端口为 3030。
 - **持久化**：
   - **中央共享库（PostgreSQL，默认 15，兼容 12～17）**：由 `web_backend/postgres.py` + 版本化纯 SQL 脚本（`postgres_001.sql`，`claw_schema_migrations` 校验与 `pg_advisory_xact_lock` 启动串行迁移，无 ORM/Alembic）管理，保存 `users`、`auth_sessions`、`documents`（全局 `sha256 UNIQUE`、`data_version`、`verification_status`）、`user_documents`（用户独立 History 与个人上传文件名）、`change_logs`（全量人工变更与删行快照）、`runs`（含 `document_id`、`metadata_versions` JSONB、`attempt_id`、`plan_ready`）、`records`（含 `row_version`、`field_versions` JSONB、`user_edited_fields`）、`crop_revisions`、`run_attempts`、`page_progress`、`inspection_points`、`inspection_timing`、`deleted_candidates`、`active_refinements`。
-  - **访客物理隔离存储（本地临时 SQLite）**：访客不读写 PostgreSQL，使用 HMAC 签名临时 Cookie 与本地 `web_data/guest_tmp/guest.sqlite3` + `web_data/guest_runs/`，到期由调度器自动清理。
-  - **大体积文件存储**：`web_data/runs/` 保存共享 PDF、页面 PNG、FAI 截图、事件与日志，Docker 挂载 `./web_data`。
-- **认证与实时协同**：支持 URL `?jwt=...`（`PyJWT` 算法白名单验签，兼容无 `exp` 载荷，验签失败明确拒绝不降级）与 URL 查询参数（`username`/`user_name`、`display_name`、`email`、`groups` URL 解码拆组、`user=admin`、`theme=light|dark`）入口，前端换取 `HttpOnly; SameSite=Lax` Cookie 与标签页级 `X-Claw-Context`（图片与 SSE 使用 `?ctx=` 参数）并立即清除地址栏参数；实时协同采用单连接 PostgreSQL `LISTEN/NOTIFY` + FastAPI SSE（200ms 合并节流、25s 心跳）。
+  - **访客与管理员「0度測試」物理隔离存储（本地临时 SQLite）**：访客与开启「0度測試」的管理员上传完全不读写 PostgreSQL（0度測試亦不计算/比对 SHA-256），独立落盘至本地 `web_data/guest_tmp/guest.sqlite3` + `web_data/guest_runs/`，到期由调度器自动清理；中央共享库文档与任务全面禁止从应用层删除。
+  - **大体积文件与运维日志存储**：`web_data/runs/` 保存共享 PDF、页面 PNG、FAI 截图、事件与子进程日志；`web_data/logs/ops_runtime.jsonl` 通过线程安全 `RotatingFileHandler`（默认单文件 10 MB、保留 5 份轮转）持久化脱敏后的结构化 JSONL 运维日志，均随 Docker `./web_data` 卷持久化。
+- **认证与实时协同**：支持 URL `?jwt=...`（`PyJWT` 算法白名单验签，兼容无 `exp` 载荷，验签失败明确拒绝不降级）与 URL 查询参数（`username`/`user_name`、`display_name`、`email`、`groups` URL 解码拆组、`user=admin` / `username=admin`、`theme=light|dark`）入口，前端换取 `HttpOnly; SameSite=Lax` Cookie 与标签页级 `X-Claw-Context`（图片与 SSE 使用 `?ctx=` 参数）并立即清除地址栏参数；实时协同采用单连接 PostgreSQL `LISTEN/NOTIFY` + FastAPI SSE（200ms 合并节流、25s 心跳）。
 - **导出**：后端使用 openpyxl 生成带有效截图的 Excel，使用标准库 `zipfile` 流式导出全量截图包（ZIP）。
 
 ## 图纸识别
@@ -30,7 +30,7 @@
 
 ## 任务取消
 
-扫描页通过 `POST /api/runs/{run_id}/cancel` 请求取消。若为多人共享运行中的正式任务，普通用户取消仅退出本人等待、不中断其他用户；仅本人使用、访客临时任务或管理员显式带 `?force=true` 时，后端原子更新数据库状态，停止 PDF 渲染或视觉流水线进程组，取消排队的字段抽取并阻止迟到结果写回；已生成的数据保留。已发送的模型请求不保证在外部服务端停止。
+扫描页通过 `POST /api/runs/{run_id}/cancel` 请求取消。若为多人共享运行中的正式任务（未带 `?force=true`），后端返回 `detached` 不中断后台为他人继续处理的任务，当前点击用户的前端页签立即进入本地「已暫停」态（停止轮询与 SSE，点击「繼續處理」可无缝恢复同步）；仅本人使用或本地临时任务（访客 / 0度測試）时，后端原子更新数据库状态，停止 PDF 渲染或视觉流水线进程组，取消排队的字段抽取并阻止迟到结果写回；已生成的数据保留。已发送的模型请求不保证在外部服务端停止。
 
 ## 配置和启动
 
@@ -45,6 +45,7 @@
 - `CLAW_VIEW_RECOVERY_ENDPOINT`、`CLAW_VIEW_RECOVERY_MODEL`：可分别指定截图恢复服务和模型。
 - `CLAW_VIEW_EXTRACTION_ENDPOINT`、`CLAW_VIEW_EXTRACTION_MODEL`：可分别指定字段提取服务和模型，未指定时回退公共配置。
 - `CLAW_VIEW_API_KEY`：模型服务凭证；`CLAW_VIEW_PROXY_ENABLED` / `CLAW_VIEW_PROXY_URL` 控制模型请求代理。
+- `CLAW_VIEW_OPS_LOG_ENABLED` / `CLAW_VIEW_OPS_LOG_PATH` / `CLAW_VIEW_OPS_LOG_MAX_BYTES` / `CLAW_VIEW_OPS_LOG_BACKUP_COUNT`：运维 JSONL 日志持久化轮转开关、文件路径（默认 `web_data/logs/ops_runtime.jsonl`）、单文件上限（默认 10 MB）与轮转保留份数（默认 5）。
 - `CLAW_VIEW_FRONTEND_PORT` 控制 Compose 的宿主机入口端口；本地非 Docker 开发可使用 `python3 run_claw_view.py`。
 
 详细业务规则、状态及验收见 `prd.md` 与 `implement_plan.md`；Python 依赖见 `web_backend/requirements.txt`，前端依赖见 `web_frontend/package.json`。
