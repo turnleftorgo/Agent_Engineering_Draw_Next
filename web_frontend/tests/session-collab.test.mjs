@@ -15,7 +15,7 @@ import {
   versionedWrite,
 } from '../app/scan/collaboration.ts';
 
-test('parseEntryFromUrl parses upstream query identity, groups, admin user, and theme', () => {
+test('parseEntryFromUrl keeps identity, groups and admin role but ignores the upstream theme', () => {
   const url = new URL(
     'http://localhost:3030/?username=admin&display_name=Administrator&email=mceg-mac1-abay%40mail.foxconn.com&groups=EBR%2CEmailTest%2Cadmin%2C%E6%B7%B1%E5%9C%B3%E5%B7%A5%E7%A8%8B%E6%8A%80%E8%A1%93%E4%B8%AD%E5%BF%83&user=admin&theme=light',
   );
@@ -26,7 +26,7 @@ test('parseEntryFromUrl parses upstream query identity, groups, admin user, and 
   assert.equal(input.display_name, 'Administrator');
   assert.equal(input.email, 'mceg-mac1-abay@mail.foxconn.com');
   assert.equal(input.user, 'admin');
-  assert.equal(input.theme, 'light');
+  assert.equal(Object.hasOwn(input, 'theme'), false);
   assert.ok(input.groups?.includes('深圳工程技術中心'));
   assert.equal(cleanUrlAfterExchange(url), '/');
 });
@@ -34,14 +34,21 @@ test('parseEntryFromUrl parses upstream query identity, groups, admin user, and 
 test('parseEntryFromUrl prioritizes jwt over query username and preserves empty jwt for rejection', () => {
   const jwtUrl = new URL('http://localhost:3030/?jwt=abc.def.ghi&username=spoof&theme=dark');
   const parsed = parseEntryFromUrl(jwtUrl);
-  assert.equal(parsed.input.jwt, 'abc.def.ghi');
-  assert.equal(parsed.input.username, undefined);
-  assert.equal(parsed.input.theme, 'dark');
+  assert.deepEqual(parsed.input, { jwt: 'abc.def.ghi' });
+  assert.equal(cleanUrlAfterExchange(jwtUrl), '/');
 
   const emptyJwtUrl = new URL('http://localhost:3030/?jwt=&username=spoof');
   const emptyParsed = parseEntryFromUrl(emptyJwtUrl);
   assert.equal(emptyParsed.input.jwt, '');
   assert.equal(emptyParsed.input.username, undefined);
+});
+
+test('theme-only entries are cleaned without changing the session request or other parameters', () => {
+  const url = new URL('http://localhost:3030/scan?theme=light&view=full&theme=dark');
+  const { input, hasAuthParams } = parseEntryFromUrl(url);
+  assert.equal(hasAuthParams, true);
+  assert.deepEqual(input, {});
+  assert.equal(cleanUrlAfterExchange(url), '/scan?view=full');
 });
 
 test('resourcePath and requestOptions attach per-tab session context safely', () => {

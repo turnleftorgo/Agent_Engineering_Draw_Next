@@ -3,13 +3,14 @@
 ## 架构与部署
 
 - **前端**：React 19、Next.js 16、TypeScript；本地开发使用 Next.js，Docker 生产镜像通过 vinext/Vite 构建和运行。交互使用浏览器 Pointer Events、Canvas 和 CSS。
-- **后端**：Python 3.11（Docker）、FastAPI、Uvicorn、`psycopg[binary,pool]`、`PyJWT`；单后端进程由 `CLAW_VIEW_MAX_CONCURRENT_RUNS`（默认 `1`，已验证 `1～4`）统一控制并发容量 `K`，包含协调线程、K 槽位双存储 PDF 执行池（统一调度中央 PostgreSQL 库与访客本地临时 SQLite 库）、K 路首页 Stage 1/资料池、每份 PDF 显式 1 路 Stage 3 子进程、K 线程公平优先字段抽取池、1 槽低优先级预扫描线程及 1 条独立常驻 PostgreSQL `LISTEN/NOTIFY` 监听线程（客户端模型请求上限 `3K`，PDF/VLM 子进程环境变量采用白名单隔离数据库密码与 JWT 密钥）。
+- **后端**：Python 3.11（Docker）、FastAPI、Uvicorn、`psycopg[binary,pool]`、`PyJWT`；单后端进程由 `CLAW_VIEW_MAX_CONCURRENT_RUNS`（本机 `4`，未配置时为 `1`，已验证 `1～4`）统一控制并发容量 `K`，包含协调线程、K 槽位双存储 PDF 执行池（统一调度中央 PostgreSQL 库与访客本地临时 SQLite 库）、K 路首页 Stage 1/资料池、每份 PDF 显式 1 路 Stage 3 子进程、K 线程公平优先字段抽取池、1 槽低优先级预扫描线程及 1 条独立常驻 PostgreSQL `LISTEN/NOTIFY` 监听线程（客户端模型请求上限 `3K`，PDF/VLM 子进程环境变量采用白名单隔离数据库密码与 JWT 密钥）。
 - **网关**：Docker Compose 启动 PostgreSQL（默认 `postgres:15-alpine`，兼容 12～17，可通过 `POSTGRES_IMAGE` 覆盖）、前端、后端和 Nginx；Nginx 对 `/api/runs/*/events` 关闭 `proxy_buffering` 以支持 SSE 实时推送，其余 `/api` 转发到后端、页面转发到前端，默认宿主机入口端口为 3030。
 - **持久化**：
   - **中央共享库（PostgreSQL，默认 15，兼容 12～17）**：由 `web_backend/postgres.py` + 版本化纯 SQL 脚本（`postgres_001.sql`，`claw_schema_migrations` 校验与 `pg_advisory_xact_lock` 启动串行迁移，无 ORM/Alembic）管理，保存 `users`、`auth_sessions`、`documents`（全局 `sha256 UNIQUE`、`data_version`、`verification_status`）、`user_documents`（用户独立 History 与个人上传文件名）、`change_logs`（全量人工变更与删行快照）、`runs`（含 `document_id`、`metadata_versions` JSONB、`attempt_id`、`plan_ready`）、`records`（含 `row_version`、`field_versions` JSONB、`user_edited_fields`）、`crop_revisions`、`run_attempts`、`page_progress`、`inspection_points`、`inspection_timing`、`deleted_candidates`、`active_refinements`。
   - **访客与管理员「0度測試」物理隔离存储（本地临时 SQLite）**：访客与开启「0度測試」的管理员上传完全不读写 PostgreSQL（0度測試亦不计算/比对 SHA-256），独立落盘至本地 `web_data/guest_tmp/guest.sqlite3` + `web_data/guest_runs/`，到期由调度器自动清理；中央共享库文档与任务全面禁止从应用层删除。
   - **大体积文件与运维日志存储**：`web_data/runs/` 保存共享 PDF、页面 PNG、FAI 截图、事件与子进程日志；`web_data/logs/ops_runtime.jsonl` 通过线程安全 `RotatingFileHandler`（默认单文件 10 MB、保留 5 份轮转）持久化脱敏后的结构化 JSONL 运维日志，均随 Docker `./web_data` 卷持久化。
-- **认证与实时协同**：支持 URL `?jwt=...`（`PyJWT` 算法白名单验签，兼容无 `exp` 载荷，验签失败明确拒绝不降级）与 URL 查询参数（`username`/`user_name`、`display_name`、`email`、`groups` URL 解码拆组、`user=admin` / `username=admin`、`theme=light|dark`）入口，前端换取 `HttpOnly; SameSite=Lax` Cookie 与标签页级 `X-Claw-Context`（图片与 SSE 使用 `?ctx=` 参数）并立即清除地址栏参数；实时协同采用单连接 PostgreSQL `LISTEN/NOTIFY` + FastAPI SSE（200ms 合并节流、25s 心跳）。
+- **认证与实时协同**：支持 URL `?jwt=...`（`PyJWT` 算法白名单验签，兼容无 `exp` 载荷，验签失败明确拒绝不降级）与 URL 查询参数（`username`/`user_name`、`display_name`、`email`、`groups` URL 解码拆组、`user=admin` / `username=admin`）入口，前端换取 `HttpOnly; SameSite=Lax` Cookie 与标签页级 `X-Claw-Context`（图片与 SSE 使用 `?ctx=` 参数）并立即清除地址栏参数；实时协同采用单连接 PostgreSQL `LISTEN/NOTIFY` + FastAPI SSE（200ms 合并节流、25s 心跳）。
+- **界面主题**　首屏只读取当前站点的 `localStorage['claw-view.theme.v1']`，默认深色。浏览器清理 URL 中的 `theme`，登录请求不再单独传递该字段。JWT 原样提交，后端仍兼容会话主题字段，前端忽略该字段。
 - **导出**：后端使用 openpyxl 生成带有效截图的 Excel，使用标准库 `zipfile` 流式导出全量截图包（ZIP）。
 
 ## 图纸识别
@@ -40,7 +41,7 @@
 - `CLAW_VIEW_JWT_SECRET` / `CLAW_VIEW_JWT_ALGORITHM` / `CLAW_VIEW_JWT_REQUIRE_EXP` / `CLAW_VIEW_JWT_ISSUER` / `CLAW_VIEW_JWT_AUDIENCE`：JWT 验签密钥与校验选项（默认算法 `HS256`、`REQUIRE_EXP=false` 兼容无 `exp` 载荷）。
 - `CLAW_VIEW_ALLOW_QUERY_AUTH` / `CLAW_VIEW_TRUSTED_UPSTREAMS` / `CLAW_VIEW_ADMIN_USERS` / `CLAW_VIEW_ADMIN_GROUPS` / `CLAW_VIEW_SESSION_TTL_SECONDS` / `CLAW_VIEW_GUEST_TTL_SECONDS` / `CLAW_VIEW_COOKIE_SECURE`：URL 查询参数入口开关、可信上游过滤、额外管理员白名单、会话有效期与安全 Cookie 控制。
 - `POSTGRES_IMAGE` / `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_PORT`：Docker Compose 内置 PostgreSQL 服务配置（默认镜像 `postgres:15-alpine`，兼容官方 `postgres:12`～`17`；宿主机默认监听 `127.0.0.1:3034`）。
-- `CLAW_VIEW_MAX_CONCURRENT_RUNS`：唯一并发控制参数（正整数，默认 `1`，已验证 `1～4`，客户端模型并发上限自动为 `3K`）。修改后在 Docker 下需执行 `docker compose up -d --no-deps --force-recreate backend` 重建容器以刷新环境变量（单独 `docker compose restart` 不会重载 `.env`），本地运行重启 `run_claw_view.py` 即可。
+- `CLAW_VIEW_MAX_CONCURRENT_RUNS`：唯一并发控制参数（正整数，未配置时为 `1`，已验证 `1～4`，客户端模型并发上限自动为 `3K`）。本机根目录 `.env` 设置为 `4`，对应 4 份 PDF 和最多 12 个客户端模型请求。`.env` 由 Git 忽略，其他部署环境单独配置。修改后在 Docker 下需执行 `docker compose up -d --no-deps --force-recreate backend` 重建容器以刷新环境变量（单独 `docker compose restart` 不会重载 `.env`），本地运行重启 `run_claw_view.py` 即可。
 - `CLAW_VIEW_ENDPOINT`、`CLAW_VIEW_MODEL`：视觉模型服务地址和模型名。
 - `CLAW_VIEW_RECOVERY_ENDPOINT`、`CLAW_VIEW_RECOVERY_MODEL`：可分别指定截图恢复服务和模型。
 - `CLAW_VIEW_EXTRACTION_ENDPOINT`、`CLAW_VIEW_EXTRACTION_MODEL`：可分别指定字段提取服务和模型，未指定时回退公共配置。

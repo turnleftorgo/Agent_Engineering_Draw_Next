@@ -11,7 +11,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { BrandMark, applySessionTheme } from './theme';
+import { BrandMark } from './theme';
 import {
   cleanUrlAfterExchange,
   parseEntryFromUrl,
@@ -92,9 +92,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     pendingRef.current
       .then(({ identity: nextIdentity, runId }) => {
         if (disposed) return;
-        if (nextIdentity.theme) {
-          applySessionTheme(nextIdentity.theme);
-        }
         activeRunIdRef.current = runId;
         setIdentity(nextIdentity);
       })

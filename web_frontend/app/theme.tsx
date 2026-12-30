@@ -25,7 +25,7 @@ function readClientTheme(): ThemeMode {
       // Ignore storage access errors.
     }
   }
-  return 'light';
+  return 'dark';
 }
 
 function subscribeTheme(callback: () => void) {
@@ -37,7 +37,7 @@ function subscribeTheme(callback: () => void) {
 }
 
 function getServerTheme(): ThemeMode {
-  return 'light';
+  return 'dark';
 }
 
 export function applySessionTheme(next: ThemeMode) {
