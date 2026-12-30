@@ -49,9 +49,9 @@ export default function Home() {
 
             <div className="hero-plate-title-wrap">
               <h1 id="hero-title">
-                從圖紙到數據，
+                尺寸與公差，
                 <br />
-                從檢驗到交付。
+                無須逐筆謄寫。
               </h1>
             </div>
 
@@ -65,7 +65,7 @@ export default function Home() {
             <div className="portal-intro-copy">
               <p className="portal-micro-label">CLAW VIEW / 智慧檢驗平台</p>
               <p className="portal-intro-text">
-                專為精密製造打造的新一代工程圖紙智慧檢驗工作台。匯入圖紙，即刻完成檢驗項自動辨識、結構化建表與圖表雙向校對，讓首件檢驗與品質交付更加精準從容。
+                專為精密製造而設的智慧檢驗工作台。自動解析工程圖紙，擷取尺寸與公差並生成檢驗報表，讓首件檢驗更精準，品質交付更從容。
               </p>
             </div>
 
@@ -115,14 +115,12 @@ export default function Home() {
               </svg>
             </div>
             <div className="portal-entry-body">
-              <div className="portal-entry-head">
-                <h2>01 · 智慧掃描與檢驗工作台</h2>
-                <span className="portal-entry-arrow" aria-hidden="true">↗</span>
-              </div>
-              <p>
-                全面自動化整理圖紙檢驗規格，支援圖表即時聯動、高清放大審圖與人工精細複核，快速交付高品質檢驗成果。
-              </p>
+              <span className="portal-entry-label"><span>01</span> INSPECTION</span>
+              <h2>圖紙掃描與複核</h2>
             </div>
+            <svg className="portal-entry-arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.45">
+              <path d="M5 19 19 5M5 5H19V19" />
+            </svg>
           </Link>
 
           <Link className="portal-entry-row" href="/compare">
@@ -136,14 +134,10 @@ export default function Home() {
               </svg>
             </div>
             <div className="portal-entry-body">
-              <div className="portal-entry-head">
-                <h2>02 · 多版本圖紙差異比對</h2>
-                <span className="portal-entry-tag">即將推出</span>
-              </div>
-              <p>
-                跨版本工程圖紙智慧疊合對照，精準識別結構變更與公差修訂，協助團隊高效把關每一次工程變更審查。
-              </p>
+              <span className="portal-entry-label"><span>02</span> REVISION</span>
+              <h2>圖紙版本比對</h2>
             </div>
+            <span className="portal-entry-tag">規劃中</span>
           </Link>
         </nav>
       </div>
