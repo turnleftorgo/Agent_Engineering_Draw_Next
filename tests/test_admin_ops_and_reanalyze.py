@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,7 +16,15 @@ from fastapi.testclient import TestClient
 
 import web_backend.app as app_module
 from tests._auth_helper import auth_headers, login_admin, login_guest, login_user
-from web_backend.logging_config import logger, read_ops_logs
+from web_backend.logging_config import (
+    JsonFormatter,
+    OpsJsonlHandler,
+    get_ops_log_max_bytes,
+    get_ops_log_max_total_bytes,
+    get_ops_log_retention_days,
+    logger,
+    read_ops_logs,
+)
 from web_backend.postgres import DocumentEventHub
 from web_backend.store import ScanStore
 
@@ -308,6 +318,221 @@ class AdminOpsAndZeroDegreeTests(unittest.TestCase):
 
         direct = read_ops_logs(limit=50, level="WARNING")
         self.assertGreaterEqual(direct["counts"]["error"], 1)
+        self.assertEqual(direct["retention_days"], 7)
+        self.assertGreaterEqual(direct["total_size_bytes"], direct["file_size_bytes"])
+
+    @staticmethod
+    def _emit_at(handler: OpsJsonlHandler, dt: datetime, message: str, *, event: str = "rolling_test") -> None:
+        record = logging.LogRecord(
+            name="claw_view",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg=message,
+            args=(),
+            exc_info=None,
+        )
+        record.created = dt.timestamp()
+        record.event = event
+        handler.emit(record)
+
+    def test_ops_logs_7day_hourly_rolling_overwrite_cycle(self):
+        # Verify production defaults (7 days, 10 MB per shard, 500 MB total cap)
+        with patch.dict(
+            os.environ,
+            {
+                "CLAW_VIEW_OPS_LOG_RETENTION_DAYS": "",
+                "CLAW_VIEW_OPS_LOG_MAX_BYTES": "",
+                "CLAW_VIEW_OPS_LOG_MAX_TOTAL_BYTES": "",
+            },
+            clear=False,
+        ):
+            self.assertEqual(get_ops_log_retention_days(), 7)
+            self.assertEqual(get_ops_log_max_bytes(), 10 * 1024 * 1024)
+            self.assertEqual(get_ops_log_max_total_bytes(), 500 * 1024 * 1024)
+
+        isolated_log = self.root / "rolling_logs" / "ops_runtime.jsonl"
+        handler = OpsJsonlHandler()
+        handler.setFormatter(JsonFormatter())
+        self.addCleanup(handler.close)
+
+        with patch.dict(
+            os.environ,
+            {
+                "CLAW_VIEW_OPS_LOG_PATH": str(isolated_log),
+                "CLAW_VIEW_OPS_LOG_ENABLED": "true",
+                "CLAW_VIEW_OPS_LOG_RETENTION_DAYS": "7",
+                "CLAW_VIEW_OPS_LOG_MAX_BYTES": "10485760",
+                "CLAW_VIEW_OPS_LOG_MAX_TOTAL_BYTES": "524288000",
+            },
+            clear=False,
+        ):
+            day1_h10 = datetime(2026, 12, 31, 10, 5, tzinfo=timezone.utc)
+            day1_h11 = day1_h10 + timedelta(hours=1)
+            day1_h23 = day1_h10 + timedelta(hours=13)
+            day4_h10 = day1_h10 + timedelta(days=3)
+            day7_h10 = day1_h10 + timedelta(days=6)
+            day8_h09 = day1_h10 + timedelta(hours=167)  # Last hour of the 7x24h window
+            day8_h10 = day1_h10 + timedelta(days=7)     # Exact Day 8 same hour (168h)
+            day8_h11 = day8_h10 + timedelta(hours=1)
+            day15_h10 = day1_h10 + timedelta(days=14)   # Second 7-day cycle
+
+            for dt, msg in (
+                (day1_h10, "day1-h10-first"),
+                (day1_h11, "day1-h11-second"),
+                (day1_h23, "day1-h23-late"),
+                (day4_h10, "day4-h10-mid"),
+                (day7_h10, "day7-h10-end"),
+                (day8_h09, "day8-h09-boundary"),
+            ):
+                self._emit_at(handler, dt, msg)
+
+            # At Day 8 09:xx (167h later), Day 1 10:00 is STILL inside the 168h window
+            archive_dir = isolated_log.parent / "archive"
+            self.assertTrue((archive_dir / "ops_runtime.2026-12-31-10.jsonl").is_file())
+            snap_before = read_ops_logs(limit=50)
+            msgs_before = [item["message"] for item in snap_before["items"]]
+            self.assertEqual(msgs_before[0], "day8-h09-boundary")
+            self.assertIn("day1-h10-first", msgs_before)
+            self.assertEqual(snap_before["retention_days"], 7)
+            self.assertGreater(snap_before["total_size_bytes"], snap_before["file_size_bytes"])
+
+            # Day 8 10:xx arrives -> overwrites/evicts Day 1 10:00 (earliest), keeps Day 1 11:00+
+            self._emit_at(handler, day8_h10, "day8-h10-cycle2")
+            self.assertFalse((archive_dir / "ops_runtime.2026-12-31-10.jsonl").exists())
+            self.assertTrue((archive_dir / "ops_runtime.2026-12-31-11.jsonl").is_file())
+            msgs_day8_h10 = [item["message"] for item in read_ops_logs(limit=50)["items"]]
+            self.assertNotIn("day1-h10-first", msgs_day8_h10)
+            self.assertIn("day1-h11-second", msgs_day8_h10)
+            self.assertEqual(msgs_day8_h10[0], "day8-h10-cycle2")
+
+            # Day 8 11:xx arrives -> evicts Day 1 11:00, keeps Day 1 23:00
+            self._emit_at(handler, day8_h11, "day8-h11-cycle2")
+            self.assertFalse((archive_dir / "ops_runtime.2026-12-31-11.jsonl").exists())
+            self.assertTrue((archive_dir / "ops_runtime.2026-12-31-23.jsonl").is_file())
+
+            # Day 15 10:xx (second full 7-day cycle) -> evicts Day 8 10:00 and older, keeps Day 8 11:00
+            self._emit_at(handler, day15_h10, "day15-h10-cycle3")
+            self.assertFalse((archive_dir / "ops_runtime.2027-01-07-10.jsonl").exists())
+            self.assertTrue((archive_dir / "ops_runtime.2027-01-07-11.jsonl").is_file())
+
+            # API query returns newest-first; download streams full retained window oldest-first
+            admin = TestClient(app_module.app)
+            login_admin(admin)
+            api_resp = admin.get("/api/admin/logs", params={"limit": 50})
+            self.assertEqual(api_resp.status_code, 200, api_resp.text)
+            api_body = api_resp.json()
+            self.assertEqual(api_body["retention_days"], 7)
+            self.assertEqual(api_body["rotated_file_count"], 1)
+            self.assertGreater(api_body["total_size_bytes"], api_body["file_size_bytes"])
+            api_msgs = [item["message"] for item in api_body["items"]]
+            self.assertIn("day15-h10-cycle3", api_msgs)
+            self.assertIn("day8-h11-cycle2", api_msgs)
+            self.assertNotIn("day8-h10-cycle2", api_msgs)
+            self.assertLess(api_msgs.index("day15-h10-cycle3"), api_msgs.index("day8-h11-cycle2"))
+
+            dl_resp = admin.get("/api/admin/logs/download")
+            self.assertEqual(dl_resp.status_code, 200)
+            dl_entries = [json.loads(line) for line in dl_resp.text.splitlines() if line.strip()]
+            dl_msgs = [entry["message"] for entry in dl_entries]
+            self.assertIn("day8-h11-cycle2", dl_msgs)
+            self.assertIn("day15-h10-cycle3", dl_msgs)
+            self.assertLess(dl_msgs.index("day8-h11-cycle2"), dl_msgs.index("day15-h10-cycle3"))
+
+    def test_ops_logs_idle_gap_restart_legacy_cleanup_and_total_size_cap(self):
+        isolated_log = self.root / "edge_logs" / "ops_runtime.jsonl"
+        with patch.dict(
+            os.environ,
+            {
+                "CLAW_VIEW_OPS_LOG_PATH": str(isolated_log),
+                "CLAW_VIEW_OPS_LOG_ENABLED": "true",
+                "CLAW_VIEW_OPS_LOG_RETENTION_DAYS": "7",
+                "CLAW_VIEW_OPS_LOG_MAX_BYTES": "10485760",
+                "CLAW_VIEW_OPS_LOG_MAX_TOTAL_BYTES": "524288000",
+            },
+            clear=False,
+        ):
+            # 1) Idle gap: logs stay untouched while idle; new log after 10 days purges expired shards
+            h1 = OpsJsonlHandler()
+            h1.setFormatter(JsonFormatter())
+            t_day1 = datetime(2026, 12, 31, 10, 0, tzinfo=timezone.utc)
+            t_day2 = t_day1 + timedelta(days=1)
+            self._emit_at(h1, t_day1, "idle-day1")
+            self._emit_at(h1, t_day2, "idle-day2")
+            self.assertEqual(len(read_ops_logs(limit=20)["items"]), 2)
+
+            t_day12 = t_day1 + timedelta(days=11)
+            self._emit_at(h1, t_day12, "after-idle-day12")
+            msgs_after_idle = [item["message"] for item in read_ops_logs(limit=20)["items"]]
+            self.assertEqual(msgs_after_idle, ["after-idle-day12"])
+            archive_dir = isolated_log.parent / "archive"
+            self.assertEqual(list(archive_dir.glob("*.jsonl")), [])
+            h1.close()
+
+            # 2) Process restart in same hour appends cleanly; restart in next hour archives previous bucket
+            h2 = OpsJsonlHandler()
+            h2.setFormatter(JsonFormatter())
+            self._emit_at(h2, t_day12 + timedelta(minutes=30), "after-restart-same-hour")
+            self.assertEqual(list(archive_dir.glob("*.jsonl")), [])
+            h2.close()
+
+            h3 = OpsJsonlHandler()
+            h3.setFormatter(JsonFormatter())
+            self.addCleanup(h3.close)
+            t_day12_next = t_day12 + timedelta(hours=1, minutes=5)
+            self._emit_at(h3, t_day12_next, "after-restart-next-hour")
+            archived_prev = archive_dir / "ops_runtime.2027-01-11-10.jsonl"
+            self.assertTrue(archived_prev.is_file())
+            prev_msgs = [json.loads(line)["message"] for line in archived_prev.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(prev_msgs, ["after-idle-day12", "after-restart-same-hour"])
+
+            # 3) Minor backward clock skew does not crash or delete archives
+            self._emit_at(h3, t_day12_next - timedelta(minutes=10), "clock-skew-safe")
+            self.assertTrue(archived_prev.is_file())
+
+            # 4) Legacy RotatingFileHandler files (.1 recent kept, .2 expired deleted on rollover)
+            legacy_recent = isolated_log.parent / "ops_runtime.jsonl.1"
+            legacy_expired = isolated_log.parent / "ops_runtime.jsonl.2"
+            legacy_recent.write_text(
+                json.dumps({"timestamp": (t_day12 - timedelta(days=2)).isoformat(), "level": "INFO", "event": "legacy", "message": "legacy-recent"}) + "\n",
+                encoding="utf-8",
+            )
+            legacy_expired.write_text(
+                json.dumps({"timestamp": (t_day12 - timedelta(days=9)).isoformat(), "level": "INFO", "event": "legacy", "message": "legacy-expired"}) + "\n",
+                encoding="utf-8",
+            )
+            recent_ts = (t_day12 - timedelta(days=2)).timestamp()
+            expired_ts = (t_day12 - timedelta(days=9)).timestamp()
+            os.utime(legacy_recent, (recent_ts, recent_ts))
+            os.utime(legacy_expired, (expired_ts, expired_ts))
+
+            self._emit_at(h3, t_day12 + timedelta(hours=2), "trigger-legacy-prune")
+            self.assertTrue(legacy_recent.is_file())
+            self.assertFalse(legacy_expired.exists())
+            all_msgs = [item["message"] for item in read_ops_logs(limit=50)["items"]]
+            self.assertIn("legacy-recent", all_msgs)
+            self.assertNotIn("legacy-expired", all_msgs)
+
+            # 5) Per-shard max_bytes + total disk cap eviction with strictly monotonic part numbering
+            with patch.dict(
+                os.environ,
+                {
+                    "CLAW_VIEW_OPS_LOG_MAX_BYTES": "1024",
+                    "CLAW_VIEW_OPS_LOG_MAX_TOTAL_BYTES": "3072",
+                },
+                clear=False,
+            ):
+                base_dt = t_day12 + timedelta(hours=3)
+                for idx in range(12):
+                    self._emit_at(h3, base_dt + timedelta(seconds=idx), f"burst-{idx:02d}-" + ("x" * 450))
+                snap = read_ops_logs(limit=50)
+                self.assertLessEqual(snap["total_size_bytes"], 3072)
+                self.assertFalse(legacy_recent.exists())
+                burst_msgs = [item["message"] for item in snap["items"] if item["message"].startswith("burst-")]
+                # Newest entries preserved in strict reverse-chronological order
+                self.assertTrue(burst_msgs[0].startswith("burst-11-"))
+                indices = [int(m.split("-")[1]) for m in burst_msgs]
+                self.assertEqual(indices, sorted(indices, reverse=True))
 
     def test_unhandled_500_writes_exception_and_traceback_to_ops_logs(self):
         admin = TestClient(app_module.app, raise_server_exceptions=False)

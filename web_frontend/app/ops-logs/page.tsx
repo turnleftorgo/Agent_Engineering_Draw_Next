@@ -12,6 +12,7 @@ import {
   OPS_LEVEL_OPTIONS,
   buildOpsLogsQuery,
   formatBytes,
+  formatOpsRetentionMeta,
   formatOpsTimestamp,
   normalizeLevelTone,
   summarizeOpsEntryMeta,
@@ -176,8 +177,7 @@ export default function OpsLogsPage() {
           <h1 className="ops-title">運維日誌</h1>
           {data && (
             <span className="ops-file-meta">
-              {data.log_file} · {formatBytes(data.file_size_bytes)}
-              {data.rotated_file_count > 0 ? ` (+${data.rotated_file_count} 輪轉)` : ''}
+              {formatOpsRetentionMeta(data)}
             </span>
           )}
         </div>

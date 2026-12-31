@@ -1,5 +1,37 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-31：运维日志 7 天（168 小时）周期滚动覆盖与全量流式导出
+
+### 改动方案
+
+1. **后端时间片轮转与防爆盘兜底（`web_backend/logging_config.py`）**：
+   - 新增环境配置读取：`CLAW_VIEW_OPS_LOG_RETENTION_DAYS`（默认 `7`，正整数，换算为 `retention_days * 24` 个 UTC 小时时间片）与 `CLAW_VIEW_OPS_LOG_MAX_TOTAL_BYTES`（默认 `524288000` 即 500 MB，硬上限防爆盘），继续保留 `CLAW_VIEW_OPS_LOG_ENABLED`、`CLAW_VIEW_OPS_LOG_PATH` 与单分片上限 `CLAW_VIEW_OPS_LOG_MAX_BYTES`（默认 10 MB）。
+   - 重构线程安全的 `OpsJsonlHandler` 替代标准库 `RotatingFileHandler`：
+     - 活跃文件保持 `web_data/logs/ops_runtime.jsonl`；跨 UTC 小时产生新日志或单分片超 `max_bytes` 时，将非空活跃文件原子归档至 `web_data/logs/archive/ops_runtime.YYYY-MM-DD-HH[.NNN].jsonl`（同小时多段自动递增 `.001`、`.002` 不覆写已有内容）。
+     - 支持进程重启自动探测已有 `ops_runtime.jsonl` 的所属时间桶（读取最后一条有效 JSON 日志的 `timestamp`，回退文件 `mtime`），同小时直接追加，早于当前小时先补归档再新建；对时钟轻微回拨（当前时间桶早于活跃时间桶）保持安全追加不误删。
+     - 写入新日志触发轮转（或单分片切分）后执行 `prune`：先删除时间桶早于 `current_bucket - (retention_hours - 1)` 小时的所有归档及 `mtime` 超期的旧版 `.1`～`.N` 轮转文件；再检查全部保留文件总体积，超过 `max_total_bytes`（默认 500 MB）时按时间从最旧分片开始额外淘汰。
+     - 支持通过可选时间源 `now_fn` 注入确定性时钟，便于自动化测试快速验证多周期滚动。
+   - 升级 `_ops_log_files()` 与 `read_ops_logs()`：按「当前活跃文件 → `archive/` 按 `(时间桶, 分片序号)` 倒序 → 兼容期内旧 `.1`～`.N`」扫描；返回对象保持全部既有字段兼容，并补充 `total_size_bytes` 与 `retention_days`；新增 `iter_ops_log_files_chronological()` 与 `iter_ops_log_download_chunks()` 按时间正序流式读取完整 7 天窗口日志。
+2. **后端全量流式导出（`web_backend/app.py`）**：
+   - 升级 `GET /api/admin/logs/download` 为 `StreamingResponse`（`media_type="application/x-ndjson"`），按时间正序流式合并输出当前 7 天窗口内所有保留归档与活跃文件，确保换行边界完整且避免大文件一次性载入内存或因并发轮转报错。
+3. **前端运维日志页元信息展示（`web_frontend/app/ops-logs/ops-log-utils.ts`、`web_frontend/app/ops-logs/page.tsx`）**：
+   - 扩展 `OpsLogsResponse` 增加可选字段 `total_size_bytes`、`retention_days`，新增纯函数 `formatOpsRetentionMeta()` 格式化顶部文件状态文案（展示总留存体积、归档数量与 `N 天滾動保留` 周期，兼容旧响应结构），`/ops-logs` 顶栏直接复用该纯函数。
+4. **验证计划**：
+   - 在 `tests/test_admin_ops_and_reanalyze.py` 新增确定性时钟测试，覆盖第 1～7 天保留、第 8 天同小时出现新日志淘汰第 1 天最开头分片而保留第 1 天后续小时、第 9～15 天多周期循环、空闲跳天不误删且复写即清超窗旧文件、进程重启续写/补归档、单分片与总容量兜底淘汰、旧版 `.1`～`.N` 兼容与过期清理、跨归档查询筛选及 `/api/admin/logs/download` 全量正序 NDJSON 导出。
+   - 运行后端 `pytest` 回归、前端 `node --test tests/*.test.mjs`、`npm run lint`、`npm run build`、`next typegen` 及 `tsc --noEmit`。
+
+### 实施与验证结果
+
+- **后端 7 天滚动轮转与全量导出落盘**：
+  - `web_backend/logging_config.py` 完成线程安全小时级滚动 `OpsJsonlHandler`（UTC 168 小时滑动窗口，活跃文件 `ops_runtime.jsonl` + 归档 `archive/ops_runtime.YYYY-MM-DD-HH[.NNN].jsonl`），新增 `CLAW_VIEW_OPS_LOG_RETENTION_DAYS`（默认 `7`）、`CLAW_VIEW_OPS_LOG_MAX_TOTAL_BYTES`（默认 `524288000` / 500 MB）并保留 `CLAW_VIEW_OPS_LOG_MAX_BYTES`（默认 10 MB）。额外强化了以下边界：归档分片序号按当前桶最大历史序号单调递增（防止早期分片因总容量被淘汰后序号回绕）、淘汰计算计入待写入字节数 `pending_bytes`、时钟轻微回拨保持 `effective_bucket` 单调不误删、活跃文件被外部移除时通过 inode 校验自动重开，以及旧版 `.1`～`.N` 轮转文件按 `mtime` 兼容读取与过期清理。
+  - `read_ops_logs()` 新增 `total_size_bytes` 与 `retention_days` 并保持原有字段向后兼容；`web_backend/app.py` 的 `GET /api/admin/logs/download` 升级为 `StreamingResponse`，经 `iter_ops_log_download_chunks()` 按时间正序流式拼接完整留存窗口 JSONL。
+- **前端元信息更新**：
+  - `web_frontend/app/ops-logs/ops-log-utils.ts` 扩展 `OpsLogsResponse` 并新增 `formatOpsRetentionMeta()`；`web_frontend/app/ops-logs/page.tsx` 顶栏改为展示总留存体积、`N 天滾動保留` 与归档份数。
+- **自动化验证结果**：
+  - `python3 -m pytest -q tests/test_admin_ops_and_reanalyze.py`：**9 passed, 2 skipped**（未配置 `CLAW_VIEW_TEST_DATABASE_URL` 跳过 2 项 PG 测试；新增 2 项完整覆盖 7 天 / 168 小时第 1→8→15 天多周期滚动覆盖、空闲跳天、重启续写/补归档、时钟回拨、旧 `.1`～`.2` 兼容清理、单分片与总容量硬顶单调序号淘汰、跨归档倒序查询及 `/api/admin/logs/download` 正序全量流式导出，并核验默认配置为 7 天 / 10 MB / 500 MB）。
+  - `CLAW_VIEW_OPS_LOG_ENABLED=false CLAW_VIEW_MAX_CONCURRENT_RUNS=1 python3 -m pytest -q tests/`：**126 passed, 10 skipped（PG）, 1 failed**（唯一失败为 `tests/test_multi_pdf_concurrency.py::test_k1_serial_and_k4_concurrent_with_5th_queued_and_peak_http_limits`，因沙盒禁止访问本机模拟 HTTP 端口报 `URLError: [Errno 1] Operation not permitted`，与本次改动无关）。
+  - 前端：`node --test tests/*.test.mjs` **40/40 通过**（含 `formatOpsRetentionMeta` 新增测试），`npm run lint`（ESLint）、`npm run build`（vinext 生产构建）、`npx next typegen` 与 `npx tsc --noEmit` 全部零错误通过。
+
 ## 2026-12-31：绿框右上角框选历史与两处截图右上角缩放控制
 
 ### 改动方案（保留既有滚轮缩放与拖动平移基线）

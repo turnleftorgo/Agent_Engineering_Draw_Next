@@ -8,7 +8,7 @@
 - **持久化**：
   - **中央共享库（PostgreSQL，默认 15，兼容 12～17）**：由 `web_backend/postgres.py` + 版本化纯 SQL 脚本（`postgres_001.sql`，`claw_schema_migrations` 校验与 `pg_advisory_xact_lock` 启动串行迁移，无 ORM/Alembic）管理，保存 `users`、`auth_sessions`、`documents`（全局 `sha256 UNIQUE`、`data_version`、`verification_status`）、`user_documents`（用户独立 History 与个人上传文件名）、`change_logs`（全量人工变更与删行快照）、`runs`（含 `document_id`、`metadata_versions` JSONB、`attempt_id`、`plan_ready`）、`records`（含 `row_version`、`field_versions` JSONB、`user_edited_fields`）、`crop_revisions`、`run_attempts`、`page_progress`、`inspection_points`、`inspection_timing`、`deleted_candidates`、`active_refinements`。
   - **访客与管理员「0度測試」物理隔离存储（本地临时 SQLite）**：访客与开启「0度測試」的管理员上传完全不读写 PostgreSQL（0度測試亦不计算/比对 SHA-256），独立落盘至本地 `web_data/guest_tmp/guest.sqlite3` + `web_data/guest_runs/`，到期由调度器自动清理；中央共享库文档与任务全面禁止从应用层删除。
-  - **大体积文件与运维日志存储**：`web_data/runs/` 保存共享 PDF、页面 PNG、FAI 截图、事件与子进程日志；`web_data/logs/ops_runtime.jsonl` 通过线程安全 `RotatingFileHandler`（默认单文件 10 MB、保留 5 份轮转）持久化脱敏后的结构化 JSONL 运维日志，均随 Docker `./web_data` 卷持久化。
+  - **大体积文件与运维日志存储**：`web_data/runs/` 保存共享 PDF、页面 PNG、FAI 截图、事件与子进程日志；`web_data/logs/ops_runtime.jsonl`（当前活跃小时）与 `web_data/logs/archive/ops_runtime.YYYY-MM-DD-HH[.NNN].jsonl`（历史小时归档）由线程安全 `OpsJsonlHandler` 以 7 天（168 小时 UTC 滑动窗口）周期滚动覆盖持久化脱敏后的结构化 JSONL 运维日志（默认单分片上限 10 MB、总留存体积防爆盘硬顶 500 MB，兼容读取并过期清理旧版 `.1`～`.N` 轮转文件），均随 Docker `./web_data` 卷持久化。
 - **认证与实时协同**　支持 URL `?jwt=...`（`PyJWT` 算法白名单验签，兼容无 `exp` 载荷，验签失败明确拒绝不降级）与 URL 查询参数（`username`/`user_name`、`display_name`、`email`、`groups`、`user`）入口。前端换取 `HttpOnly; SameSite=Lax` Cookie 与标签页级 `X-Claw-Context`（图片与 SSE 使用 `?ctx=` 参数），并清除地址栏入口参数。实时协同采用单连接 PostgreSQL `LISTEN/NOTIFY` + FastAPI SSE（200ms 合并节流、25s 心跳）。
 - **管理员判定**　`web_backend/auth.py` 对已认证身份统一判定。用户名或 `user` 为 `admin`、`groups` 含独立的 `admin` 标签、命中额外用户或组白名单，任一条件成立即可。组支持 URL 编码的逗号分隔字符串及数组，匹配忽略首尾空格和大小写。JWT 入口仅信任验签后的身份与组。角色在建立会话时确定。
 - **界面主题**　首屏优先读取 URL 的有效 `theme=light|dark`，再读取 `localStorage['claw-view.theme.v1']`，默认深色。`POST /api/auth/session` 接收入口主题，验签后的 JWT 主题优先。前端应用会话返回的有效主题，只有手动选择才写入本机偏好。刷新从 `auth_sessions.theme` 或访客签名 Cookie 恢复主题，单独传入有效主题也会更新现有会话。
@@ -47,7 +47,7 @@
 - `CLAW_VIEW_RECOVERY_ENDPOINT`、`CLAW_VIEW_RECOVERY_MODEL`：可分别指定截图恢复服务和模型。
 - `CLAW_VIEW_EXTRACTION_ENDPOINT`、`CLAW_VIEW_EXTRACTION_MODEL`：可分别指定字段提取服务和模型，未指定时回退公共配置。
 - `CLAW_VIEW_API_KEY`：模型服务凭证；`CLAW_VIEW_PROXY_ENABLED` / `CLAW_VIEW_PROXY_URL` 控制模型请求代理。
-- `CLAW_VIEW_OPS_LOG_ENABLED` / `CLAW_VIEW_OPS_LOG_PATH` / `CLAW_VIEW_OPS_LOG_MAX_BYTES` / `CLAW_VIEW_OPS_LOG_BACKUP_COUNT`：运维 JSONL 日志持久化轮转开关、文件路径（默认 `web_data/logs/ops_runtime.jsonl`）、单文件上限（默认 10 MB）与轮转保留份数（默认 5）。
+- `CLAW_VIEW_OPS_LOG_ENABLED` / `CLAW_VIEW_OPS_LOG_PATH` / `CLAW_VIEW_OPS_LOG_RETENTION_DAYS` / `CLAW_VIEW_OPS_LOG_MAX_BYTES` / `CLAW_VIEW_OPS_LOG_MAX_TOTAL_BYTES`：运维 JSONL 日志持久化开关、活跃文件路径（默认 `web_data/logs/ops_runtime.jsonl`，历史小时归档至同目录 `archive/`）、滚动保留天数（默认 `7`，按 `7×24` 小时 UTC 窗口覆盖淘汰）、单分片体积上限（默认 10 MB）与总留存体积防爆盘硬顶（默认 500 MB）；旧参数 `CLAW_VIEW_OPS_LOG_BACKUP_COUNT` 不再作为主保留条件，遗留 `.1`～`.N` 文件将按 7 天周期自动清理。
 - `CLAW_VIEW_FRONTEND_PORT` 控制 Compose 的宿主机入口端口；本地非 Docker 开发可使用 `python3 run_claw_view.py`。
 
 详细业务规则、状态及验收见 `prd.md` 与 `implement_plan.md`；Python 依赖见 `web_backend/requirements.txt`，前端依赖见 `web_frontend/package.json`。

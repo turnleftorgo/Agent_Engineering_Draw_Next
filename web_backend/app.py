@@ -54,6 +54,7 @@ from .extraction import (
 from .logging_config import (
     actor_context,
     get_ops_log_path,
+    iter_ops_log_download_chunks,
     logger,
     read_ops_logs,
     request_id_context,
@@ -1738,12 +1739,9 @@ def download_admin_ops_logs(request: Request) -> Response:
         "Content-Disposition": 'attachment; filename="claw_view_ops_runtime.jsonl"',
         "Cache-Control": "private, no-store",
     }
-    if not log_path.is_file():
-        return Response(content=b"", media_type="application/x-ndjson", headers=headers)
-    return FileResponse(
-        log_path,
+    return StreamingResponse(
+        iter_ops_log_download_chunks(log_path),
         media_type="application/x-ndjson",
-        filename="claw_view_ops_runtime.jsonl",
         headers=headers,
     )
 

@@ -45,7 +45,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 # Vision_Ironman_Max (Claw View) 当前项目全貌
 
-> **最后更新**：2026-12-31（绿框出现人工修改多版历史时在绿框右上角就近显示「上一框選 / 下一框選」并移除右下角历史条；表格完整截图浮窗与审核模式「FAI 截圖」右上角均新增 `− / % / + / 1:1` 缩放控件并与滚轮/点击/平移联动。整页图纸、审核截图和表格截图浮窗支持滚轮定点缩放、左键拖动与空格临时平移。全站恢复上游入口和会话主题，保留本机偏好及默认深色。已认证用户的 `groups` 含独立 `admin` 标签即可获得管理员权限。本机 `.env` 配置 4 份 PDF 并发。已修复管理员「0度測試」及跨库排队不显示排队时间问题，升级跨 PostgreSQL/本地临时 SQLite 统一只读排队估时与全局 FIFO 调度对齐；已修复 PostgreSQL 手动调框与框选历史切换 500 参数类型推断缺陷并补齐 500 运维日志异常堆栈；已移除顶栏视觉引擎状态胶囊并合并为 `Have a nice day, {名稱}` 欢迎语、更新首页主视觉右侧 `FAI 12 · Ø42.00` 测绘图案；已上线管理员「0度測試」物理隔离沙盒、全面禁止删除中央共享库、精简工作台命中提示条与多人共享任务本地暂停，以及管理员运维日志 `/ops-logs`、PostgreSQL 共享图纸中央库、URL/JWT 身份识别、物理隔离访客模式、字段级 409 冲突保护、单连接 `LISTEN/NOTIFY` + SSE 实时同步与门户首页 `/` 右栏 History）
+> **最后更新**：2026-12-31（运维日志升级为 7 天 / 168 小时周期滚动覆盖归档 `web_data/logs/archive/` + 500 MB 总容量防爆盘兜底与全量正序流式导出，`/ops-logs` 顶栏同步展示滚动保留周期与总体积；绿框出现人工修改多版历史时在绿框右上角就近显示「上一框選 / 下一框選」并移除右下角历史条；表格完整截图浮窗与审核模式「FAI 截圖」右上角均新增 `− / % / + / 1:1` 缩放控件并与滚轮/点击/平移联动。整页图纸、审核截图和表格截图浮窗支持滚轮定点缩放、左键拖动与空格临时平移。全站恢复上游入口和会话主题，保留本机偏好及默认深色。已认证用户的 `groups` 含独立 `admin` 标签即可获得管理员权限。本机 `.env` 配置 4 份 PDF 并发。已修复管理员「0度測試」及跨库排队不显示排队时间问题，升级跨 PostgreSQL/本地临时 SQLite 统一只读排队估时与全局 FIFO 调度对齐；已修复 PostgreSQL 手动调框与框选历史切换 500 参数类型推断缺陷并补齐 500 运维日志异常堆栈；已移除顶栏视觉引擎状态胶囊并合并为 `Have a nice day, {名稱}` 欢迎语、更新首页主视觉右侧 `FAI 12 · Ø42.00` 测绘图案；已上线管理员「0度測試」物理隔离沙盒、全面禁止删除中央共享库、精简工作台命中提示条与多人共享任务本地暂停，以及管理员运维日志 `/ops-logs`、PostgreSQL 共享图纸中央库、URL/JWT 身份识别、物理隔离访客模式、字段级 409 冲突保护、单连接 `LISTEN/NOTIFY` + SSE 实时同步与门户首页 `/` 右栏 History）
 > **维护约定**：本文档是当前项目的最新状态快照，供新会话 Agent 快速掌握全貌。每次批准的改进完成后，仅增量更新受影响的章节，不保留冗长历史流水账（历史需求与详细方案见 `prd.md` 与 `implement_plan.md`）。
 
 ---
@@ -73,7 +73,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 | `web_backend/queue_estimator.py` | 兼容 PostgreSQL 与 SQLite 的跨存储联合 K 槽位最小堆排队等待时间估算器（只读汇总目标库与对端库当前活跃/前序排队任务及 `completed`/`partial_failed` 匿名历史负载样本，仅按剩余预处理与检验点计算槽位占时，不含异步首页标题拖尾，含 0 点图纸与取消中槽位兜底） |
 | `web_backend/store.py` | 双驱动持久化层（中央库 PostgreSQL + 访客隔离本地 SQLite）：`users`、`auth_sessions`、`documents`（`sha256 UNIQUE`）、`user_documents`、`change_logs`、`runs`（含 `document_id`、`data_version`、`metadata_versions`、`verification_status`、`attempt_id`、`plan_ready`）、`records`（含 `row_version`、`field_versions`、`last_modified_by`）、`crop_revisions`、`run_attempts`、`page_progress`、`inspection_points`、`inspection_timing`、`deleted_candidates` 及单事务快照 `get_run_snapshot` |
 | `web_backend/model_settings.py` | 统一不可变并发配置 `ConcurrencySettings`（读取并校验 `CLAW_VIEW_MAX_CONCURRENT_RUNS`，默认 `1`）及模型请求代理配置（`CLAW_VIEW_PROXY_ENABLED` / `CLAW_VIEW_PROXY_URL`） |
-| `web_backend/logging_config.py` / `metrics.py` | 结构化单行 JSON 日志（stdout + 线程安全 `RotatingFileHandler` 轮转写入 `web_data/logs/ops_runtime.jsonl`，含 `actor_context` 操作者透传、敏感字段脱敏、高频轮询降噪与 `read_ops_logs()` 倒序查询）与 Prometheus 指标定义（含 `claw_run_capacity`、`claw_run_available_slots`、`claw_model_capacity`、`claw_prescan_active`） |
+| `web_backend/logging_config.py` / `metrics.py` | 结构化单行 JSON 日志（stdout + 线程安全 `OpsJsonlHandler` 写入 `web_data/logs/ops_runtime.jsonl` 并按 UTC 小时归档至 `web_data/logs/archive/`，默认 7 天 / 168 小时滚动覆盖淘汰、单分片 10 MB 与总留存 500 MB 硬顶兜底，兼容清理旧 `.1`～`.N`、含 `actor_context` 操作者透传、敏感字段脱敏、高频轮询降噪、`read_ops_logs()` 跨归档倒序查询与全量正序流式导出）与 Prometheus 指标定义（含 `claw_run_capacity`、`claw_run_available_slots`、`claw_model_capacity`、`claw_prescan_active`） |
 | `spire_fai_markers.py` | **PyMuPDF (`fitz`)** PDF 文字层 FAI/SPC 标记抽取（唯一临时文件原子落盘）、预扫描预计有效 FAI 统计与确定性 Stage 2 初始框生成（`schema_version=2`，保留历史文件名） |
 | `qwen_module_fai_pipeline.py` | 单页视觉流水线 CLI：加载 Stage 1 模块检测、基于标记生成 Stage 2 种子框、执行 Stage 3 视觉完整性扩框恢复并通过 JSONL 输出事件（含 `--seeds-only` 原图复用与零拷贝 RGB 内存优化） |
 | `stage1_module_detector.py` | Stage 1 视觉大模型整页内容模块划分（由 `qwen_module_fai_pipeline.py` 动态加载，也可独立盲测） |
@@ -125,7 +125,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
   - 历史与任务生命周期：`GET /api/health`（附带并发槽位与中央数据库状态）、`GET /api/runs`（分页 History，普通用户仅本人、Admin 全部且可筛选、访客恒空）、`POST /api/runs`（已登录全局 SHA-256 原子去重共享；访客与管理员 `zero_degree_test=true` 物理隔离至本地临时区，零读写中央库）、`GET /api/runs/{run_id}`（单事务快照，按本人上传文件名展示）、`GET /api/runs/{run_id}/events`（SSE 实时同步）、`POST /api/runs/{run_id}/resume`、`POST /api/runs/{run_id}/cancel`（多人共用时返回 `detached` 由本人前端进入本地「已暫停」而不中断后台他人处理）、`DELETE /api/history/{document_id}`（仅软隐藏本人历史，保留中央共享成果）、`DELETE /api/runs/{run_id}`（仅允许删物理隔离的本地临时任务，中央共享任务一律 403）、`DELETE /api/admin/documents/{document_id}`（已锁定 403，全面禁止删除中央共享图纸）
   - 协同复核、校验与审计：`PATCH /api/runs/{run_id}/metadata`、`PATCH /api/runs/{run_id}/records/{record_id}`、`DELETE /api/runs/{run_id}/records/{record_id}`、`PUT /api/runs/{run_id}/records/{record_id}/crop`、`POST /api/runs/{run_id}/records/{record_id}/crop/history`（均支持版本校验与结构化 HTTP 409 冲突返回）、`POST /api/runs/{run_id}/pages/{page_index}/audit/detect`、`POST /api/runs/{run_id}/records/{record_id}/extraction/retry`、`POST /api/runs/{run_id}/verify`、`GET /api/runs/{run_id}/changes`、`POST /api/runs/{run_id}/changes/{change_id}/restore`
   - 图像与导出（均受 Cookie + `ctx` 鉴权，导出按本人上传文件名命名）：`GET /api/runs/{run_id}/pages/{page_index}`、`GET .../records/{record_id}/crop`、`GET .../progress/{page_index}/overview`、`GET .../progress/{page_index}/modules/{module_index}[/source]`、`GET /api/runs/{run_id}/export.xlsx`、`GET /api/runs/{run_id}/export-images.zip`
-  - 运维日志与监控端点：`GET /api/admin/logs`（管理员分页筛选最近 JSONL 运维日志与槽位概览）、`GET /api/admin/logs/runs/{run_id}`（管理员读取任务子进程 `spire_extraction.log` / `pipeline.log` 尾部）、`GET /api/admin/logs/download`（下载 `ops_runtime.jsonl`，非管理员均 403）；`GET /metrics`（仅 Docker 内网可访问，Nginx 不对外转发）
+  - 运维日志与监控端点：`GET /api/admin/logs`（管理员分页筛选最近 JSONL 运维日志、保留周期/总体积与槽位概览）、`GET /api/admin/logs/runs/{run_id}`（管理员读取任务子进程 `spire_extraction.log` / `pipeline.log` 尾部）、`GET /api/admin/logs/download`（按时间正序流式导出当前 7 天留存窗口内的全量 JSONL 日志，非管理员均 403）；`GET /metrics`（仅 Docker 内网可访问，Nginx 不对外转发）
 - **启动方式**：
   - 生产 Docker：`docker compose up --build`（宿主机入口默认 `:3030`，由 `CLAW_VIEW_FRONTEND_PORT` 控制）
   - 带监控栈：`GRAFANA_ADMIN_PASSWORD=... docker compose --profile monitoring up -d --build`（Grafana `:3001`、Prometheus `:9090`）
@@ -135,10 +135,10 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 ## 5. 测试与验证覆盖
 
-`web_frontend/tests/ui-errors.test.mjs`、`manual-audit.test.mjs`、`zoom-utils.test.mjs`、`crop-history-position.test.mjs`、`queue-wait.test.mjs`、`session-collab.test.mjs` 和 `ops-log-utils.test.mjs` 共 39 项前端测试，覆盖繁体错误提示、响应处理、URL/JWT 入口身份与主题解析、清参、409 版本冲突解析与快照序保护、运维日志查询与诊断标签汇总、手动选框最小尺寸、独立请求标识、异步更新合并、缩放与指针/中心锚点换算、滚轮单位与高频增量、平移与点击判定、绿框右上角历史控件避让定位，以及 K=1/K>1 排队等待文案与「正在完成圖紙資料」收尾态。
+`web_frontend/tests/ui-errors.test.mjs`、`manual-audit.test.mjs`、`zoom-utils.test.mjs`、`crop-history-position.test.mjs`、`queue-wait.test.mjs`、`session-collab.test.mjs` 和 `ops-log-utils.test.mjs` 共 40 项前端测试，覆盖繁体错误提示、响应处理、URL/JWT 入口身份与主题解析、清参、409 版本冲突解析与快照序保护、运维日志查询/滚动保留元信息格式化与诊断标签汇总、手动选框最小尺寸、独立请求标识、异步更新合并、缩放与指针/中心锚点换算、滚轮单位与高频增量、平移与点击判定、绿框右上角历史控件避让定位，以及 K=1/K>1 排队等待文案与「正在完成圖紙資料」收尾态。
 
-位于 `tests/`，共 135 项自动化测试（含真实 PostgreSQL 15 实例端到端集成测试）覆盖核心流水线与后端回归：
-- `test_admin_ops_and_reanalyze.py`：在 SQLite 上验证用户名、`user`、URL 编码多组、JWT 组数组与白名单授权及相似组名拒绝。SQLite 与真实 `postgres:15-alpine` 双端覆盖管理员默认上传与普通用户一致（SHA-256 命中不改库）、勾选「0度測試」跳过 SHA-256 且零读写中央库（非管理员 403）、双库跨存储双向排队等待时间估算且不泄露中央库信息、全面禁止删除中央共享文档与任务（全角色 403）、多人共用任务取消返回 `detached` 不影响后台、`ops_runtime.jsonl` 轮转落盘/脱敏/轮询降噪/操作者透传/500 未捕获异常堆栈，以及 `/api/admin/logs*` 权限 403、筛选、子进程日志读取与 NDJSON 下载
+位于 `tests/`，共 137 项自动化测试（含真实 PostgreSQL 15 实例端到端集成测试）覆盖核心流水线与后端回归：
+- `test_admin_ops_and_reanalyze.py`：在 SQLite 上验证用户名、`user`、URL 编码多组、JWT 组数组与白名单授权及相似组名拒绝。SQLite 与真实 `postgres:15-alpine` 双端覆盖管理员默认上传与普通用户一致（SHA-256 命中不改库）、勾选「0度測試」跳过 SHA-256 且零读写中央库（非管理员 403）、双库跨存储双向排队等待时间估算且不泄露中央库信息、全面禁止删除中央共享文档与任务（全角色 403）、多人共用任务取消返回 `detached` 不影响后台、`ops_runtime.jsonl` 7 天（168 小时）滚动覆盖周期/空闲跳天/重启续写与补归档/时钟回拨/旧 `.1`～`.N` 兼容清理/单分片与 500 MB 总容量硬顶淘汰/脱敏/轮询降噪/操作者透传/500 未捕获异常堆栈，以及 `/api/admin/logs*` 权限 403、跨归档筛选、子进程日志读取与全量时间正序 NDJSON 流式下载
 - `test_shared_collaboration.py`：SQLite 与真实 PostgreSQL 双端验证 URL 查询/JWT 验签与拒错、JWT 主题优先、仅更新主题及刷新保留会话、访客物理隔离零触碰中央库、4 并发 `ON CONFLICT(sha256)` 全局去重、独立 History 排序/搜索/隐藏与按本人文件名导出、字段/图纸资料/截图（`PUT .../crop` 与 `POST .../crop/history`）409 冲突检测与正常保存、校验态流转、`change_logs` 审计与 Admin 单条/截图/删行恢复、共享取消与永久删除、真实 PG `LISTEN/NOTIFY` 扇出及子进程凭证白名单隔离
 - `test_queue_estimator.py`：`CLAW_VIEW_MAX_CONCURRENT_RUNS` 校验、K=1～4 2,000 组随机最小堆估时交叉验证、`partial_failed` 历史样本、0 点图纸与取消中槽位兜底、剔除异步标题拖尾、旧库无损增量迁移，以及双库双向跨存储估时、`K=2` 混合占槽、`GUEST_STORE` 冷启动借用中央库匿名历史样本与 `TaskQueue` 跨库全局 FIFO 领取
 - `test_multi_pdf_concurrency.py`：本地模拟 HTTP 模型服务实测 K=1（峰值 ≤ 3）与 K=4（4 并发 + 第 5 份排队 + 人工插队，峰值 ≤ 12）、多 PDF 轮转公平性、版本安全取消、单任务失败隔离、预扫描缓存复用、仅剩首页标题时立即释放槽位给下一份 PDF（首页池严格 ≤ K）与取消/删目录安全、快速取消/续跑轮次防护及 4 份大图并发内存压测
@@ -169,6 +169,7 @@ _parse_response() 增加正则兜底校验与大写归一化，含数字、超�
 
 ## 7. 最近关键里程碑
 
+- **2026-12-31 · 运维日志 7 天（168 小时）周期滚动覆盖与全量流式导出**　重构 `web_backend/logging_config.py` 的 `OpsJsonlHandler` 为 UTC 小时级滚动归档（活跃文件 `ops_runtime.jsonl` + 归档 `web_data/logs/archive/ops_runtime.YYYY-MM-DD-HH[.NNN].jsonl`），第 8 天出现新日志即优先淘汰第 1 天最开头对应小时分片并循环往复，同时配备单分片 10 MB 与总留存 500 MB 防爆盘硬顶、空闲/重启/时钟回拨保护及旧 `.1`～`.N` 兼容清理；`GET /api/admin/logs/download` 升级为时间正序全量 NDJSON 流式导出，`/ops-logs` 顶栏同步展示总体积与 `7 天滾動保留`。定向后端 9/9、前端 40/40 单测、ESLint、vinext 构建与 TypeScript 检查全部通过（全量后端 126 通过，仅 1 项受沙盒本地端口限制的模拟 HTTP 测试未过）。
 - **2026-12-31 · 绿框右上角框选历史与两处截图缩放控件**　常规/审核模式移除右下角历史条，存在人工修改多版历史时将「上一框選 / 下一框選」以固定 UI 尺寸锚定于绿色选框右上角并自动避让标签、角点与视口边界；检验表完整截图浮窗与审核模式「FAI 截圖」右上角同步加入 `− / % / + / 1:1` 中心锚点缩放按钮并与滚轮、点击和平移联动。39 项前端单测、ESLint、vinext 生产构建、TypeScript 检查及 Chromium 双模式双主题 6 组验证全部通过。
 - **2026-12-31 · 三处画布滚轮缩放与平移**　主图、审核截图和表格预览支持滚轮定点缩放、鼠标拖动和空格临时抓手。33 项前端单测和 9 组 Chromium 模拟图纸交互检查通过。
 - **2026-12-31 · 恢复上游主题与 admin 组授权**　URL 主题在首屏生效，验签后的 JWT 主题优先，刷新复用会话主题。组标签 `admin` 忽略大小写和首尾空格并完整匹配，保留原有管理员规则。

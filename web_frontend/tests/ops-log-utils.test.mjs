@@ -5,6 +5,7 @@ import {
   buildOpsLogsQuery,
   formatBytes,
   formatDurationMs,
+  formatOpsRetentionMeta,
   normalizeLevelTone,
   summarizeOpsEntryMeta,
 } from '../app/ops-logs/ops-log-utils.ts';
@@ -47,6 +48,39 @@ test('normalizeLevelTone, formatBytes, and formatDurationMs handle edge values c
   assert.equal(formatDurationMs(undefined), null);
   assert.equal(formatDurationMs(84.4), '84 ms');
   assert.equal(formatDurationMs(1450), '1.45 s');
+});
+
+test('formatOpsRetentionMeta formats rolling window, total size, and archive count', () => {
+  assert.equal(
+    formatOpsRetentionMeta({
+      log_file: 'ops_runtime.jsonl',
+      file_size_bytes: 2048,
+      total_size_bytes: 4 * 1024 * 1024,
+      rotated_file_count: 12,
+      retention_days: 7,
+    }),
+    'ops_runtime.jsonl · 4.00 MB · 7 天滾動保留 · 12 個歸檔',
+  );
+
+  assert.equal(
+    formatOpsRetentionMeta({
+      log_file: 'ops_runtime.jsonl',
+      file_size_bytes: 512,
+      total_size_bytes: 512,
+      rotated_file_count: 0,
+      retention_days: 7,
+    }),
+    'ops_runtime.jsonl · 512 B · 7 天滾動保留',
+  );
+
+  assert.equal(
+    formatOpsRetentionMeta({
+      log_file: 'ops_runtime.jsonl',
+      file_size_bytes: 1024,
+      rotated_file_count: 2,
+    }),
+    'ops_runtime.jsonl · 1.0 KB · 2 個歸檔',
+  );
 });
 
 test('summarizeOpsEntryMeta builds concise admin diagnostic chips', () => {

@@ -53,7 +53,9 @@ export type OpsLogsResponse = {
   };
   log_file: string;
   file_size_bytes: number;
+  total_size_bytes?: number;
   rotated_file_count: number;
+  retention_days?: number;
   enabled: boolean;
   system?: OpsSystemSnapshot;
 };
@@ -146,6 +148,23 @@ export function formatBytes(bytes: number | undefined): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatOpsRetentionMeta(
+  data: Pick<
+    OpsLogsResponse,
+    'log_file' | 'file_size_bytes' | 'total_size_bytes' | 'rotated_file_count' | 'retention_days'
+  >,
+): string {
+  const totalBytes = data.total_size_bytes ?? data.file_size_bytes;
+  const parts: string[] = [data.log_file, formatBytes(totalBytes)];
+  if (data.retention_days && data.retention_days > 0) {
+    parts.push(`${data.retention_days} 天滾動保留`);
+  }
+  if (data.rotated_file_count > 0) {
+    parts.push(`${data.rotated_file_count} 個歸檔`);
+  }
+  return parts.join(' · ');
 }
 
 export function formatDurationMs(ms: number | undefined): string | null {
