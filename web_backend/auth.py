@@ -13,7 +13,7 @@ import json
 import os
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -168,9 +168,8 @@ def _resolve_is_admin(username: str, user_field: str | None, groups: tuple[str, 
         for g in os.environ.get("CLAW_VIEW_ADMIN_GROUPS", "").split(",")
         if g.strip()
     }
-    if admin_groups and any(g.lower() in admin_groups for g in groups):
-        return True
-    return False
+    admin_groups.add("admin")
+    return any(g.lower() in admin_groups for g in groups)
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -512,26 +511,9 @@ def establish_session(
                     theme=entry_theme,
                 )
                 _set_session_cookie(response, request, cookie_val, guest_ttl_seconds())
-                return SessionIdentity(
-                    context_id=existing.context_id,
-                    is_guest=True,
-                    theme=entry_theme,
-                    auth_source="guest",
-                    guest_session_id=existing.guest_session_id,
-                )
-            return SessionIdentity(
-                context_id=existing.context_id,
-                is_guest=existing.is_guest,
-                username=existing.username,
-                display_name=existing.display_name,
-                email=existing.email,
-                groups=existing.groups,
-                is_admin=existing.is_admin,
-                theme=entry_theme,
-                auth_source=existing.auth_source,
-                guest_session_id=existing.guest_session_id,
-                token_hash=existing.token_hash,
-            )
+            elif existing.token_hash and central_store is not None:
+                central_store.update_auth_session_theme(existing.token_hash, entry_theme)
+            return replace(existing, theme=entry_theme)
         return existing
 
     # Fall back to physically isolated Guest mode (never touches PostgreSQL).

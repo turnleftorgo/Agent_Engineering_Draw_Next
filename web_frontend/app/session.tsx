@@ -11,7 +11,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { BrandMark } from './theme';
+import { applySessionTheme, BrandMark } from './theme';
 import {
   cleanUrlAfterExchange,
   parseEntryFromUrl,
@@ -92,6 +92,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     pendingRef.current
       .then(({ identity: nextIdentity, runId }) => {
         if (disposed) return;
+        if (nextIdentity.theme === 'light' || nextIdentity.theme === 'dark') {
+          applySessionTheme(nextIdentity.theme);
+        }
         activeRunIdRef.current = runId;
         setIdentity(nextIdentity);
       })

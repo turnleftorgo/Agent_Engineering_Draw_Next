@@ -148,6 +148,7 @@ class SharedCollaborationApiTests(unittest.TestCase):
         self.assertEqual(refreshed.status_code, 200)
         self.assertEqual(refreshed.json()["username"], "admin")
         self.assertEqual(refreshed.json()["context_id"], ident["context_id"])
+        self.assertEqual(refreshed.json()["theme"], "light")
 
         # Logout revokes session
         self.assertEqual(client.post("/api/auth/logout").status_code, 200)
@@ -167,7 +168,7 @@ class SharedCollaborationApiTests(unittest.TestCase):
             secret,
         )
         with patch.dict(os.environ, {"CLAW_VIEW_JWT_SECRET": secret, "CLAW_VIEW_JWT_ALGORITHM": "HS256"}):
-            jwt_client, jwt_ident = self._new_client({"jwt": jwt_token})
+            jwt_client, jwt_ident = self._new_client({"jwt": jwt_token, "theme": "light"})
             self.assertFalse(jwt_ident["is_guest"])
             self.assertFalse(jwt_ident["is_admin"])
             self.assertEqual(jwt_ident["username"], "alice")
@@ -188,6 +189,17 @@ class SharedCollaborationApiTests(unittest.TestCase):
                 bad_client.post("/api/auth/session", json={"jwt": f"{alg_none_header}.{alg_none_payload}."}).status_code,
                 401,
             )
+
+    def test_theme_only_entry_survives_refresh_without_changing_identity(self) -> None:
+        for entry in ({"username": "alice"}, {}):
+            with self.subTest(entry=entry):
+                client, original = self._new_client({**entry, "theme": "dark"})
+                expected = {**original, "theme": "light"}
+                for payload in ({"theme": " Light "}, {}, {"theme": "invalid"}):
+                    response = client.post("/api/auth/session", json=payload)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json(), expected)
+                self.assertEqual(client.get("/api/auth/me").json(), expected)
 
     def test_guest_is_physically_isolated_from_central_database(self) -> None:
         pdf_bytes = b"%PDF-1.4\nshared drawing bytes"

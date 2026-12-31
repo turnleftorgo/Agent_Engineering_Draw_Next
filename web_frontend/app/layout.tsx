@@ -10,7 +10,10 @@ export const metadata: Metadata = {
 
 const THEME_INIT_SCRIPT = `(function () {
   try {
-    var theme = window.localStorage.getItem('claw-view.theme.v1');
+    var theme = (new URLSearchParams(window.location.search).get('theme') || '').trim().toLowerCase();
+    if (theme !== 'light' && theme !== 'dark') {
+      theme = window.localStorage.getItem('claw-view.theme.v1');
+    }
     if (theme === 'light' || theme === 'dark') {
       document.documentElement.setAttribute('data-theme', theme);
     }

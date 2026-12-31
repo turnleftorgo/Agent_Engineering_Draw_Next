@@ -1,4 +1,4 @@
-"""Tests for username=admin auth, 0-degree test isolation, no central DB delete, shared pause, and ops JSONL logs."""
+"""Tests for admin auth, 0-degree test isolation, no central DB delete, shared pause, and ops JSONL logs."""
 from __future__ import annotations
 
 import json
@@ -90,6 +90,46 @@ class AdminOpsAndZeroDegreeTests(unittest.TestCase):
         resp3 = c3.post("/api/auth/session", json={"username": "alice", "user": "member"})
         self.assertEqual(resp3.status_code, 200, resp3.text)
         self.assertFalse(resp3.json()["is_admin"])
+
+    def _assert_admin_access(self, entry, allowed):
+        client = TestClient(app_module.app)
+        self.addCleanup(client.close)
+        response = client.post("/api/auth/session", json=entry)
+        self.assertEqual(response.status_code, 200, response.text)
+        identity = response.json()
+        self.assertEqual(identity["is_admin"], allowed)
+        client.headers.update({"X-Claw-Context": identity["context_id"]})
+        self.assertEqual(client.get("/api/admin/logs").status_code, 200 if allowed else 403)
+        return identity
+
+    @patch.dict(os.environ, CLAW_VIEW_ADMIN_USERS="lead", CLAW_VIEW_ADMIN_GROUPS="Ops")
+    def test_admin_group_matches_whole_labels_and_preserves_allowlists(self):
+        member = {"username": "alice", "user": "member"}
+        for entry, allowed in (
+            ({**member, "groups": "admin"}, True),
+            ({**member, "groups": "EBR%2CEmailTest%2C%20AdMiN%20%2C深圳工程技術中心"}, True),
+            ({**member, "groups": "EBR,ops"}, True),
+            ({"username": "alice", "user": "admin"}, True),
+            ({"username": "lead"}, True),
+            ({**member, "groups": "superadmin,admin_test"}, False),
+            ({**member, "groups": ""}, False),
+            ({"groups": "admin"}, False),
+        ):
+            with self.subTest(entry=entry):
+                identity = self._assert_admin_access(entry, allowed)
+                self.assertEqual(identity["is_guest"], "username" not in entry)
+
+    @patch.dict(os.environ, CLAW_VIEW_ADMIN_USERS="", CLAW_VIEW_ADMIN_GROUPS="")
+    def test_jwt_uses_only_signed_groups_for_admin_access(self):
+        for groups, query_groups, allowed in ((["EBR", "admin"], "EBR", True), (["EBR"], "admin", False)):
+            with self.subTest(groups=groups):
+                token = jwt.encode(
+                    {"username": "alice", "groups": groups},
+                    TEST_JWT_SECRET,
+                    algorithm="HS256",
+                )
+                identity = self._assert_admin_access({"jwt": token, "groups": query_groups}, allowed)
+                self.assertEqual(identity["groups"], groups)
 
     def test_admin_normal_upload_matches_sha256_while_zero_degree_isolates_completely(self):
         pdf_bytes = b"%PDF-1.4\nshared drawing payload for zero degree test"

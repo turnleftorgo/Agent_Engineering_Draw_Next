@@ -18,6 +18,7 @@ export type EntryPayload = {
   email?: string;
   groups?: string;
   user?: string;
+  theme?: 'light' | 'dark';
 };
 
 const ENTRY_QUERY_KEYS = [
@@ -28,7 +29,7 @@ const ENTRY_QUERY_KEYS = [
   'email',
   'groups',
   'user',
-  'theme', // Clear legacy portal parameters without forwarding a theme to the session.
+  'theme',
 ] as const;
 
 export function parseEntryFromUrl(url: URL): {
@@ -39,6 +40,8 @@ export function parseEntryFromUrl(url: URL): {
   const input: EntryPayload = {};
   const params = url.searchParams;
   const hasJwt = params.has('jwt');
+  const theme = params.get('theme')?.trim().toLowerCase();
+  if (theme === 'light' || theme === 'dark') input.theme = theme;
 
   if (hasJwt) {
     // Preserve even an empty jwt so the backend rejects it explicitly instead of downgrading.

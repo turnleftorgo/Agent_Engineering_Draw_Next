@@ -3022,6 +3022,14 @@ class ScanStore:
             "expires_at": expires_iso,
         }
 
+    def update_auth_session_theme(self, token_hash: str, theme: str) -> None:
+        with self.transaction() as db:
+            db.execute(
+                """UPDATE auth_sessions SET theme = ?
+                   WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?""",
+                (theme, token_hash, self._ts_param(_utc_now_dt())),
+            )
+
     def revoke_auth_session(self, token_hash: str) -> None:
         with self.transaction() as db:
             db.execute(

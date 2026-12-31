@@ -9,8 +9,9 @@
   - **中央共享库（PostgreSQL，默认 15，兼容 12～17）**：由 `web_backend/postgres.py` + 版本化纯 SQL 脚本（`postgres_001.sql`，`claw_schema_migrations` 校验与 `pg_advisory_xact_lock` 启动串行迁移，无 ORM/Alembic）管理，保存 `users`、`auth_sessions`、`documents`（全局 `sha256 UNIQUE`、`data_version`、`verification_status`）、`user_documents`（用户独立 History 与个人上传文件名）、`change_logs`（全量人工变更与删行快照）、`runs`（含 `document_id`、`metadata_versions` JSONB、`attempt_id`、`plan_ready`）、`records`（含 `row_version`、`field_versions` JSONB、`user_edited_fields`）、`crop_revisions`、`run_attempts`、`page_progress`、`inspection_points`、`inspection_timing`、`deleted_candidates`、`active_refinements`。
   - **访客与管理员「0度測試」物理隔离存储（本地临时 SQLite）**：访客与开启「0度測試」的管理员上传完全不读写 PostgreSQL（0度測試亦不计算/比对 SHA-256），独立落盘至本地 `web_data/guest_tmp/guest.sqlite3` + `web_data/guest_runs/`，到期由调度器自动清理；中央共享库文档与任务全面禁止从应用层删除。
   - **大体积文件与运维日志存储**：`web_data/runs/` 保存共享 PDF、页面 PNG、FAI 截图、事件与子进程日志；`web_data/logs/ops_runtime.jsonl` 通过线程安全 `RotatingFileHandler`（默认单文件 10 MB、保留 5 份轮转）持久化脱敏后的结构化 JSONL 运维日志，均随 Docker `./web_data` 卷持久化。
-- **认证与实时协同**：支持 URL `?jwt=...`（`PyJWT` 算法白名单验签，兼容无 `exp` 载荷，验签失败明确拒绝不降级）与 URL 查询参数（`username`/`user_name`、`display_name`、`email`、`groups` URL 解码拆组、`user=admin` / `username=admin`）入口，前端换取 `HttpOnly; SameSite=Lax` Cookie 与标签页级 `X-Claw-Context`（图片与 SSE 使用 `?ctx=` 参数）并立即清除地址栏参数；实时协同采用单连接 PostgreSQL `LISTEN/NOTIFY` + FastAPI SSE（200ms 合并节流、25s 心跳）。
-- **界面主题**　首屏只读取当前站点的 `localStorage['claw-view.theme.v1']`，默认深色。浏览器清理 URL 中的 `theme`，登录请求不再单独传递该字段。JWT 原样提交，后端仍兼容会话主题字段，前端忽略该字段。
+- **认证与实时协同**　支持 URL `?jwt=...`（`PyJWT` 算法白名单验签，兼容无 `exp` 载荷，验签失败明确拒绝不降级）与 URL 查询参数（`username`/`user_name`、`display_name`、`email`、`groups`、`user`）入口。前端换取 `HttpOnly; SameSite=Lax` Cookie 与标签页级 `X-Claw-Context`（图片与 SSE 使用 `?ctx=` 参数），并清除地址栏入口参数。实时协同采用单连接 PostgreSQL `LISTEN/NOTIFY` + FastAPI SSE（200ms 合并节流、25s 心跳）。
+- **管理员判定**　`web_backend/auth.py` 对已认证身份统一判定。用户名或 `user` 为 `admin`、`groups` 含独立的 `admin` 标签、命中额外用户或组白名单，任一条件成立即可。组支持 URL 编码的逗号分隔字符串及数组，匹配忽略首尾空格和大小写。JWT 入口仅信任验签后的身份与组。角色在建立会话时确定。
+- **界面主题**　首屏优先读取 URL 的有效 `theme=light|dark`，再读取 `localStorage['claw-view.theme.v1']`，默认深色。`POST /api/auth/session` 接收入口主题，验签后的 JWT 主题优先。前端应用会话返回的有效主题，只有手动选择才写入本机偏好。刷新从 `auth_sessions.theme` 或访客签名 Cookie 恢复主题，单独传入有效主题也会更新现有会话。
 - **导出**：后端使用 openpyxl 生成带有效截图的 Excel，使用标准库 `zipfile` 流式导出全量截图包（ZIP）。
 
 ## 图纸识别
