@@ -7,6 +7,7 @@ import {
   DragEvent,
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
+  type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -27,6 +28,8 @@ import {
   versionedWrite,
 } from './collaboration';
 import { useRunSync } from './run-sync';
+import { useCanvasNavigation } from './use-canvas-navigation';
+import { cropHistoryPosition } from './crop-history-position';
 import { HistoryPopover } from './history-popover';
 import { ChangeLogDrawer } from './change-log-drawer';
 import {
@@ -37,12 +40,9 @@ import {
 } from './queue-wait';
 import {
   computeContainedFitSize,
-  computePointAnchorScroll,
   computeViewportCenterAnchorScroll,
-  isCleanZoomClick,
   isMaxZoomIndex,
   isMinZoomIndex,
-  nextZoomIndex,
   stepZoomIn,
   stepZoomOut,
   ZOOM_STEPS,
@@ -177,13 +177,6 @@ type Overlay = {
   onClick: () => void;
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;
-};
-
-type ZoomClickAnchor = {
-  clientX: number;
-  clientY: number;
-  pointX: number;
-  pointY: number;
 };
 
 type RefiningFrame = {
@@ -417,9 +410,8 @@ function CropPreview({ record, anchor, onClose }: {
   const previewRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
-  const clickStartRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
-  const pendingScrollRef = useRef<{ left: number; top: number } | null>(null);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const [imageReady, setImageReady] = useState(false);
   const [zoomIndex, setZoomIndex] = useState(0);
   const [lockedBase, setLockedBase] = useState<{
     viewportWidth: number;
@@ -487,44 +479,30 @@ function CropPreview({ record, anchor, onClose }: {
     };
   }, [anchor, onClose, record.crop_version, record.updated_at]);
 
-  useLayoutEffect(() => {
-    const pending = pendingScrollRef.current;
-    const viewport = viewportRef.current;
-    if (!pending || !viewport) return;
-    viewport.scrollLeft = pending.left;
-    viewport.scrollTop = pending.top;
-    pendingScrollRef.current = null;
-  }, [zoomIndex]);
-
-  const stepZoom = (clientX: number, clientY: number) => {
-    const viewport = viewportRef.current;
-    const image = imageRef.current;
-    if (!viewport || !image) return;
-    const viewportRect = viewport.getBoundingClientRect();
-    const imageRect = image.getBoundingClientRect();
-    if (viewportRect.width <= 0 || viewportRect.height <= 0 || imageRect.width <= 0 || imageRect.height <= 0) return;
-    const nextIndex = nextZoomIndex(zoomIndex);
-    const nextZoom = zoomScaleAt(nextIndex);
-    if (zoomIndex === 0 && nextZoom > 1) {
-      setLockedBase({
-        viewportWidth: viewportRect.width,
-        viewportHeight: viewportRect.height,
-        imageWidth: imageRect.width,
-        imageHeight: imageRect.height,
-      });
-    } else if (nextZoom <= 1) {
+  const handlePreviewZoom = useCallback((nextIndex: number) => {
+    if (zoomIndex === 0 && nextIndex > 0 && viewportRef.current && imageRef.current) {
+      const viewport = viewportRef.current.getBoundingClientRect();
+      const image = imageRef.current.getBoundingClientRect();
+      if (viewport.width > 0 && viewport.height > 0 && image.width > 0 && image.height > 0) {
+        setLockedBase({
+          viewportWidth: viewport.width,
+          viewportHeight: viewport.height,
+          imageWidth: image.width,
+          imageHeight: image.height,
+        });
+      }
+    } else if (nextIndex === 0) {
       setLockedBase(null);
     }
-    pendingScrollRef.current = computePointAnchorScroll({
-      pointX: clientX - imageRect.left,
-      pointY: clientY - imageRect.top,
-      pointerX: clientX - viewportRect.left,
-      pointerY: clientY - viewportRect.top,
-      prevZoom: zoom,
-      nextZoom,
-    });
     setZoomIndex(nextIndex);
-  };
+  }, [zoomIndex]);
+
+  const { zoomTo } = useCanvasNavigation({
+    viewportRef,
+    surfaceRef: imageRef,
+    zoomIndex,
+    onZoom: handlePreviewZoom,
+  });
 
   return createPortal(
     <div
@@ -536,7 +514,20 @@ function CropPreview({ record, anchor, onClose }: {
     >
       <div className="crop-preview-header">
         <strong>FAI {record.fai ?? '—'} · 目前的完整截圖</strong>
-        <button type="button" aria-label="關閉截圖預覽" onClick={onClose}>×</button>
+        <div className="crop-preview-actions">
+          <ZoomControls
+            zoomIndex={zoomIndex}
+            disabled={!imageReady}
+            ariaLabel="截圖預覽縮放控制"
+            targetLabel="截圖"
+            borderless
+            onZoomOut={() => zoomTo(stepZoomOut(zoomIndex))}
+            onZoomIn={() => zoomTo(stepZoomIn(zoomIndex))}
+            onReset={() => zoomTo(0)}
+          />
+          <span className="crop-preview-divider" aria-hidden="true" />
+          <button type="button" className="crop-preview-close" aria-label="關閉截圖預覽" onClick={onClose}>×</button>
+        </div>
       </div>
       <div
         ref={viewportRef}
@@ -555,20 +546,9 @@ function CropPreview({ record, anchor, onClose }: {
             width: `${Math.round(lockedBase.imageWidth * zoom)}px`,
             height: `${Math.round(lockedBase.imageHeight * zoom)}px`,
           } : undefined}
+          onLoad={() => setImageReady(true)}
+          onError={() => setImageReady(false)}
           onDragStart={(event) => event.preventDefault()}
-          onPointerDown={(event) => {
-            if (event.button !== 0) return;
-            clickStartRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
-          }}
-          onPointerUp={(event) => {
-            const start = clickStartRef.current;
-            if (!start || start.pointerId !== event.pointerId) return;
-            clickStartRef.current = null;
-            if (isCleanZoomClick(start.x, start.y, event.clientX, event.clientY)) {
-              stepZoom(event.clientX, event.clientY);
-            }
-          }}
-          onPointerCancel={() => { clickStartRef.current = null; }}
         />
       </div>
     </div>,
@@ -681,7 +661,7 @@ function boxEquals(a: Box | null, b: Box | null): boolean {
 }
 
 function isInteractiveDrawingTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && Boolean(target.closest('button, .inline-crop-box, .crop-handle, .audit-marker'));
+  return target instanceof Element && Boolean(target.closest('button, .inline-crop-box, .crop-handle, .audit-marker, .crop-history-controls'));
 }
 
 function InteractiveDrawing({
@@ -691,18 +671,19 @@ function InteractiveDrawing({
   coordinateHeight,
   selection,
   selectionLabel,
+  historyControls,
   overlays,
   refiningFrames,
   onSave,
   onDraftChange,
   onSaveError,
   syncSelection = false,
-  drawMode = false,
+  mode,
   onDrawComplete,
-  zoomable = true,
-  zoomIndex = 0,
-  baseWidth = 0,
-  onZoomStep,
+  viewportRef,
+  zoomIndex,
+  baseWidth,
+  onZoom,
   onImageLoad,
 }: {
   imageUrl: string;
@@ -711,21 +692,23 @@ function InteractiveDrawing({
   coordinateHeight: number;
   selection: Box | null;
   selectionLabel?: string;
+  historyControls?: CropHistoryProps;
   overlays?: Overlay[];
   refiningFrames?: RefiningFrame[];
   onSave?: (box: Box) => Promise<void>;
   onDraftChange?: (box: Box) => void;
   onSaveError?: (error: unknown) => void;
   syncSelection?: boolean;
-  drawMode?: boolean;
+  mode: 'view' | 'audit' | 'draw';
   onDrawComplete?: (box: Box) => void;
-  zoomable?: boolean;
-  zoomIndex?: number;
-  baseWidth?: number;
-  onZoomStep?: (anchor: ZoomClickAnchor) => void;
+  viewportRef: RefObject<HTMLDivElement | null>;
+  zoomIndex: number;
+  baseWidth: number;
+  onZoom: (index: number) => void;
   onImageLoad?: (width: number, height: number) => void;
 }) {
   const layerRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef<Box | null>(selection);
   const dragRef = useRef<{
     mode: 'move' | 'nw' | 'ne' | 'sw' | 'se';
@@ -733,11 +716,20 @@ function InteractiveDrawing({
     y: number;
     box: Box;
   } | null>(null);
-  const zoomClickStartRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const [draft, setDraft] = useState<Box | null>(selection);
   const [saving, setSaving] = useState(false);
   const [drawBox, setDrawBox] = useState<Box | null>(null);
   const drawStartRef = useRef<[number, number] | null>(null);
+  const drawMode = mode === 'draw';
+
+  useCanvasNavigation({
+    viewportRef,
+    surfaceRef: layerRef,
+    zoomIndex,
+    onZoom,
+    mode,
+    isEditing: () => Boolean(dragRef.current || drawStartRef.current),
+  });
 
   useEffect(() => {
     if (!syncSelection) return;
@@ -748,11 +740,11 @@ function InteractiveDrawing({
 
   const safeWidth = Math.max(1, coordinateWidth);
   const safeHeight = Math.max(1, coordinateHeight);
-  const zoom = zoomable ? zoomScaleAt(zoomIndex) : 1;
-  const layerStyle = zoomable && zoom > 1 && baseWidth > 0
+  const zoom = zoomScaleAt(zoomIndex);
+  const layerStyle = zoom > 1 && baseWidth > 0
     ? { width: `${Math.round(baseWidth * zoom)}px` }
     : undefined;
-  const zoomCursorClass = zoomable && !drawMode
+  const zoomCursorClass = !drawMode
     ? (isMaxZoomIndex(zoomIndex) ? 'zoomable-surface is-zoom-out' : 'zoomable-surface is-zoom-in')
     : '';
 
@@ -766,7 +758,7 @@ function InteractiveDrawing({
     event: ReactPointerEvent<HTMLDivElement | HTMLSpanElement>,
     mode: 'move' | 'nw' | 'ne' | 'sw' | 'se',
   ) => {
-    if (!draftRef.current) return;
+    if (event.button !== 0 || !event.isPrimary || !draftRef.current) return;
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = { mode, x: event.clientX, y: event.clientY, box: draftRef.current };
@@ -837,21 +829,13 @@ function InteractiveDrawing({
   };
 
   const handleLayerPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (drawMode) {
-      zoomClickStartRef.current = null;
-      if (!onDrawComplete || isInteractiveDrawingTarget(event.target)) return;
-      event.preventDefault();
-      event.currentTarget.setPointerCapture(event.pointerId);
-      const point = pointerToImage(event);
-      drawStartRef.current = point;
-      setDrawBox([point[0], point[1], point[0], point[1]]);
-      return;
-    }
-    if (zoomable && onZoomStep && event.button === 0 && !isInteractiveDrawingTarget(event.target)) {
-      zoomClickStartRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
-    } else {
-      zoomClickStartRef.current = null;
-    }
+    if (!drawMode || !onDrawComplete || event.button !== 0 || !event.isPrimary ||
+        isInteractiveDrawingTarget(event.target)) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const point = pointerToImage(event);
+    drawStartRef.current = point;
+    setDrawBox([point[0], point[1], point[0], point[1]]);
   };
 
   const handleLayerPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -862,35 +846,13 @@ function InteractiveDrawing({
   };
 
   const handleLayerPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (drawStartRef.current) {
-      const [sx, sy] = drawStartRef.current;
-      const [x, y] = pointerToImage(event);
-      drawStartRef.current = null;
-      const next = clampBox([Math.min(sx, x), Math.min(sy, y), Math.max(sx, x), Math.max(sy, y)], coordinateWidth, coordinateHeight);
-      setDrawBox(null);
-      onDrawComplete?.(next);
-      return;
-    }
-    const start = zoomClickStartRef.current;
-    if (!start || start.pointerId !== event.pointerId) return;
-    zoomClickStartRef.current = null;
-    if (
-      zoomable &&
-      !drawMode &&
-      onZoomStep &&
-      !isInteractiveDrawingTarget(event.target) &&
-      isCleanZoomClick(start.x, start.y, event.clientX, event.clientY)
-    ) {
-      const rect = layerRef.current?.getBoundingClientRect();
-      if (rect) {
-        onZoomStep({
-          clientX: event.clientX,
-          clientY: event.clientY,
-          pointX: event.clientX - rect.left,
-          pointY: event.clientY - rect.top,
-        });
-      }
-    }
+    if (!drawStartRef.current) return;
+    const [sx, sy] = drawStartRef.current;
+    const [x, y] = pointerToImage(event);
+    drawStartRef.current = null;
+    const next = clampBox([Math.min(sx, x), Math.min(sy, y), Math.max(sx, x), Math.max(sy, y)], coordinateWidth, coordinateHeight);
+    setDrawBox(null);
+    onDrawComplete?.(next);
   };
 
   return (
@@ -903,7 +865,6 @@ function InteractiveDrawing({
       onPointerUp={handleLayerPointerUp}
       onPointerCancel={() => {
         drawStartRef.current = null;
-        zoomClickStartRef.current = null;
         setDrawBox(null);
       }}
     >
@@ -959,6 +920,7 @@ function InteractiveDrawing({
       {drawBox && <div className="audit-new-box" style={percentStyle(drawBox)} aria-label="手動框選預覽" />}
       {draft && !drawMode && (
         <div
+          ref={frameRef}
           className={`inline-crop-box ${saving ? 'is-saving' : ''}`}
           style={percentStyle(draft)}
           onPointerDown={(event) => beginDrag(event, 'move')}
@@ -976,6 +938,14 @@ function InteractiveDrawing({
           ))}
         </div>
       )}
+      {draft && !drawMode && historyControls && (
+        <CropHistoryControls
+          {...historyControls}
+          busy={saving || historyControls.busy}
+          frameRef={frameRef}
+          box={draft}
+        />
+      )}
     </div>
   );
 }
@@ -991,8 +961,6 @@ function AuditCropCanvas({ imageUrl, bbox, markerBox, pageWidth, pageHeight, lab
   const wrapRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const clickStartRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
-  const pendingScrollRef = useRef<{ left: number; top: number } | null>(null);
   const [imageReady, setImageReady] = useState(false);
   const [zoomIndex, setZoomIndex] = useState(0);
   const [wrapSize, setWrapSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
@@ -1016,15 +984,12 @@ function AuditCropCanvas({ imageUrl, bbox, markerBox, pageWidth, pageHeight, lab
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
-    const syncWrapSize = () => {
-      const rect = wrap.getBoundingClientRect();
-      const width = Math.round(rect.width);
-      const height = Math.round(rect.height);
+    const observer = new ResizeObserver(([entry]) => {
+      // Use the content box so 1× excludes the viewport's padding.
+      const { width, height } = entry.contentRect;
       setWrapSize((current) => current.width === width && current.height === height ? current : { width, height });
-    };
-    const observer = new ResizeObserver(syncWrapSize);
+    });
     observer.observe(wrap);
-    syncWrapSize();
     return () => observer.disconnect();
   }, []);
 
@@ -1054,15 +1019,6 @@ function AuditCropCanvas({ imageUrl, bbox, markerBox, pageWidth, pageHeight, lab
     }
   }, [cropGeometry, imageReady, markerBox, pageHeight, pageWidth]);
 
-  useLayoutEffect(() => {
-    const pending = pendingScrollRef.current;
-    const wrap = wrapRef.current;
-    if (!pending || !wrap) return;
-    wrap.scrollLeft = pending.left;
-    wrap.scrollTop = pending.top;
-    pendingScrollRef.current = null;
-  }, [zoomIndex]);
-
   const zoom = zoomScaleAt(zoomIndex);
   const fitSize = useMemo(
     () => computeContainedFitSize(cropGeometry.canvasWidth, cropGeometry.canvasHeight, wrapSize.width, wrapSize.height, false),
@@ -1070,56 +1026,44 @@ function AuditCropCanvas({ imageUrl, bbox, markerBox, pageWidth, pageHeight, lab
   );
   const isZoomed = zoom > 1 && fitSize.width > 0 && fitSize.height > 0;
 
-  const stepZoom = (clientX: number, clientY: number) => {
-    const wrap = wrapRef.current;
-    const canvas = canvasRef.current;
-    if (!wrap || !canvas) return;
-    const wrapRect = wrap.getBoundingClientRect();
-    const canvasRect = canvas.getBoundingClientRect();
-    if (wrapRect.width <= 0 || wrapRect.height <= 0 || canvasRect.width <= 0 || canvasRect.height <= 0) return;
-    if (wrapSize.width <= 0 || wrapSize.height <= 0) {
-      setWrapSize({ width: Math.round(wrapRect.width), height: Math.round(wrapRect.height) });
-    }
-    const nextIndex = nextZoomIndex(zoomIndex);
-    const nextZoom = zoomScaleAt(nextIndex);
-    pendingScrollRef.current = computePointAnchorScroll({
-      pointX: clientX - canvasRect.left,
-      pointY: clientY - canvasRect.top,
-      pointerX: clientX - wrapRect.left,
-      pointerY: clientY - wrapRect.top,
-      prevZoom: zoom,
-      nextZoom,
-    });
-    setZoomIndex(nextIndex);
-  };
+  const { zoomTo } = useCanvasNavigation({
+    viewportRef: wrapRef,
+    surfaceRef: canvasRef,
+    zoomIndex,
+    onZoom: setZoomIndex,
+  });
 
   return (
-    <div ref={wrapRef} className={`audit-crop-canvas-wrap zoom-scroll-viewport ${isZoomed ? 'is-zoomed' : ''}`}>
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img crossOrigin="use-credentials" ref={imageRef} className="audit-crop-source" src={imageUrl} alt="" aria-hidden="true" draggable={false} onLoad={() => setImageReady(true)} />
-      <canvas
-        ref={canvasRef}
-        className={`audit-crop-canvas zoomable-surface ${isMaxZoomIndex(zoomIndex) ? 'is-zoom-out' : 'is-zoom-in'}`}
-        aria-label={label}
-        style={isZoomed ? {
-          width: `${Math.round(fitSize.width * zoom)}px`,
-          height: `${Math.round(fitSize.height * zoom)}px`,
-        } : undefined}
-        onPointerDown={(event) => {
-          if (event.button !== 0) return;
-          clickStartRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
-        }}
-        onPointerUp={(event) => {
-          const start = clickStartRef.current;
-          if (!start || start.pointerId !== event.pointerId) return;
-          clickStartRef.current = null;
-          if (isCleanZoomClick(start.x, start.y, event.clientX, event.clientY)) {
-            stepZoom(event.clientX, event.clientY);
-          }
-        }}
-        onPointerCancel={() => { clickStartRef.current = null; }}
-      />
-    </div>
+    <section className="audit-image-card">
+      <header>
+        <strong>FAI 截圖</strong>
+        <div className="audit-image-header-right">
+          <span className="audit-image-hint">完整選取範圍 · 拖曳右側圖框即可即時更新</span>
+          <ZoomControls
+            zoomIndex={zoomIndex}
+            disabled={!imageReady || fitSize.width <= 0}
+            ariaLabel="審核截圖縮放控制"
+            targetLabel="審核截圖"
+            onZoomOut={() => zoomTo(stepZoomOut(zoomIndex))}
+            onZoomIn={() => zoomTo(stepZoomIn(zoomIndex))}
+            onReset={() => zoomTo(0)}
+          />
+        </div>
+      </header>
+      <div ref={wrapRef} className={`audit-crop-canvas-wrap zoom-scroll-viewport ${isZoomed ? 'is-zoomed' : ''}`}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img crossOrigin="use-credentials" ref={imageRef} className="audit-crop-source" src={imageUrl} alt="" aria-hidden="true" draggable={false} onLoad={() => setImageReady(true)} />
+        <canvas
+          ref={canvasRef}
+          className={`audit-crop-canvas zoomable-surface ${isMaxZoomIndex(zoomIndex) ? 'is-zoom-out' : 'is-zoom-in'}`}
+          aria-label={label}
+          style={isZoomed ? {
+            width: `${Math.round(fitSize.width * zoom)}px`,
+            height: `${Math.round(fitSize.height * zoom)}px`,
+          } : undefined}
+        />
+      </div>
+    </section>
   );
 }
 
@@ -1186,32 +1130,35 @@ function AuditPanel({
         })}
       </div>
       <div className="audit-images">
-        <section className="audit-image-card">
-          <header><strong>FAI 截圖</strong><span>完整選取範圍 · 拖曳右側圖框即可即時更新</span></header>
-          <AuditCropCanvas
-            key={record.id}
-            imageUrl={pageImageUrl}
-            bbox={bbox}
-            markerBox={record.marker_bbox}
-            pageWidth={record.page_width}
-            pageHeight={record.page_height}
-            label={`FAI ${record.fai ?? '—'} 目前的截圖`}
-          />
-        </section>
+        <AuditCropCanvas
+          key={record.id}
+          imageUrl={pageImageUrl}
+          bbox={bbox}
+          markerBox={record.marker_bbox}
+          pageWidth={record.page_width}
+          pageHeight={record.page_height}
+          label={`FAI ${record.fai ?? '—'} 目前的截圖`}
+        />
       </div>
     </div>
   );
 }
 
-function DrawingZoomControls({
+function ZoomControls({
   zoomIndex,
   disabled,
+  ariaLabel = '圖紙縮放控制',
+  targetLabel = '圖紙',
+  borderless = false,
   onZoomOut,
   onZoomIn,
   onReset,
 }: {
   zoomIndex: number;
   disabled: boolean;
+  ariaLabel?: string;
+  targetLabel?: string;
+  borderless?: boolean;
   onZoomOut: () => void;
   onZoomIn: () => void;
   onReset: () => void;
@@ -1220,11 +1167,15 @@ function DrawingZoomControls({
   const atMin = isMinZoomIndex(zoomIndex);
   const atMax = isMaxZoomIndex(zoomIndex);
   return (
-    <div className="drawing-zoom-controls" role="group" aria-label="圖紙縮放控制">
+    <div
+      className={`drawing-zoom-controls ${borderless ? 'is-borderless' : ''}`}
+      role="group"
+      aria-label={ariaLabel}
+    >
       <button
         type="button"
         className="drawing-zoom-button"
-        aria-label={`縮小圖紙（目前 ${percent}%）`}
+        aria-label={`縮小${targetLabel}（目前 ${percent}%）`}
         title={`縮小（目前 ${percent}%）`}
         disabled={disabled || atMin}
         onClick={onZoomOut}
@@ -1237,7 +1188,7 @@ function DrawingZoomControls({
       <button
         type="button"
         className="drawing-zoom-button"
-        aria-label={`放大圖紙（目前 ${percent}%）`}
+        aria-label={`放大${targetLabel}（目前 ${percent}%）`}
         title={`放大（目前 ${percent}%）`}
         disabled={disabled || atMax}
         onClick={onZoomIn}
@@ -1249,7 +1200,7 @@ function DrawingZoomControls({
       <button
         type="button"
         className="drawing-zoom-button drawing-zoom-reset"
-        aria-label={`還原 1:1（目前 ${percent}%）`}
+        aria-label={`還原${targetLabel} 1:1（目前 ${percent}%）`}
         title={`還原 1:1（目前 ${percent}%）`}
         disabled={disabled || atMin}
         onClick={onReset}
@@ -1258,22 +1209,67 @@ function DrawingZoomControls({
   );
 }
 
-function CropHistoryControls({
-  count,
-  index,
-  busy,
-  isModelSource,
-  onSelect,
-}: {
+type CropHistoryProps = {
   count: number;
   index: number;
   busy: boolean;
   isModelSource: boolean;
   onSelect: (targetIndex: number) => void;
-}) {
-  if (count <= 1) return null;
+};
+
+function CropHistoryControls({
+  count, index, busy, isModelSource, onSelect, frameRef, box,
+}: CropHistoryProps & { frameRef: RefObject<HTMLDivElement | null>; box: Box }) {
+  const controlsRef = useRef<HTMLDivElement>(null);
+  const repositionRef = useRef<(() => void) | null>(null);
+
+  useLayoutEffect(() => {
+    const controls = controlsRef.current;
+    const frame = frameRef.current;
+    const label = frame?.querySelector('.inline-crop-label');
+    const layer = controls?.parentElement;
+    const viewport = layer?.closest<HTMLElement>('.drawing-viewport');
+    if (!controls || !frame || !label || !layer || !viewport) return;
+
+    const reposition = () => {
+      const view = viewport.getBoundingClientRect();
+      const position = cropHistoryPosition(
+        frame.getBoundingClientRect(), label.getBoundingClientRect(), controls.getBoundingClientRect(),
+        { left: view.left, top: view.top, right: view.left + viewport.clientWidth, bottom: view.top + viewport.clientHeight },
+      );
+      const origin = layer.getBoundingClientRect();
+      controls.style.visibility = position ? 'visible' : 'hidden';
+      if (!position) {
+        controls.style.left = controls.style.top = '0px';
+        return;
+      }
+      controls.style.left = `${position.left - origin.left - layer.clientLeft}px`;
+      controls.style.top = `${position.top - origin.top - layer.clientTop}px`;
+    };
+    repositionRef.current = reposition;
+    reposition();
+    const observer = new ResizeObserver(reposition);
+    for (const element of [viewport, layer, frame, label, controls]) observer.observe(element);
+    viewport.addEventListener('scroll', reposition);
+    return () => {
+      repositionRef.current = null;
+      observer.disconnect();
+      viewport.removeEventListener('scroll', reposition);
+    };
+  }, [frameRef]);
+
+  // Moving a box or changing the version label may not trigger ResizeObserver.
+  useLayoutEffect(() => { repositionRef.current?.(); }, [box, count, index]);
+
   return (
-    <div className="crop-history-controls" role="group" aria-label="框選歷史版本">
+    <div
+      ref={controlsRef}
+      className="crop-history-controls"
+      role="group"
+      aria-label="框選歷史版本"
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+    >
       <button
         type="button"
         className="crop-history-button"
@@ -1372,7 +1368,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
   const resetDrawingZoom = useCallback(() => {
     setDrawingZoom({ index: 0, scroll: { left: 0, top: 0 } });
   }, []);
-  const applyDrawingZoom = useCallback((nextIndex: number, anchor?: ZoomClickAnchor) => {
+  const applyDrawingZoom = useCallback((nextIndex: number, fromPointer = false) => {
     const viewport = drawingViewportRef.current;
     if (!viewport) return;
     const clampedNext = Math.max(0, Math.min(ZOOM_STEPS.length - 1, Math.floor(nextIndex)));
@@ -1383,35 +1379,21 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
     }
     const prevZoom = zoomScaleAt(drawingZoom.index);
     const nextZoom = zoomScaleAt(clampedNext);
-    const viewportRect = anchor ? viewport.getBoundingClientRect() : null;
+    // Pointer zoom restores its own anchor in useCanvasNavigation.
     setDrawingZoom({
       index: clampedNext,
-      scroll: anchor && viewportRect
-        ? computePointAnchorScroll({
-            pointX: anchor.pointX,
-            pointY: anchor.pointY,
-            pointerX: anchor.clientX - viewportRect.left,
-            pointerY: anchor.clientY - viewportRect.top,
-            prevZoom,
-            nextZoom,
-            paddingLeft: DRAWING_STAGE_PAD_X,
-            paddingTop: DRAWING_STAGE_PAD_Y,
-          })
-        : computeViewportCenterAnchorScroll({
-            scrollLeft: viewport.scrollLeft,
-            scrollTop: viewport.scrollTop,
-            viewportWidth: viewport.clientWidth,
-            viewportHeight: viewport.clientHeight,
-            prevZoom,
-            nextZoom,
-            paddingLeft: DRAWING_STAGE_PAD_X,
-            paddingTop: DRAWING_STAGE_PAD_Y,
-          }),
+      scroll: fromPointer ? null : computeViewportCenterAnchorScroll({
+        scrollLeft: viewport.scrollLeft,
+        scrollTop: viewport.scrollTop,
+        viewportWidth: viewport.clientWidth,
+        viewportHeight: viewport.clientHeight,
+        prevZoom,
+        nextZoom,
+        paddingLeft: DRAWING_STAGE_PAD_X,
+        paddingTop: DRAWING_STAGE_PAD_Y,
+      }),
     });
   }, [drawingBaseWidth, drawingZoom.index]);
-  const handleDrawingZoomStep = useCallback((anchor: ZoomClickAnchor) => {
-    applyDrawingZoom(nextZoomIndex(drawingZoom.index), anchor);
-  }, [applyDrawingZoom, drawingZoom.index]);
   const handleDrawingZoomIn = useCallback(() => {
     applyDrawingZoom(stepZoomIn(drawingZoom.index));
   }, [applyDrawingZoom, drawingZoom.index]);
@@ -2312,12 +2294,18 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
     {manualDrawMode && manualDrawError &&
       <span className="audit-save-state has-error" role="alert">{manualDrawError}</span>}
   </>;
-  const auditHistoryRecord = auditMode && lockedAuditRecord && !lockedManualPendingRecord
+  const frameRecord = auditMode
     ? lockedAuditRecord
-    : null;
-  const normalHistoryRecord = !auditMode && pageFrameRequested && selectedRecord?.page_index === currentPage
-    ? selectedRecord
-    : null;
+    : pageFrameRequested && selectedRecord?.page_index === currentPage ? selectedRecord : null;
+  const historyControls = frameRecord && frameRecord.crop_history_count > 1 && !lockedManualPendingRecord
+    ? {
+        count: frameRecord.crop_history_count,
+        index: frameRecord.crop_history_index,
+        busy: switchingCrop,
+        isModelSource: !frameRecord.user_override,
+        onSelect: (index: number) => void switchCropHistory(frameRecord, index),
+      }
+    : undefined;
 
   const currentPageSummary = run?.progress.page_summaries?.[String(currentPage)] ?? null;
   const fallbackPageAutoRecords = run?.records.filter(
@@ -2669,7 +2657,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
                 <span className="progress-track" aria-hidden="true"><i style={{ width: `${currentPagePercent}%` }} /></span>
                 <b>{currentPagePercent}%</b>
               </span>
-              <DrawingZoomControls
+              <ZoomControls
                 zoomIndex={drawingZoom.index}
                 disabled={!showDrawingViewport}
                 onZoomOut={handleDrawingZoomOut}
@@ -2717,20 +2705,21 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
                       alt={`PDF 第 ${currentPage} 頁`}
                       coordinateWidth={pageCoordWidth}
                       coordinateHeight={pageCoordHeight}
-                      selection={auditMode && lockedAuditRecord ? lockedAuditBox : pageFrameRequested && selectedRecord?.page_index === currentPage ? selectedRecord.effective_bbox : null}
-                      selectionLabel={auditMode && lockedAuditRecord ? `FAI ${lockedAuditRecord.fai ?? '—'}` : pageFrameRequested && selectedRecord?.page_index === currentPage ? `FAI ${selectedRecord.fai ?? '—'}` : undefined}
+                      selection={auditMode ? lockedAuditBox : frameRecord?.effective_bbox ?? null}
+                      selectionLabel={frameRecord ? `FAI ${frameRecord.fai ?? '—'}` : undefined}
+                      historyControls={historyControls}
                       syncSelection
                       overlays={auditMode ? auditOverlays : []}
                       refiningFrames={auditMode || isLocallyPaused ? [] : pageRefiningFrames}
                       onDraftChange={auditMode && lockedAuditRecord ? (box) => setAuditDraft({ recordId: lockedAuditRecord.id, bbox: box }) : undefined}
                       onSaveError={handleCropSaveError}
-                      onSave={auditMode && lockedAuditRecord ? saveAuditCrop : pageFrameRequested && selectedRecord?.page_index === currentPage ? async (box) => { await saveRecord(selectedRecord, box); } : undefined}
-                      drawMode={auditMode && manualDrawMode}
+                      onSave={!frameRecord ? undefined : auditMode ? saveAuditCrop : async (box) => { await saveRecord(frameRecord, box); }}
+                      mode={auditMode ? (manualDrawMode ? 'draw' : 'audit') : 'view'}
                       onDrawComplete={auditMode ? (box) => void submitManualAuditBox(box) : undefined}
-                      zoomable
+                      viewportRef={drawingViewportRef}
                       zoomIndex={drawingZoom.index}
                       baseWidth={drawingBaseWidth}
-                      onZoomStep={handleDrawingZoomStep}
+                      onZoom={(index) => applyDrawingZoom(index, true)}
                       onImageLoad={(width, height) => {
                         setLoadedPageSize((current) =>
                           current?.key === pageImageKey && current.width === width && current.height === height
@@ -2741,31 +2730,7 @@ function ScanWorkbench({ onOpenRun }: { onOpenRun: (runId: string | null) => voi
                     />
                   </div>
                 </div>
-                {auditMode && (
-                  <div className="audit-right-controls">
-                    {manualDrawControl}
-                    {auditHistoryRecord && (
-                      <CropHistoryControls
-                        count={auditHistoryRecord.crop_history_count}
-                        index={auditHistoryRecord.crop_history_index}
-                        busy={switchingCrop}
-                        isModelSource={!auditHistoryRecord.user_override}
-                        onSelect={(idx) => void switchCropHistory(auditHistoryRecord, idx)}
-                      />
-                    )}
-                  </div>
-                )}
-                {normalHistoryRecord && normalHistoryRecord.crop_history_count > 1 && (
-                  <div className="drawing-right-controls">
-                    <CropHistoryControls
-                      count={normalHistoryRecord.crop_history_count}
-                      index={normalHistoryRecord.crop_history_index}
-                      busy={switchingCrop}
-                      isModelSource={!normalHistoryRecord.user_override}
-                      onSelect={(idx) => void switchCropHistory(normalHistoryRecord, idx)}
-                    />
-                  </div>
-                )}
+                {auditMode && <div className="audit-right-controls">{manualDrawControl}</div>}
               </div>
           )}
           {draggingFile && <div className="drop-overlay">放開即可開始掃描 PDF</div>}

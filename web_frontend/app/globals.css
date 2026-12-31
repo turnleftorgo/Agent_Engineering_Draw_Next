@@ -135,6 +135,7 @@ html[data-theme='dark'] {
 html[data-theme='dark'] .back-home-link:hover,
 html[data-theme='dark'] .page-navigation button:hover:not(:disabled),
 html[data-theme='dark'] .drawing-zoom-button:hover:not(:disabled),
+html[data-theme='dark'] .crop-preview-close:hover,
 html[data-theme='dark'] .crop-history-button:hover:not(:disabled),
 html[data-theme='dark'] .inspection-table-actions .export-secondary-button:hover:not(:disabled),
 html[data-theme='dark'] .theme-icon-toggle:hover {
@@ -1137,7 +1138,22 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
 
 .zoom-scroll-viewport {
   overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
   cursor: default;
+}
+
+.zoom-scroll-viewport[data-pan='ready'] {
+  cursor: grab;
+}
+
+.zoom-scroll-viewport[data-pan='dragging'] {
+  cursor: grabbing;
+}
+
+.zoom-scroll-viewport[data-pan] * {
+  cursor: inherit !important;
+  user-select: none;
 }
 
 .zoom-scroll-viewport::-webkit-scrollbar,
@@ -1697,17 +1713,34 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 0 10px 0 12px;
+  gap: 10px;
+  padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--border-hair);
   font-size: 12px;
 }
 
 .crop-preview-header strong {
+  min-width: 0;
+  overflow: hidden;
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.crop-preview-header button {
+.crop-preview-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.crop-preview-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--border-hair);
+}
+
+.crop-preview-close {
   flex: 0 0 auto;
   width: 24px;
   height: 24px;
@@ -1720,7 +1753,7 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
   cursor: pointer;
 }
 
-.crop-preview-header button:hover {
+.crop-preview-close:hover {
   color: var(--text-primary);
   background: var(--bg-hover);
 }
@@ -1748,7 +1781,6 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
 .crop-preview-viewport.is-zoomed .crop-preview-image {
   max-width: none;
   max-height: none;
-  margin: 0;
 }
 
 /* Row Context Menu */
@@ -2045,11 +2077,17 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
 }
 
 .drawing-zoom-controls {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 2px;
   padding-left: 10px;
   border-left: 1px solid var(--border-hair);
+}
+
+.drawing-zoom-controls.is-borderless {
+  padding-left: 0;
+  border-left: 0;
 }
 
 .drawing-zoom-readout {
@@ -2503,17 +2541,29 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 0 12px;
+  gap: 10px;
+  padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--border-hair);
 }
 
 .audit-image-card>header strong {
+  flex: none;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
-.audit-image-card>header span {
+.audit-image-header-right {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.audit-image-hint {
+  min-width: 0;
   overflow: hidden;
   color: var(--text-muted);
   font-size: 11px;
@@ -2533,7 +2583,8 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
 }
 
 .audit-crop-canvas-wrap.is-zoomed {
-  display: block;
+  align-items: flex-start;
+  justify-content: flex-start;
 }
 
 .audit-crop-source {
@@ -2557,6 +2608,8 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
 }
 
 .audit-crop-canvas-wrap.is-zoomed .audit-crop-canvas {
+  flex: none;
+  margin: auto;
   max-width: none;
   max-height: none;
 }
@@ -2603,9 +2656,8 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
   pointer-events: none;
 }
 
-/* Slim 36px Docked Bottom Controls */
-.audit-right-controls,
-.drawing-right-controls {
+/* Manual FAI drawing stays docked below the audit viewport. */
+.audit-right-controls {
   flex: none;
   min-height: 38px;
   display: flex;
@@ -2618,29 +2670,32 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
   background: var(--bg-surface);
 }
 
-.drawing-right-controls {
-  justify-content: flex-end;
-}
-
 .crop-history-controls {
+  position: absolute;
+  z-index: 9;
+  top: 0;
+  left: 0;
   display: inline-flex;
-  flex: 0 0 auto;
+  width: max-content;
   align-items: center;
-  gap: 4px;
-}
-
-.audit-right-controls .crop-history-controls {
-  margin-left: auto;
+  gap: 2px;
+  padding: 1px;
+  border: 1px solid #0f766e;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  box-shadow: 0 2px 6px rgba(15, 46, 44, 0.18);
+  cursor: default;
+  user-select: none;
 }
 
 .crop-history-button {
-  height: 26px;
-  padding: 0 9px;
+  height: 22px;
+  padding: 0 5px;
   border: 1px solid transparent;
-  border-radius: 5px;
-  color: var(--text-secondary);
+  border-radius: 3px;
+  color: var(--text-primary);
   background: transparent;
-  font: 500 12px/1 var(--font-geist-sans);
+  font: 550 11px/1 var(--font-geist-sans);
   white-space: nowrap;
   cursor: pointer;
   transition: color 110ms ease, background-color 110ms ease;
@@ -2648,20 +2703,22 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
 
 .crop-history-button:hover:not(:disabled),
 .crop-history-button:focus-visible:not(:disabled) {
-  outline: none;
-  color: var(--text-primary);
-  background: var(--bg-hover);
+  color: #fff;
+  background: #0f766e;
 }
 
 .crop-history-button:disabled {
-  opacity: 0.32;
+  opacity: 0.4;
   cursor: default;
 }
 
 .crop-history-indicator {
-  min-width: 30px;
-  color: var(--text-secondary);
-  font: 600 11.5px/1 var(--font-geist-mono);
+  min-width: 28px;
+  padding: 3px 4px;
+  border-radius: 3px;
+  color: #fff;
+  background: #0f766e;
+  font: 600 10px/1.1 var(--font-geist-mono);
   font-variant-numeric: tabular-nums;
   text-align: center;
   user-select: none;
@@ -2935,9 +2992,6 @@ html[data-theme='dark'] :is(.portal-divider, .portal-entries) {
     opacity: 0.45;
   }
 
-  .audit-right-controls .crop-history-controls {
-    margin-left: 0;
-  }
 }
 
 @media (max-width: 540px) {

@@ -1,5 +1,49 @@
 # Qwen 图像模块盲测工具实施说明
 
+## 2026-12-31：绿框右上角框选历史与两处截图右上角缩放控制
+
+### 改动方案（保留既有滚轮缩放与拖动平移基线）
+
+1. **纯函数与画布导航协调**：
+   - 完善 `web_frontend/app/scan/crop-history-position.ts`，计算绿框右上角历史控件在视口坐标中的最终位置：默认右对齐绿框右上角上方并留出手柄间隙；窄框时先向右避开左上角 `FAI` 标签，仅当触及视口右边界才抬至标签正上方堆叠；贴近视口顶边时自动退让至框内上沿（避开角点）或极矮框下沿；选框完全离开视口返回 `null` 隐藏。
+   - 在 `web_frontend/app/scan/zoom-utils.ts` 补充 `computeCenterZoomAnchorScroll()`，按当前视口中心映射到图像像素点的位置换算缩放后滚动坐标（`1×` 居中态下精准对准图像中心，放大平移后保持当前视野中心原位）。
+   - 在 `web_frontend/app/scan/use-canvas-navigation.ts` 返回 `zoomTo(nextIndex)` 方法，统一由内部 `pendingScroll` 与 `useLayoutEffect` 恢复滚动锚点，使按钮缩放与鼠标点击、滚轮缩放、左键拖动平移无状态竞争；同时继续屏蔽 `.crop-history-controls` 上的非空格手势。
+2. **工作台组件改造（`web_frontend/app/scan/page.tsx`）**：
+   - 将 `DrawingZoomControls` 泛化为通用 `ZoomControls`（支持 `ariaLabel`、`targetLabel`、`className`），主图工具栏、表格完整截图浮窗与审核图片共用同一套 `− / % / + / 1:1` 控件。
+   - `CropPreview`：在 `.crop-preview-header` 右侧新增 `.crop-preview-actions`，放置 `ZoomControls` + 分隔线 + `.crop-preview-close` 关闭按钮；跟踪图片就绪态防止未加载时误锁 `0×0` 尺寸；接入 `useCanvasNavigation().zoomTo` 并在 `1× → 放大` 时锁定 `lockedBase`、回到 `1×` 时解锁并重置滚动。
+   - `AuditPanel` + `AuditCropCanvas`：将「FAI 截圖」卡片头部与 `AuditCropCanvas` 内聚，右侧放置 `ZoomControls`（底图未就绪时禁用），提示语改为独立 `.audit-image-hint` 弹性省略；接入 `useCanvasNavigation().zoomTo` 与点击/滚轮/平移共享 `zoomIndex`，切记录随 `key={record.id}` 自动归零。
+   - `InteractiveDrawing` + `CropHistoryControls`：将 `CropHistoryControls` 锚定到 `.drawing-image-layer` 内与 `.inline-crop-box` 同级，仅在存在绿框且 `crop_history_count > 1`（非待建行、非手动画框态）时显示；在控件容器与 `isInteractiveDrawingTarget` 双重阻断事件冒泡；移除常规模式底部 `.drawing-right-controls`，审核模式底部 `.audit-right-controls` 仅保留手动框选入口。
+3. **样式与双主题兼容（`web_frontend/app/globals.css`）**：
+   - 将 `.crop-preview-header button` 收窄为 `.crop-preview-close`，新增 `.crop-preview-actions`、`.crop-preview-divider` 及标题截断样式；将 `.audit-image-card > header span` 收窄为 `.audit-image-hint`，避免污染 `.drawing-zoom-readout`。
+   - 完善 `.crop-history-controls` 紧凑深海青悬浮条在浅色与深邃黑藍双主题下的对比度、禁用态与悬停样式。
+4. **验证计划**：
+   - 补充 `web_frontend/tests/crop-history-position.test.mjs` 与 `web_frontend/tests/zoom-utils.test.mjs` 单元测试（覆盖窄框、靠顶/靠右/超大缩放、中心锚点换算等）。
+   - 执行 `node --test tests/*.test.mjs`、ESLint、vinext 生产构建、`next typegen` 及 `tsc --noEmit`。
+   - 使用本机 Chromium 对生产构建和模拟图纸接口进行双模式、双主题真实浏览器验证，覆盖绿框右上角历史切换及避让、两处截图右上角缩放按钮、锚点稳定性、与滚轮/点击/平移联动及重置逻辑。不涉及后端与技术栈变更。
+
+### 实施与验证结果
+
+- **定位与缩放协同落盘**：
+  - `web_frontend/app/scan/crop-history-position.ts` 实现视口像素级避让定位：宽框默认右对齐绿框右上角上方并留出 `7px` 角点间隙；窄框在视口右侧有空间时顺标签右缘延伸，触达视口右边界才抬至标签正上方堆叠；贴顶退让至框内上沿（或极矮框下沿）时不再受左上标签水平约束，改按绿框右缘/左缘就近对齐；选框完全滚出视口返回 `null` 隐藏。
+  - `web_frontend/app/scan/zoom-utils.ts` 新增 `computeCenterZoomAnchorScroll()`；`web_frontend/app/scan/use-canvas-navigation.ts` 暴露 `zoomTo(nextIndex)`，与指针点击/滚轮共用 `pendingScroll` 队列，无滚动竞争。
+  - `web_frontend/app/scan/page.tsx` 与 `web_frontend/app/globals.css` 完成通用 `ZoomControls`、`CropPreview` 右上角 `.crop-preview-actions` + `.crop-preview-close` 样式隔离、`AuditCropCanvas` 卡片头部内聚与 `.audit-image-hint` 省略、`CropHistoryControls` 锚定绿框右上角并双重阻断事件冒泡及首帧同步定位。
+- **自动化检查与浏览器实测**：
+  - `node --test tests/*.test.mjs` 39/39 全部通过（含 `crop-history-position.test.mjs` 5 项与 `zoom-utils.test.mjs` 新增中心锚点测试）；`npm run lint`（ESLint）、`npm run build`（vinext 生产构建）、`npx next typegen` 与 `npx tsc --noEmit` 全部零错误通过。
+  - 使用本机 Chromium 对 `vinext start` 生产构建与模拟图纸接口完成 6 组端到端验证并人工核查 5 张深浅双主题截图：常规/审核模式单版隐藏与底部历史条移除、人工修改后绿框右上角 `2/2 ↔ 1/2` 切换与防误触、窄框/靠右/靠顶/350% 固定尺度及滚出隐藏、表格完整截图浮窗 `100%～875%` 中心缩放/锁定视口/滚轮同步/`1:1` 复位、审核模式「FAI 截圖」右上角缩放/切 FAI 缓存就绪与归零/手动框选态隐藏/窄屏提示省略，以及浅色极简与深邃黑藍双主题视觉一致性全部通过。
+
+## 2026-12-31：统一图纸和截图的滚轮缩放、左键平移与空格抓手
+
+1. 在 `web_frontend/app/scan/use-canvas-navigation.ts` 统一处理局部滚轮事件、触控板增量、鼠标按下及指针捕获、拖动判定、按帧更新滚动位置、空格临时平移和取消清理。扩充 `zoom-utils.ts` 的缩放与平移计算，复用现有七档倍率。
+2. 在 `web_frontend/app/scan/page.tsx` 接入 `InteractiveDrawing`、`AuditCropCanvas` 和 `CropPreview`，分别保留主图工具栏联动、审核截图实时绘制与浮窗尺寸锁定。确保点选、调整选框、角点和手动框选优先，空格抓手不改变标注。更新 `web_frontend/app/globals.css` 的光标和局部滚动样式。
+3. 在 `web_frontend/tests/` 补充输入判定、锚点、平移边界等测试。运行前端全量单测、类型检查、ESLint 和生产构建，浏览器验证三处画布的缩放与平移、拖动与轻点互斥、编辑手势、空格与输入框、翻页及预览关闭。无需修改后端或增加依赖。
+
+### 实施与验证结果
+
+- 三处画布共用 `useCanvasNavigation`，每个视口独立处理滚轮增量、缩放锚点和指针捕获。滚轮按输入单位归一化，累计至 40 像素步进，同向步进最短间隔 65ms，反向或停顿超过 180ms 后清空累计。鼠标位移一旦超过 4px，当前手势即按拖动处理。平移按帧更新原生滚动位置，松手时应用最后一次位移。
+- 根据各自容器的内边距计算缩放位置。审核截图用内容区计算适配尺寸，完整截图浮窗首次放大时锁定视口大小。主图保留工具栏视口中心缩放和选框编辑，空格抓手在输入框中不生效。
+- `node --test tests/*.test.mjs` 33 项通过，ESLint、vinext 生产构建、`next typegen` 及 TypeScript 检查通过。
+- 在本机 Chromium 中使用生产构建、模拟图纸和接口完成 9 组验证。常规与审核主图、审核截图、表格浮窗均通过七档双向缩放、边界、锚点、斜向拖动与点击区分检查。另验证了工具栏、表格滚动、关闭浮窗、跨区域松手、失焦与取消、切页、输入空格、FAI 锁定、空格越过选框平移、调框及新增框选。平移和缩放均未误发写请求。触控板增量由单测模拟，未用实体触控板或 Magic Mouse 验证。
+
 ## 2026-12-31：恢复入口和会话主题，扩展管理员组判定
 
 1. 在 `web_frontend/app/layout.tsx` 首屏脚本中优先读取有效的 URL 主题，回退到本机偏好和默认深色。在 `session-state.ts` 恢复独立的主题字段和解析，沿用 JWT 优先及清参逻辑。在 `session.tsx` 用 `applySessionTheme` 应用服务端返回的有效主题，保留手动选择的本机偏好。

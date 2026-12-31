@@ -50,6 +50,47 @@ export function isCleanZoomClick(
   return Math.hypot(endX - startX, endY - startY) <= maxDrift;
 }
 
+// Each viewport accumulates its own fine trackpad deltas. A reversal should
+// respond immediately, even in the tail of a fast scroll in the other direction.
+export function createWheelStepper() {
+  let total = 0;
+  let direction = 0;
+  let lastInput = -Infinity;
+  let lastStep = -Infinity;
+  return (index: number, deltaY: number, deltaMode: number, time: number) => {
+    if (!deltaY || !Number.isFinite(deltaY)) return index;
+    const sign = Math.sign(deltaY);
+    if (sign !== direction || time - lastInput > 180) {
+      total = 0;
+      lastStep = -Infinity;
+    }
+    direction = sign;
+    lastInput = time;
+    // WheelEvent units are pixels (0), lines (1), or pages (2).
+    const pixels = deltaMode === 1 ? Math.abs(deltaY) * 40 : deltaMode === 2 ? 100 : Math.abs(deltaY);
+    if (time - lastStep < 65) return index;
+    total += pixels;
+    if (total < 40) return index;
+    total = 0;
+    lastStep = time;
+    return sign < 0 ? stepZoomIn(index) : stepZoomOut(index);
+  };
+}
+
+export function advancePan(
+  start: { x: number; y: number; left: number; top: number },
+  clientX: number,
+  clientY: number,
+  alreadyDragging: boolean,
+): { left: number; top: number } | null {
+  if (!alreadyDragging && isCleanZoomClick(start.x, start.y, clientX, clientY)) return null;
+  // The native scroll container enforces the far edges as its size changes.
+  return {
+    left: Math.max(0, start.left + start.x - clientX),
+    top: Math.max(0, start.top + start.y - clientY),
+  };
+}
+
 export function computePointAnchorScroll({
   pointX,
   pointY,
@@ -87,6 +128,55 @@ export function computePointAnchorScroll({
 
   const nextLeft = Math.max(0, Math.round(safePadLeft + safePointX * ratio - safePointerX));
   return { left: nextLeft, top: nextTop };
+}
+
+export function computeCenterZoomAnchorScroll({
+  imageLeft,
+  imageTop,
+  imageWidth,
+  imageHeight,
+  viewportLeft,
+  viewportTop,
+  viewportWidth,
+  viewportHeight,
+  prevZoom,
+  nextZoom,
+  paddingLeft = 0,
+  paddingTop = 0,
+}: {
+  imageLeft: number;
+  imageTop: number;
+  imageWidth: number;
+  imageHeight: number;
+  viewportLeft: number;
+  viewportTop: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  prevZoom: number;
+  nextZoom: number;
+  paddingLeft?: number;
+  paddingTop?: number;
+}): { left: number; top: number } {
+  const safeNext = Number.isFinite(nextZoom) && nextZoom > 0 ? nextZoom : 1;
+  if (safeNext <= 1) {
+    return { left: 0, top: 0 };
+  }
+  const pointerX = Math.max(0, viewportWidth / 2);
+  const pointerY = Math.max(0, viewportHeight / 2);
+  const centerClientX = viewportLeft + pointerX;
+  const centerClientY = viewportTop + pointerY;
+  const pointX = Math.max(0, Math.min(Math.max(0, imageWidth), centerClientX - imageLeft));
+  const pointY = Math.max(0, Math.min(Math.max(0, imageHeight), centerClientY - imageTop));
+  return computePointAnchorScroll({
+    pointX,
+    pointY,
+    pointerX,
+    pointerY,
+    prevZoom,
+    nextZoom: safeNext,
+    paddingLeft,
+    paddingTop,
+  });
 }
 
 export function computeViewportCenterAnchorScroll({
